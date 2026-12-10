@@ -835,6 +835,7 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
     let mut host = HostShader {
         stage: native.stage,
         dxil: Vec::new(),
+        spirv: Vec::new(),
         user_data: Vec::new(),
         samplers: Vec::new(),
         static_samplers: Vec::new(),

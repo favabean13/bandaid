@@ -58,7 +58,10 @@ enum Val {
 }
 
 pub(crate) struct Lowered {
+    /// The DXIL module; empty when lowered for SPIR-V ([`with_spirv`]).
     pub dxil: Vec<u8>,
+    /// The SPIR-V module when lowered for it ([`with_spirv`]).
+    pub spirv: Option<Result<Vec<u32>, String>>,
     /// Bit n: immediate sampler n is used for comparisons.
     pub cmp_samplers: u64,
     pub root_cbvs: Vec<u8>,
@@ -2134,6 +2137,22 @@ thread_local! {
     static LANE_PAIRS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_quad_mask`].
     static QUAD_MASK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`with_spirv`].
+    static SPIRV: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether programs are written as SPIR-V now ([`with_spirv`]).
+pub(super) fn spirv_wanted() -> bool {
+    SPIRV.get()
+}
+
+/// Runs `f` with programs written as SPIR-V for a Vulkan host
+/// ([`Lowered::spirv`]) in place of DXIL.
+pub(super) fn with_spirv<R>(f: impl FnOnce() -> R) -> R {
+    let was = SPIRV.replace(true);
+    let r = f();
+    SPIRV.set(was);
+    r
 }
 
 /// Runs `f` with pixel programs lowered as their quad mask variant
@@ -3586,9 +3605,12 @@ impl<'a> Lower<'a> {
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
-        let dxil = {
+        let (dxil, spirv) = if SPIRV.get() {
+            let _zone = larp_tracy::zone!("shader: write SPIR-V");
+            (Vec::new(), Some(self.s.finish_spirv()))
+        } else {
             let _zone = larp_tracy::zone!("shader: write DXIL");
-            self.s.finish()
+            (self.s.finish(), None)
         };
         Ok(Lowered {
             wave_size,
@@ -3602,6 +3624,7 @@ impl<'a> Lower<'a> {
             constant_reads: self.constant_reads.iter().map(|(&(slot, dword), &(end, computed))| (slot, dword, end, computed)).collect(),
             slot_views: std::mem::take(&mut self.slot_entries).into_iter().collect(),
             dxil,
+            spirv,
             user_data,
             samplers: self.samplers,
         })
@@ -14978,6 +15001,10 @@ mod int_image_load_tests {
     }
 
     fn emit_image_load_cs_with(load: [u32; 2], body: &[u32]) -> Vec<u8> {
+        lower_image_load_cs_with(load, body).dxil
+    }
+
+    fn lower_image_load_cs_with(load: [u32; 2], body: &[u32]) -> super::Lowered {
         // s0..s3: root constants -> v1..v4 (v1,v2 = 2D coords, v3 = mip/aux, v4 = aux2)
         // s4: UAV output table -> s[8:11]
         // s6: SRV image table  -> s[16:23]
@@ -15068,7 +15095,7 @@ mod int_image_load_tests {
             mesh_stride: 0,
         })
         .expect("lower");
-        lowered.dxil
+        lowered
     }
 
     fn emit_image_load_cs(body: &[u32]) -> Vec<u8> {
@@ -15295,5 +15322,61 @@ mod int_image_load_tests {
         ]));
         assert!(names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
         assert!(!names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
+    }
+
+    /// Every program above, written as SPIR-V and checked by `spirv-val`
+    /// (skipped where the tool is missing).
+    #[test]
+    fn image_load_programs_write_valid_spirv() {
+        let mut bodies: Vec<([u32; 2], Vec<u32>)> = Vec::new();
+        let load = image_load_2d(5, 1, 16, 1);
+        bodies.push((load, vec![vop1(0x006, 0, 256 + 5)]));
+        bodies.push((load, vec![vop1(0x005, 0, 256 + 5)]));
+        bodies.push((image_load_mip_2d(5, 1, 16, 1), vec![vop1(0x006, 0, 256 + 5)]));
+        bodies.push((image_load_2d(5, 1, 16, 0xA), vec![vop2(0x25, 0, 6, 256 + 5)]));
+        bodies.push((load, vec![vop2(0x1b, 6, 5, 255), 0xff, vop1(0x006, 0, 256 + 6)]));
+        let mut wave = vec![vop2(0x1c, 6, 3, 256 + 5)];
+        wave.extend_from_slice(&vop3(0x378, 7, 256 + 6, 128, 128));
+        wave.push(vop2(0x1c, 6, 6, 256 + 7));
+        wave.extend_from_slice(&vop3(0x360, 2, 256 + 6, 128, 0));
+        wave.push(s_cmp_eq_u32(2, 128));
+        wave.push(vop1(0x006, 0, 2));
+        bodies.push((load, wave));
+        bodies.push((
+            load,
+            vec![s_cmp_eq_u32(0, 128), s_cbranch_scc0(1), vop1(0x001, 5, 256 + 3), vop1(0x006, 0, 256 + 5)],
+        ));
+        bodies.push((load, vec![vop2(0x03, 0, 3, 256 + 5)]));
+        bodies.push((load, vec![vop2(0x1b, 6, 5, 255), 0x7fff_ffff, vop2(0x03, 0, 3, 256 + 6)]));
+        let mut bfi = vop3(0x14a, 6, 255, 256 + 5, 256 + 3).to_vec();
+        bfi.push(0x7fff_ffff);
+        bfi.push(vop2(0x03, 0, 4, 256 + 6));
+        bodies.push((load, bfi));
+        let mut and_or = vop3(0x371, 6, 256 + 5, 255, 256 + 3).to_vec();
+        and_or.push(0x7fff_ffff);
+        and_or.push(vop2(0x03, 0, 4, 256 + 6));
+        bodies.push((load, and_or));
+        bodies.push((load, vec![vop2(0x16, 6, 5, 128 + 16), vop2(0x03, 0, 6, 256 + 5)]));
+        let mut failed = Vec::new();
+        for (n, (load, body)) in bodies.iter().enumerate() {
+            let lowered = super::with_spirv(|| lower_image_load_cs_with(*load, body));
+            let words = match lowered.spirv.expect("lowered for SPIR-V") {
+                Ok(w) => w,
+                Err(e) => {
+                    failed.push(format!("program {n}: {e}"));
+                    continue;
+                }
+            };
+            if let Ok(dir) = std::env::var("LARP_SPIRV_DUMP") {
+                let path = format!("{dir}/image_load_{n}.spv");
+                std::fs::write(path, crate::emit::spirv::bytes(&words)).unwrap();
+            }
+            match crate::emit::spirv::validate(&words) {
+                None => return,
+                Some(Ok(())) => {}
+                Some(Err(e)) => failed.push(format!("program {n}: {e}")),
+            }
+        }
+        assert!(failed.is_empty(), "{}", failed.join("\n"));
     }
 }

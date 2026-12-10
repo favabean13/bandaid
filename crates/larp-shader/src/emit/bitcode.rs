@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 
 pub mod opt;
+pub(crate) mod to_spirv;
 mod pairs;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]

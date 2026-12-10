@@ -60,12 +60,21 @@ pub fn rect_list_gs(vs: &[u8], ps: Option<&[u8]>) -> Result<Vec<u8>, ShaderError
         Some(ps) => sig(ps, FourCC::ISG1)?,
         None => Vec::new(),
     };
-    build(outputs, &wanted)
+    Ok(build(outputs, &wanted)?.finish())
+}
+
+/// [`rect_list_gs`] for a Vulkan host, as SPIR-V, from the vertex shader's
+/// outputs and the pixel shader's inputs (none without a pixel shader).
+pub(crate) fn rect_list_gs_spirv(
+    vs_outputs: Vec<SigElement>,
+    ps_inputs: &[SigElement],
+) -> Result<Vec<u32>, ShaderError> {
+    build(vs_outputs, ps_inputs)?.finish_spirv().map_err(ShaderError::Spirv)
 }
 
 /// [`rect_list_gs`] from the vertex shader's outputs and the pixel
 /// shader's inputs.
-fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u8>, ShaderError> {
+fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Shader, ShaderError> {
     let unsupported = |what| ShaderError::Unsupported { offset: 0, what };
     if outputs.iter().any(|e| e.row.is_none()) {
         return Err(unsupported("a rectangle list output without a register"));
@@ -238,7 +247,7 @@ fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u
         }
     }
     s.m.terminate(b, Term::Ret);
-    Ok(s.finish())
+    Ok(s)
 }
 
 /// Column `col` of input `id` at vertex `vertex` of the triangle.

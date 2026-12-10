@@ -403,6 +403,8 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
+        // The cache keeps D3D12 translations only.
+        spirv: Vec::new(),
         user_data,
         samplers,
         static_samplers,

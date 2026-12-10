@@ -751,6 +751,39 @@ impl Shader {
     }
 
     /// The finished container.
+    /// The program as a SPIR-V module for Vulkan (`super::bitcode::to_spirv`), after the same
+    /// clean-up [`Shader::finish`] runs.
+    pub fn finish_spirv(mut self) -> Result<Vec<u32>, String> {
+        let ud_size = (self.user_data * 4).next_multiple_of(16);
+        self.fix_user_data_size(ud_size);
+        let passes = super::shader_opt() & super::bitcode::opt::MODULE;
+        if passes != 0 {
+            self.m.optimise(passes);
+        }
+        use super::bitcode::to_spirv::{Interface, Stage, convert};
+        let stage = if self.pixel {
+            Stage::Pixel
+        } else if let Some(m) = self.mesh {
+            Stage::Mesh(m)
+        } else if let Some(g) = self.geometry {
+            Stage::Geometry(g)
+        } else if self.threads.is_some() {
+            Stage::Compute
+        } else {
+            Stage::Vertex
+        };
+        let io = Interface {
+            stage,
+            inputs: &self.inputs,
+            outputs: &self.outputs,
+            prims: &self.prims,
+            threads: self.host_threads(),
+            user_data_bytes: ud_size,
+            early_depth: self.flags & flags::EARLY_DEPTH != 0,
+        };
+        convert(&self.m, &io)
+    }
+
     pub fn finish(mut self) -> Vec<u8> {
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);

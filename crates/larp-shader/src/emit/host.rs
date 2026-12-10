@@ -571,13 +571,15 @@ fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
         })
         .collect();
     s.m.terminate(b, Term::Ret);
+    let (dxil, spirv) = super::written(s).expect("a stub writes as SPIR-V");
     HostShader {
         stage: if pixel {
             crate::native::HwStage::Ps
         } else {
             crate::native::HwStage::Vs
         },
-        dxil: s.finish(),
+        dxil,
+        spirv,
         user_data: Vec::new(),
         samplers: Vec::new(),
         static_samplers: Vec::new(),

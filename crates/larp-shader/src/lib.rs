@@ -35,6 +35,9 @@ pub enum ShaderError {
     /// Valid code the translator cannot handle yet: an opcode name or a construct.
     #[error("GFX10 code at {offset:#x}: {what} is not supported")]
     Unsupported { offset: usize, what: &'static str },
+    /// The program translated but has no SPIR-V form yet (`emit::translate_spirv`).
+    #[error("SPIR-V: {0}")]
+    Spirv(String),
 }
 
 /// The translator's own sources, by which translations kept on disk tell
@@ -54,6 +57,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/bitcode.rs"),
         include_str!("emit/bitcode/opt.rs"),
         include_str!("emit/bitcode/pairs.rs"),
+        include_str!("emit/bitcode/to_spirv.rs"),
         include_str!("emit/by_hash.rs"),
         include_str!("emit/container.rs"),
         include_str!("emit/counted.rs"),
@@ -74,6 +78,8 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/shader.rs"),
         include_str!("emit/sites.rs"),
         include_str!("emit/spirv.rs"),
+        include_str!("emit/spirv/cfg.rs"),
+        include_str!("emit/spirv/cfg/tests.rs"),
         include_str!("emit/threading.rs"),
         include_str!("emit/validator.rs"),
         include_str!("emit/wave.rs"),

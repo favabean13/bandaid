@@ -69,8 +69,22 @@ registers become Vulkan bindings by a fixed rule, the same one `scripts/compile_
 replacement programs:
 
 - register space N → descriptor set N; binding = register + 0 (b), + 256 (t), + 512 (u), + 768 (s);
-- `ResourceDescriptorHeap` → set 2, binding 0; `SamplerDescriptorHeap` → set 3, binding 0;
-- user data (`b0, space0`): a push-constant block.
+- `ResourceDescriptorHeap` → set 2, binding 0; `SamplerDescriptorHeap` → set 3, binding 0. Every
+  view type the program reads through the heap is its own runtime array at that one binding
+  (sampled and storage images per dimension and texel type, texel buffers, and raw and structured
+  buffers as arrays of `{ uint[] }` storage blocks): the descriptor buffer or mutable descriptor set
+  must hold each type at the heap index;
+- user data (`b0, space0`): a uniform block of `uvec4` rows at set 0, binding 0 (not push constants:
+  the title's root constants pass the 128 bytes Vulkan guarantees; the host fills it per draw from a
+  ring buffer, or as an inline uniform block where it fits);
+- root CBVs, SRVs and UAVs of root parameter n: `b<n>`, `t<n>`, `u<n>` in space 1 → set 1 at
+  bindings n, 256 + n, 512 + n (a uniform block of 64 KiB, and `{ uint[] }` storage blocks); the
+  ray-tracing structure of a ray-query site is `t<n>` there too;
+- immediate samplers `s<n>, space0` → set 0, binding 768 + n (immutable samplers);
+- stage inputs and outputs: `Location` = the signature register, `Component` = its first column;
+  pixel targets at `Location` = the target number; a mesh program's per-primitive outputs at
+  `Location` 16 + register, `PerPrimitiveEXT`. A pixel program behind a mesh program must read those
+  inputs `PerPrimitiveEXT` too: the host patches that decoration when it links the pair (not done yet).
 
 ## How it is built, in order
 
@@ -105,5 +119,25 @@ GPU). From milestone 3 on, each needs Windows, a GPU and the game to check.
   replacements needed `ret.x` → `ret` in their SPIRV-Cross `spvTextureSize(Texture1D ...)` helper (a
   scalar's swizzle as an `out` argument crashes dxc's SPIR-V backend); their DXIL is byte-identical.
   `[WaveSize(32)]` gives a warning: the host asks for 32-lane subgroups at pipeline creation.
-- [ ] 2. SPIR-V backend for the translator: in progress.
+- [ ] 2. SPIR-V backend for the translator: written, checked on synthetic programs; the game's
+  programs not run through it yet.
+  - `emit::spirv`: the module writer and `spirv::cfg`, which structures the translator's reducible
+    control flow (merge and continue blocks, one exit per loop, selection merges by post-dominance,
+    funnels where a region leaves to several places) and repairs SSA values whose definitions no
+    longer dominate their uses. Fuzzed on random structured programs and random reducible graphs
+    (`cargo test -p larp-shader spirv`; `LARP_CFG_CASES` and `LARP_CFG_BUDGET` for more).
+  - `emit::bitcode::to_spirv`: every `dx.op` the translator emits, with D3D's semantics kept where
+    Vulkan's differ (saturating float-to-integer conversion with NaN as 0, `firstbithigh` from the
+    top, bit-field widths and offsets masked to 5 bits, vertex and instance numbers less their base,
+    `SV_Position.w` as 1/w, `discard` as demote-to-helper, `GetAttributeAtVertex` through
+    `SPV_KHR_fragment_shader_barycentric`). Float adds and multiplies are `NoContraction` (D3D does
+    not fuse them; `LARP_SPIRV_CONTRACT=1` lets the driver).
+  - Entry points: `emit::translate_spirv` and `translate_quad_masked_spirv` (a `HostShader` whose
+    `spirv` holds the module), `rect_list_gs_spirv`.
+  - Checks: the `int_image_load_tests` programs through the whole translator; programs of every
+    stage (vertex, pixel, compute, mesh, geometry) and every operation family built on the emitter
+    directly; all pass `spirv-val --target-env vulkan1.3 --scalar-block-layout`.
+  - Next: with the game's shader book, `LARP_BOOK=<file> cargo test -p larp-shader --release
+    the_book_writes_valid_spirv -- --ignored --nocapture` translates every program for Vulkan and
+    lists the commonest failures (`LARP_SPIRV_DUMP=<dir>` keeps the invalid modules).
 - [ ] 3-8.

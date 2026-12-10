@@ -346,8 +346,11 @@ pub fn container_digest(container: &[u8]) -> [u8; 16] {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostShader {
     pub stage: HwStage,
-    /// The DXIL container, hashed as D3D12 expects.
+    /// The DXIL container, hashed as D3D12 expects; empty when translated for
+    /// Vulkan ([`translate_spirv`]).
     pub dxil: Vec<u8>,
+    /// The SPIR-V module for a Vulkan host ([`translate_spirv`]); empty for D3D12.
+    pub spirv: Vec<u32>,
     /// The user-data dwords the shader reads.
     pub user_data: Vec<UserData>,
     /// Immediate samplers: the four sampler words of `s<n>`.
@@ -454,6 +457,29 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     translate_built(&c, &native, &p)
 }
 
+/// [`translate`] for a Vulkan host: the shader's module is SPIR-V
+/// ([`HostShader::spirv`]), its bindings those `docs/vulkan-port.md` gives
+/// (register space n is descriptor set n). Every other field is as
+/// [`translate`] gives it.
+pub fn translate_spirv(container: &[u8]) -> Result<HostShader, ShaderError> {
+    lower::with_spirv(|| translate(container))
+}
+
+/// [`translate_quad_masked`] for a Vulkan host ([`translate_spirv`]).
+pub fn translate_quad_masked_spirv(container: &[u8]) -> Result<HostShader, ShaderError> {
+    lower::with_spirv(|| translate_quad_masked(container))
+}
+
+/// A shader the emitter built whole, written as DXIL, or as SPIR-V inside
+/// [`translate_spirv`] (`lower::with_spirv`).
+fn written(s: shader::Shader) -> Result<(Vec<u8>, Vec<u32>), ShaderError> {
+    if lower::spirv_wanted() {
+        Ok((Vec::new(), s.finish_spirv().map_err(ShaderError::Spirv)?))
+    } else {
+        Ok((s.finish(), Vec::new()))
+    }
+}
+
 /// [`translate`] of a pixel program's container, as the variant that takes the
 /// quad sample mask: the program begins by killing every pixel whose bit of the
 /// [`USER_QUAD_MASK`] dword is clear, and is depth-tested after it runs
@@ -488,9 +514,11 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
     let mask = s.m.extract(b, r, 0);
     s.kill_by_quad_mask(b, 0, mask);
     s.m.terminate(b, bitcode::Term::Ret);
+    let (dxil, spirv) = written(s)?;
     Ok(HostShader {
         stage: HwStage::Ps,
-        dxil: s.finish(),
+        dxil,
+        spirv,
         user_data: vec![UserData { index: 0, slot: 0, root: RootType::Other(USER_QUAD_MASK), dword: 0 }],
         samplers: Vec::new(),
         static_samplers: Vec::new(),
@@ -1121,6 +1149,10 @@ fn emit_program(
     let shader = HostShader {
         stage: native.stage,
         dxil: l.dxil,
+        spirv: match l.spirv {
+            Some(r) => r.map_err(ShaderError::Spirv)?,
+            None => Vec::new(),
+        },
         user_data: l.user_data,
         static_samplers: l
             .samplers

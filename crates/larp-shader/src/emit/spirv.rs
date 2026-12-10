@@ -35,6 +35,7 @@ pub mod op {
     pub const TYPE_INT: u16 = 21;
     pub const TYPE_FLOAT: u16 = 22;
     pub const TYPE_VECTOR: u16 = 23;
+    pub const TYPE_MATRIX: u16 = 24;
     pub const TYPE_IMAGE: u16 = 25;
     pub const TYPE_SAMPLER: u16 = 26;
     pub const TYPE_SAMPLED_IMAGE: u16 = 27;
@@ -53,6 +54,9 @@ pub mod op {
     pub const VARIABLE: u16 = 59;
     pub const LOAD: u16 = 61;
     pub const STORE: u16 = 62;
+    pub const IMAGE_TEXEL_POINTER: u16 = 60;
+    pub const ARRAY_LENGTH: u16 = 68;
+    pub const COPY_OBJECT: u16 = 83;
     pub const ACCESS_CHAIN: u16 = 65;
     pub const DECORATE: u16 = 71;
     pub const MEMBER_DECORATE: u16 = 72;
@@ -152,6 +156,8 @@ pub mod op {
     pub const DPDY_FINE: u16 = 211;
     pub const DPDX_COARSE: u16 = 213;
     pub const DPDY_COARSE: u16 = 214;
+    pub const EMIT_VERTEX: u16 = 218;
+    pub const END_PRIMITIVE: u16 = 219;
     pub const CONTROL_BARRIER: u16 = 224;
     pub const MEMORY_BARRIER: u16 = 225;
     pub const ATOMIC_LOAD: u16 = 227;
@@ -214,6 +220,8 @@ pub mod op {
     pub const RAY_QUERY_PROCEED: u16 = 4477;
     pub const RAY_QUERY_GET_INTERSECTION_TYPE: u16 = 4479;
     pub const DEMOTE_TO_HELPER_INVOCATION: u16 = 5380;
+    pub const BEGIN_INVOCATION_INTERLOCK: u16 = 5364;
+    pub const END_INVOCATION_INTERLOCK: u16 = 5365;
     pub const IS_HELPER_INVOCATION: u16 = 5381;
     pub const TYPE_ACCELERATION_STRUCTURE: u16 = 5341;
     pub const SET_MESH_OUTPUTS: u16 = 5295;
@@ -257,6 +265,7 @@ pub mod deco {
     pub const NO_CONTRACTION: u32 = 42;
     pub const NON_UNIFORM: u32 = 5300;
     pub const PER_PRIMITIVE_EXT: u32 = 5271;
+    pub const PER_VERTEX_KHR: u32 = 5285;
     pub const COHERENT: u32 = 23;
     pub const ALIASED: u32 = 20;
 }
@@ -265,6 +274,8 @@ pub mod deco {
 #[allow(dead_code)]
 pub mod builtin {
     pub const POSITION: u32 = 0;
+    pub const CLIP_DISTANCE: u32 = 3;
+    pub const CULL_DISTANCE: u32 = 4;
     pub const PRIMITIVE_ID: u32 = 7;
     pub const LAYER: u32 = 9;
     pub const VIEWPORT_INDEX: u32 = 10;
@@ -285,13 +296,28 @@ pub mod builtin {
     pub const BASE_VERTEX: u32 = 4424;
     pub const BASE_INSTANCE: u32 = 4425;
     pub const PRIMITIVE_TRIANGLE_INDICES_EXT: u32 = 5296;
+    pub const PRIMITIVE_LINE_INDICES_EXT: u32 = 5295;
+    pub const BARY_COORD_KHR: u32 = 5286;
+    pub const BARY_COORD_NO_PERSP_KHR: u32 = 5287;
+    pub const FRAG_STENCIL_REF_EXT: u32 = 5014;
     pub const CULL_PRIMITIVE_EXT: u32 = 5299;
 }
 
 /// Capabilities.
 #[allow(dead_code)]
 pub mod cap {
+    pub const MATRIX: u32 = 0;
     pub const SHADER: u32 = 1;
+    pub const GEOMETRY: u32 = 2;
+    pub const INT8: u32 = 39;
+    pub const MIN_LOD: u32 = 42;
+    pub const IMAGE_MS_ARRAY: u32 = 48;
+    pub const SHADER_LAYER: u32 = 69;
+    pub const SHADER_VIEWPORT_INDEX: u32 = 70;
+    pub const DRAW_PARAMETERS: u32 = 4427;
+    pub const FRAGMENT_BARYCENTRIC_KHR: u32 = 5284;
+    pub const FRAGMENT_SHADER_PIXEL_INTERLOCK_EXT: u32 = 5378;
+    pub const STENCIL_EXPORT_EXT: u32 = 5013;
     pub const FLOAT16: u32 = 9;
     pub const FLOAT64: u32 = 10;
     pub const INT64: u32 = 11;
@@ -340,6 +366,15 @@ pub mod cap {
 #[allow(dead_code)]
 pub mod exec {
     pub const VERTEX: u32 = 0;
+    pub const GEOMETRY: u32 = 3;
+    pub const MODE_INVOCATIONS: u32 = 0;
+    pub const MODE_TRIANGLES: u32 = 22;
+    pub const MODE_OUTPUT_TRIANGLE_STRIP: u32 = 29;
+    pub const MODE_DEPTH_GREATER: u32 = 14;
+    pub const MODE_DEPTH_LESS: u32 = 15;
+    pub const MODE_OUTPUT_LINES_EXT: u32 = 5269;
+    pub const MODE_PIXEL_INTERLOCK_ORDERED_EXT: u32 = 5366;
+    pub const MODE_STENCIL_REF_REPLACING_EXT: u32 = 5027;
     pub const FRAGMENT: u32 = 4;
     pub const GL_COMPUTE: u32 = 5;
     pub const MESH_EXT: u32 = 5365;
@@ -396,6 +431,13 @@ pub mod glsl {
     pub const U_MAX: u32 = 41;
     pub const S_MAX: u32 = 42;
     pub const F_CLAMP: u32 = 43;
+    pub const TAN: u32 = 15;
+    pub const ASIN: u32 = 16;
+    pub const ACOS: u32 = 17;
+    pub const ATAN: u32 = 18;
+    pub const SINH: u32 = 19;
+    pub const COSH: u32 = 20;
+    pub const TANH: u32 = 21;
     pub const FMA: u32 = 50;
     pub const FREXP_STRUCT: u32 = 52;
     pub const LDEXP: u32 = 53;
@@ -406,6 +448,7 @@ pub mod glsl {
     pub const FIND_U_MSB: u32 = 75;
     pub const N_MIN: u32 = 79;
     pub const N_MAX: u32 = 80;
+    pub const N_CLAMP: u32 = 81;
 }
 
 /// One instruction's words: the word count and opcode, then the operands.
@@ -448,6 +491,8 @@ pub struct Builder {
     made: HashMap<(u16, Vec<u32>), u32>,
     /// Decorated structs and arrays by the name they were asked for by.
     named: HashMap<String, u32>,
+    /// One-word scalar constants: their type and value.
+    scalars: HashMap<u32, (u32, u32)>,
 }
 
 impl Builder {
@@ -530,7 +575,15 @@ impl Builder {
         ops.extend_from_slice(operands);
         inst(&mut self.globals, opcode, &ops);
         self.made.insert((opcode, key), id);
+        if let (op::CONSTANT, Some(ty), &[v]) = (opcode, result_type, operands) {
+            self.scalars.insert(id, (ty, v));
+        }
         id
+    }
+
+    /// The type and value of a one-word scalar constant.
+    pub fn scalar(&self, id: u32) -> Option<(u32, u32)> {
+        self.scalars.get(&id).copied()
     }
 
     pub fn ty_void(&mut self) -> u32 {
@@ -548,6 +601,19 @@ impl Builder {
             _ => {}
         }
         self.made(op::TYPE_INT, None, &[width, 0])
+    }
+    /// A signed integer type (only where a format's type needs one: images of signed texels).
+    pub fn ty_sint(&mut self, width: u32) -> u32 {
+        match width {
+            16 => self.capability(cap::INT16),
+            64 => self.capability(cap::INT64),
+            _ => {}
+        }
+        self.made(op::TYPE_INT, None, &[width, 1])
+    }
+    pub fn ty_matrix(&mut self, column: u32, columns: u32) -> u32 {
+        self.capability(cap::MATRIX);
+        self.made(op::TYPE_MATRIX, None, &[column, columns])
     }
     pub fn ty_float(&mut self, width: u32) -> u32 {
         match width {
