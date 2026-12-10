@@ -465,6 +465,46 @@ pub fn translate_spirv(container: &[u8]) -> Result<HostShader, ShaderError> {
     lower::with_spirv(|| translate(container))
 }
 
+/// A bare console program (no container: no signatures, no rules by hash) translated for a
+/// Vulkan host, through the stages [`translate`] takes. For tests of hosts that run programs
+/// the GFX10 assembler of a test made: `larp-vk`'s.
+#[doc(hidden)]
+pub fn translate_native_spirv(native: &NativeProgram) -> Result<HostShader, ShaderError> {
+    let p = ir::build(&native.code, native.wave64, native.vgprs)?;
+    let st = structure::structure(&p)?;
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
+    let stage_io = io::raise(&p, native)?;
+    let parts = lower::Parts {
+        native,
+        p: &p,
+        st: &st,
+        io: &stage_io,
+        res: &res,
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        prims: Vec::new(),
+        mesh_stride: 0,
+    };
+    let l = lower::with_spirv(|| lower::lower(&parts))?;
+    Ok(HostShader {
+        stage: native.stage,
+        dxil: l.dxil,
+        spirv: l.spirv.unwrap_or_else(|| Err("not lowered for SPIR-V".into())).map_err(ShaderError::Spirv)?,
+        user_data: l.user_data,
+        static_samplers: l.samplers.iter().map(|&w| StaticSampler::from_words(w)).collect(),
+        samplers: l.samplers,
+        root_cbvs: l.root_cbvs,
+        root_srvs: l.root_srvs,
+        root_uavs: l.root_uavs,
+        root_indexed_views: res.root_indexed_views.clone(),
+        half_views: l.half_views,
+        half_accesses: l.half_accesses,
+        lds_meetings: l.lds_meetings,
+        constant_reads: l.constant_reads,
+        slot_views: l.slot_views,
+    })
+}
+
 /// [`translate_quad_masked`] for a Vulkan host ([`translate_spirv`]).
 pub fn translate_quad_masked_spirv(container: &[u8]) -> Result<HostShader, ShaderError> {
     lower::with_spirv(|| translate_quad_masked(container))

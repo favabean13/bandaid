@@ -1,0 +1,787 @@
+//! The instance, the device and its queues.
+//!
+//! A device is taken only if it has everything the title's programs and the layer's D3D12 use
+//! of the host need ([`required`]); what only some features need ([`Caps`]) is enabled where
+//! the device has it, and the parts that need it are refused at their own creation.
+
+use std::ffi::{CStr, CString, c_char};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+
+use ash::vk;
+
+use crate::error::{Error, Result, vk_err};
+
+/// What a device has beyond what is required.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Caps {
+    /// `VK_EXT_mesh_shader`: the title's mesh programs.
+    pub mesh_shader: bool,
+    /// `VK_KHR_ray_query` and `VK_KHR_acceleration_structure`: the ray-query sites.
+    pub ray_query: bool,
+    /// `VK_EXT_external_memory_host`: the title's memory seen by the card in place.
+    pub external_memory_host: bool,
+    /// `VK_EXT_shader_image_atomic_int64`.
+    pub image_atomic_int64: bool,
+    /// `VK_KHR_fragment_shader_barycentric` (`GetAttributeAtVertex`).
+    pub barycentrics: bool,
+    /// `VK_EXT_shader_stencil_export` (`SV_StencilRef`).
+    pub stencil_export: bool,
+    /// `VK_EXT_fragment_shader_interlock` (rasterizer-ordered views).
+    pub pixel_interlock: bool,
+    /// 16-bit floats in programs.
+    pub float16: bool,
+    /// `VK_KHR_swapchain` (only with `VK_KHR_surface` among the surface extensions).
+    pub swapchain: bool,
+    /// The smallest and largest subgroups the device runs (`VK_EXT_subgroup_size_control`).
+    pub subgroup_sizes: (u32, u32),
+    /// Subgroup operations in vertex programs (every NVIDIA and AMD device the port is for has
+    /// them; Mesa's lavapipe does not). A vertex program that uses them needs it.
+    pub vertex_subgroups: bool,
+}
+
+/// How to make a [`Device`].
+#[derive(Debug, Clone, Default)]
+pub struct DeviceOptions {
+    /// The Khronos validation layer, where installed (also with `LARP_VK_VALIDATION=1`).
+    pub validation: bool,
+    /// A device whose name contains this (also `LARP_VK_DEVICE`); else the first discrete one.
+    pub device: Option<String>,
+    /// Instance extensions for a window surface (`VK_KHR_surface`, `VK_KHR_win32_surface`).
+    pub surface_extensions: Vec<CString>,
+}
+
+/// One of the device's three queues, as `larp-gpu` has them on D3D12.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueueKind {
+    /// The title's graphics queue and the layer's own work.
+    Graphics,
+    /// The title's compute queues: a compute-only family where the device has one.
+    Compute,
+    /// Copies: a transfer-only family where the device has one.
+    Transfer,
+}
+
+/// A queue. Several kinds may share one Vulkan queue; they then share its lock (Vulkan has a
+/// queue used by one thread at a time).
+#[derive(Clone)]
+pub struct Queue {
+    pub raw: vk::Queue,
+    pub family: u32,
+    pub(crate) lock: Arc<Mutex<()>>,
+}
+
+pub struct Device {
+    pub entry: ash::Entry,
+    pub instance: ash::Instance,
+    pub physical: vk::PhysicalDevice,
+    pub raw: ash::Device,
+    pub(crate) push: ash::khr::push_descriptor::Device,
+    pub caps: Caps,
+    pub props: vk::PhysicalDeviceProperties,
+    pub(crate) memory: vk::PhysicalDeviceMemoryProperties,
+    queues: [Queue; 3],
+    debug: Option<(ash::ext::debug_utils::Instance, vk::DebugUtilsMessengerEXT)>,
+    /// Validation messages of error severity so far (with validation on).
+    validation_errors: Box<AtomicU32>,
+}
+
+/// The device extensions every device must have.
+const REQUIRED_EXTENSIONS: [&CStr; 3] = [
+    ash::ext::mutable_descriptor_type::NAME,
+    ash::ext::robustness2::NAME,
+    ash::khr::push_descriptor::NAME,
+];
+
+/// Subgroup operations the translated programs use, in every stage they run in.
+const SUBGROUP_OPS: vk::SubgroupFeatureFlags = vk::SubgroupFeatureFlags::from_raw(
+    vk::SubgroupFeatureFlags::BASIC.as_raw()
+        | vk::SubgroupFeatureFlags::VOTE.as_raw()
+        | vk::SubgroupFeatureFlags::ARITHMETIC.as_raw()
+        | vk::SubgroupFeatureFlags::BALLOT.as_raw()
+        | vk::SubgroupFeatureFlags::SHUFFLE.as_raw()
+        | vk::SubgroupFeatureFlags::QUAD.as_raw(),
+);
+
+/// A physical device's features as queried, kept to enable them again.
+#[derive(Clone, Copy, Default)]
+struct Features {
+    core: vk::PhysicalDeviceFeatures,
+    v11: vk::PhysicalDeviceVulkan11Features<'static>,
+    v12: vk::PhysicalDeviceVulkan12Features<'static>,
+    v13: vk::PhysicalDeviceVulkan13Features<'static>,
+    mutable: vk::PhysicalDeviceMutableDescriptorTypeFeaturesEXT<'static>,
+    robustness2: vk::PhysicalDeviceRobustness2FeaturesEXT<'static>,
+    mesh: vk::PhysicalDeviceMeshShaderFeaturesEXT<'static>,
+    ray_query: vk::PhysicalDeviceRayQueryFeaturesKHR<'static>,
+    accel: vk::PhysicalDeviceAccelerationStructureFeaturesKHR<'static>,
+    int64_image: vk::PhysicalDeviceShaderImageAtomicInt64FeaturesEXT<'static>,
+    bary: vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR<'static>,
+    interlock: vk::PhysicalDeviceFragmentShaderInterlockFeaturesEXT<'static>,
+}
+
+/// The optional extensions, each with what else it needs.
+struct Optional {
+    mesh: bool,
+    ray_query: bool,
+    external_memory_host: bool,
+    int64_image: bool,
+    bary: bool,
+    stencil_export: bool,
+    interlock: bool,
+    swapchain: bool,
+}
+
+impl Optional {
+    fn of(has: &dyn Fn(&CStr) -> bool) -> Self {
+        Self {
+            mesh: has(ash::ext::mesh_shader::NAME),
+            ray_query: has(ash::khr::ray_query::NAME)
+                && has(ash::khr::acceleration_structure::NAME)
+                && has(ash::khr::deferred_host_operations::NAME),
+            external_memory_host: has(ash::ext::external_memory_host::NAME),
+            int64_image: has(ash::ext::shader_image_atomic_int64::NAME),
+            bary: has(ash::khr::fragment_shader_barycentric::NAME),
+            stencil_export: has(ash::ext::shader_stencil_export::NAME),
+            interlock: has(ash::ext::fragment_shader_interlock::NAME),
+            swapchain: has(ash::khr::swapchain::NAME),
+        }
+    }
+
+    fn extensions(&self) -> Vec<&'static CStr> {
+        let mut v = Vec::new();
+        let mut add = |on: bool, names: &[&'static CStr]| {
+            if on {
+                v.extend_from_slice(names);
+            }
+        };
+        add(self.mesh, &[ash::ext::mesh_shader::NAME]);
+        add(
+            self.ray_query,
+            &[
+                ash::khr::ray_query::NAME,
+                ash::khr::acceleration_structure::NAME,
+                ash::khr::deferred_host_operations::NAME,
+            ],
+        );
+        add(
+            self.external_memory_host,
+            &[ash::ext::external_memory_host::NAME],
+        );
+        add(
+            self.int64_image,
+            &[ash::ext::shader_image_atomic_int64::NAME],
+        );
+        add(self.bary, &[ash::khr::fragment_shader_barycentric::NAME]);
+        add(
+            self.stencil_export,
+            &[ash::ext::shader_stencil_export::NAME],
+        );
+        add(self.interlock, &[ash::ext::fragment_shader_interlock::NAME]);
+        add(self.swapchain, &[ash::khr::swapchain::NAME]);
+        v
+    }
+}
+
+/// Queries the features of `pd`, with the structures of the optional extensions it has.
+fn query(instance: &ash::Instance, pd: vk::PhysicalDevice, opt: &Optional) -> Features {
+    let mut f = Features::default();
+    let mut v11 = vk::PhysicalDeviceVulkan11Features::default();
+    let mut v12 = vk::PhysicalDeviceVulkan12Features::default();
+    let mut v13 = vk::PhysicalDeviceVulkan13Features::default();
+    let mut mutable = vk::PhysicalDeviceMutableDescriptorTypeFeaturesEXT::default();
+    let mut robustness2 = vk::PhysicalDeviceRobustness2FeaturesEXT::default();
+    let mut mesh = vk::PhysicalDeviceMeshShaderFeaturesEXT::default();
+    let mut ray_query = vk::PhysicalDeviceRayQueryFeaturesKHR::default();
+    let mut accel = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default();
+    let mut int64_image = vk::PhysicalDeviceShaderImageAtomicInt64FeaturesEXT::default();
+    let mut bary = vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR::default();
+    let mut interlock = vk::PhysicalDeviceFragmentShaderInterlockFeaturesEXT::default();
+    {
+        let mut f2 = vk::PhysicalDeviceFeatures2::default()
+            .push_next(&mut v11)
+            .push_next(&mut v12)
+            .push_next(&mut v13)
+            .push_next(&mut mutable)
+            .push_next(&mut robustness2);
+        if opt.mesh {
+            f2 = f2.push_next(&mut mesh);
+        }
+        if opt.ray_query {
+            f2 = f2.push_next(&mut ray_query).push_next(&mut accel);
+        }
+        if opt.int64_image {
+            f2 = f2.push_next(&mut int64_image);
+        }
+        if opt.bary {
+            f2 = f2.push_next(&mut bary);
+        }
+        if opt.interlock {
+            f2 = f2.push_next(&mut interlock);
+        }
+        unsafe { instance.get_physical_device_features2(pd, &mut f2) };
+        f.core = f2.features;
+    }
+    fn unlinked<T: Copy>(mut t: T, next: impl FnOnce(&mut T)) -> T {
+        next(&mut t);
+        t
+    }
+    let null = std::ptr::null_mut();
+    f.v11 = unlinked(v11, |t| t.p_next = null);
+    f.v12 = unlinked(v12, |t| t.p_next = null);
+    f.v13 = unlinked(v13, |t| t.p_next = null);
+    f.mutable = unlinked(mutable, |t| t.p_next = null);
+    f.robustness2 = unlinked(robustness2, |t| t.p_next = null);
+    f.mesh = unlinked(mesh, |t| t.p_next = null);
+    f.ray_query = unlinked(ray_query, |t| t.p_next = null);
+    f.accel = unlinked(accel, |t| t.p_next = null);
+    f.int64_image = unlinked(int64_image, |t| t.p_next = null);
+    f.bary = unlinked(bary, |t| t.p_next = null);
+    f.interlock = unlinked(interlock, |t| t.p_next = null);
+    f
+}
+
+/// What the port cannot run without, by name, and whether `f` has it.
+fn required(f: &Features) -> Vec<(&'static str, bool)> {
+    let on = |b: vk::Bool32| b == vk::TRUE;
+    let (c, v11, v12, v13) = (&f.core, &f.v11, &f.v12, &f.v13);
+    vec![
+        ("robustBufferAccess", on(c.robust_buffer_access)),
+        ("imageCubeArray", on(c.image_cube_array)),
+        ("independentBlend", on(c.independent_blend)),
+        ("geometryShader (rectangle lists)", on(c.geometry_shader)),
+        ("sampleRateShading", on(c.sample_rate_shading)),
+        ("multiDrawIndirect", on(c.multi_draw_indirect)),
+        (
+            "drawIndirectFirstInstance",
+            on(c.draw_indirect_first_instance),
+        ),
+        ("depthClamp", on(c.depth_clamp)),
+        ("depthBiasClamp", on(c.depth_bias_clamp)),
+        ("samplerAnisotropy", on(c.sampler_anisotropy)),
+        ("textureCompressionBC", on(c.texture_compression_bc)),
+        (
+            "fragmentStoresAndAtomics",
+            on(c.fragment_stores_and_atomics),
+        ),
+        (
+            "vertexPipelineStoresAndAtomics",
+            on(c.vertex_pipeline_stores_and_atomics),
+        ),
+        (
+            "shaderImageGatherExtended",
+            on(c.shader_image_gather_extended),
+        ),
+        (
+            "shaderStorageImageExtendedFormats",
+            on(c.shader_storage_image_extended_formats),
+        ),
+        (
+            "shaderStorageImageReadWithoutFormat",
+            on(c.shader_storage_image_read_without_format),
+        ),
+        (
+            "shaderStorageImageWriteWithoutFormat",
+            on(c.shader_storage_image_write_without_format),
+        ),
+        ("shaderClipDistance", on(c.shader_clip_distance)),
+        ("shaderCullDistance", on(c.shader_cull_distance)),
+        ("shaderFloat64", on(c.shader_float64)),
+        ("shaderInt64", on(c.shader_int64)),
+        ("shaderInt16", on(c.shader_int16)),
+        ("shaderDrawParameters", on(v11.shader_draw_parameters)),
+        ("runtimeDescriptorArray", on(v12.runtime_descriptor_array)),
+        (
+            "descriptorBindingPartiallyBound",
+            on(v12.descriptor_binding_partially_bound),
+        ),
+        (
+            "descriptorBindingUpdateUnusedWhilePending",
+            on(v12.descriptor_binding_update_unused_while_pending),
+        ),
+        (
+            "descriptorBindingSampledImageUpdateAfterBind",
+            on(v12.descriptor_binding_sampled_image_update_after_bind),
+        ),
+        (
+            "descriptorBindingStorageImageUpdateAfterBind",
+            on(v12.descriptor_binding_storage_image_update_after_bind),
+        ),
+        (
+            "descriptorBindingStorageBufferUpdateAfterBind",
+            on(v12.descriptor_binding_storage_buffer_update_after_bind),
+        ),
+        (
+            "descriptorBindingUniformTexelBufferUpdateAfterBind",
+            on(v12.descriptor_binding_uniform_texel_buffer_update_after_bind),
+        ),
+        (
+            "descriptorBindingStorageTexelBufferUpdateAfterBind",
+            on(v12.descriptor_binding_storage_texel_buffer_update_after_bind),
+        ),
+        (
+            "shaderSampledImageArrayNonUniformIndexing",
+            on(v12.shader_sampled_image_array_non_uniform_indexing),
+        ),
+        (
+            "shaderStorageImageArrayNonUniformIndexing",
+            on(v12.shader_storage_image_array_non_uniform_indexing),
+        ),
+        (
+            "shaderStorageBufferArrayNonUniformIndexing",
+            on(v12.shader_storage_buffer_array_non_uniform_indexing),
+        ),
+        (
+            "shaderUniformTexelBufferArrayNonUniformIndexing",
+            on(v12.shader_uniform_texel_buffer_array_non_uniform_indexing),
+        ),
+        (
+            "shaderStorageTexelBufferArrayNonUniformIndexing",
+            on(v12.shader_storage_texel_buffer_array_non_uniform_indexing),
+        ),
+        ("timelineSemaphore", on(v12.timeline_semaphore)),
+        ("bufferDeviceAddress", on(v12.buffer_device_address)),
+        ("scalarBlockLayout", on(v12.scalar_block_layout)),
+        ("hostQueryReset", on(v12.host_query_reset)),
+        ("drawIndirectCount", on(v12.draw_indirect_count)),
+        ("shaderOutputLayer", on(v12.shader_output_layer)),
+        (
+            "shaderOutputViewportIndex",
+            on(v12.shader_output_viewport_index),
+        ),
+        (
+            "samplerMirrorClampToEdge",
+            on(v12.sampler_mirror_clamp_to_edge),
+        ),
+        ("synchronization2", on(v13.synchronization2)),
+        ("dynamicRendering", on(v13.dynamic_rendering)),
+        ("maintenance4", on(v13.maintenance4)),
+        (
+            "shaderDemoteToHelperInvocation",
+            on(v13.shader_demote_to_helper_invocation),
+        ),
+        ("subgroupSizeControl", on(v13.subgroup_size_control)),
+        ("computeFullSubgroups", on(v13.compute_full_subgroups)),
+        (
+            "mutableDescriptorType",
+            on(f.mutable.mutable_descriptor_type),
+        ),
+        (
+            "robustBufferAccess2",
+            on(f.robustness2.robust_buffer_access2),
+        ),
+        ("robustImageAccess2", on(f.robustness2.robust_image_access2)),
+        ("nullDescriptor", on(f.robustness2.null_descriptor)),
+    ]
+}
+
+impl Device {
+    /// The instance and the first device (by [`DeviceOptions::device`], else discrete first)
+    /// that has everything required, with everything it has of the rest enabled.
+    pub fn new(options: &DeviceOptions) -> Result<Arc<Self>> {
+        let entry = unsafe { ash::Entry::load() }.map_err(|e| Error::Load(e.to_string()))?;
+        let version = unsafe { entry.try_enumerate_instance_version() }
+            .map_err(vk_err("vkEnumerateInstanceVersion"))?
+            .unwrap_or(vk::API_VERSION_1_0);
+        if version < vk::API_VERSION_1_3 {
+            return Err(Error::Load(format!(
+                "the Vulkan loader is {}.{}; 1.3 is needed",
+                vk::api_version_major(version),
+                vk::api_version_minor(version)
+            )));
+        }
+        let validation =
+            options.validation || std::env::var_os("LARP_VK_VALIDATION").is_some_and(|v| v != "0");
+        let layer = c"VK_LAYER_KHRONOS_validation";
+        let has_layer = validation
+            && unsafe { entry.enumerate_instance_layer_properties() }
+                .unwrap_or_default()
+                .iter()
+                .any(|l| l.layer_name_as_c_str() == Ok(layer));
+        if validation && !has_layer {
+            tracing::warn!(
+                "Vulkan validation asked for, but the Khronos validation layer is not installed"
+            );
+        }
+        let mut layers: Vec<*const c_char> = Vec::new();
+        let mut instance_exts: Vec<*const c_char> = options
+            .surface_extensions
+            .iter()
+            .map(|e| e.as_ptr())
+            .collect();
+        if has_layer {
+            layers.push(layer.as_ptr());
+            instance_exts.push(ash::ext::debug_utils::NAME.as_ptr());
+        }
+        let app = vk::ApplicationInfo::default()
+            .application_name(c"bandaid")
+            .engine_name(c"larp")
+            .api_version(vk::API_VERSION_1_3);
+        let info = vk::InstanceCreateInfo::default()
+            .application_info(&app)
+            .enabled_layer_names(&layers)
+            .enabled_extension_names(&instance_exts);
+        let instance =
+            unsafe { entry.create_instance(&info, None) }.map_err(vk_err("vkCreateInstance"))?;
+        let validation_errors = Box::new(AtomicU32::new(0));
+        let debug = if has_layer {
+            let du = ash::ext::debug_utils::Instance::new(&entry, &instance);
+            let info = vk::DebugUtilsMessengerCreateInfoEXT::default()
+                .message_severity(
+                    vk::DebugUtilsMessageSeverityFlagsEXT::ERROR
+                        | vk::DebugUtilsMessageSeverityFlagsEXT::WARNING,
+                )
+                .message_type(
+                    vk::DebugUtilsMessageTypeFlagsEXT::VALIDATION
+                        | vk::DebugUtilsMessageTypeFlagsEXT::PERFORMANCE,
+                )
+                .pfn_user_callback(Some(debug_message))
+                .user_data(&*validation_errors as *const AtomicU32 as *mut _);
+            match unsafe { du.create_debug_utils_messenger(&info, None) } {
+                Ok(m) => Some((du, m)),
+                Err(e) => {
+                    tracing::warn!("no validation messages: {e}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        match Self::open(&entry, &instance, options) {
+            Ok((physical, raw, caps, props, memory, queues)) => {
+                let push = ash::khr::push_descriptor::Device::new(&instance, &raw);
+                Ok(Arc::new(Self {
+                    entry,
+                    instance,
+                    physical,
+                    raw,
+                    push,
+                    caps,
+                    props,
+                    memory,
+                    queues,
+                    debug,
+                    validation_errors,
+                }))
+            }
+            Err(e) => {
+                unsafe {
+                    if let Some((du, m)) = debug {
+                        du.destroy_debug_utils_messenger(m, None);
+                    }
+                    instance.destroy_instance(None);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn open(
+        _entry: &ash::Entry,
+        instance: &ash::Instance,
+        options: &DeviceOptions,
+    ) -> Result<(
+        vk::PhysicalDevice,
+        ash::Device,
+        Caps,
+        vk::PhysicalDeviceProperties,
+        vk::PhysicalDeviceMemoryProperties,
+        [Queue; 3],
+    )> {
+        let wanted = options
+            .device
+            .clone()
+            .or_else(|| std::env::var("LARP_VK_DEVICE").ok());
+        let mut devices = unsafe { instance.enumerate_physical_devices() }
+            .map_err(vk_err("vkEnumeratePhysicalDevices"))?;
+        let rank = |t: vk::PhysicalDeviceType| match t {
+            vk::PhysicalDeviceType::DISCRETE_GPU => 0,
+            vk::PhysicalDeviceType::INTEGRATED_GPU => 1,
+            vk::PhysicalDeviceType::VIRTUAL_GPU => 2,
+            _ => 3,
+        };
+        devices.sort_by_key(|&pd| {
+            rank(unsafe { instance.get_physical_device_properties(pd) }.device_type)
+        });
+        let mut refused = Vec::new();
+        for pd in devices {
+            let props = unsafe { instance.get_physical_device_properties(pd) };
+            let name = props
+                .device_name_as_c_str()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if let Some(w) = &wanted
+                && !name.to_lowercase().contains(&w.to_lowercase())
+            {
+                continue;
+            }
+            let mut lacks = Vec::new();
+            if props.api_version < vk::API_VERSION_1_3 {
+                lacks.push("Vulkan 1.3".to_owned());
+                refused.push((name, lacks));
+                continue;
+            }
+            let exts =
+                unsafe { instance.enumerate_device_extension_properties(pd) }.unwrap_or_default();
+            let has = |n: &CStr| exts.iter().any(|e| e.extension_name_as_c_str() == Ok(n));
+            lacks.extend(
+                REQUIRED_EXTENSIONS
+                    .iter()
+                    .filter(|n| !has(n))
+                    .map(|n| n.to_string_lossy().into_owned()),
+            );
+            let mut opt = Optional::of(&has);
+            // A swap chain needs the instance's surface extension.
+            opt.swapchain &= options
+                .surface_extensions
+                .iter()
+                .any(|e| e.as_c_str() == ash::khr::surface::NAME);
+            let f = query(instance, pd, &opt);
+            lacks.extend(
+                required(&f)
+                    .into_iter()
+                    .filter(|r| !r.1)
+                    .map(|r| r.0.to_owned()),
+            );
+            let mut sub = vk::PhysicalDeviceSubgroupProperties::default();
+            let mut size = vk::PhysicalDeviceSubgroupSizeControlProperties::default();
+            let mut p2 = vk::PhysicalDeviceProperties2::default()
+                .push_next(&mut sub)
+                .push_next(&mut size);
+            unsafe { instance.get_physical_device_properties2(pd, &mut p2) };
+            if !sub.supported_operations.contains(SUBGROUP_OPS) {
+                lacks.push(format!(
+                    "subgroup operations {:?}",
+                    SUBGROUP_OPS & !sub.supported_operations
+                ));
+            }
+            let stages = vk::ShaderStageFlags::COMPUTE | vk::ShaderStageFlags::FRAGMENT;
+            if !sub.supported_stages.contains(stages) {
+                lacks.push("subgroup operations in pixel and compute programs".to_owned());
+            }
+            if !lacks.is_empty() {
+                refused.push((name, lacks));
+                continue;
+            }
+            let caps = Caps {
+                mesh_shader: opt.mesh && f.mesh.mesh_shader == vk::TRUE,
+                ray_query: opt.ray_query
+                    && f.ray_query.ray_query == vk::TRUE
+                    && f.accel.acceleration_structure == vk::TRUE,
+                external_memory_host: opt.external_memory_host,
+                image_atomic_int64: opt.int64_image
+                    && f.int64_image.shader_image_int64_atomics == vk::TRUE,
+                barycentrics: opt.bary && f.bary.fragment_shader_barycentric == vk::TRUE,
+                stencil_export: opt.stencil_export,
+                pixel_interlock: opt.interlock
+                    && f.interlock.fragment_shader_pixel_interlock == vk::TRUE,
+                float16: f.v12.shader_float16 == vk::TRUE,
+                swapchain: opt.swapchain,
+                subgroup_sizes: (size.min_subgroup_size, size.max_subgroup_size),
+                vertex_subgroups: sub.supported_stages.contains(vk::ShaderStageFlags::VERTEX),
+            };
+            let (raw, queues) = Self::create(instance, pd, &opt, f)?;
+            let memory = unsafe { instance.get_physical_device_memory_properties(pd) };
+            tracing::info!("Vulkan device: {name} ({caps:?})");
+            return Ok((pd, raw, caps, props, memory, queues));
+        }
+        Err(Error::NoDevice(refused))
+    }
+
+    /// The device with every feature `f` has (the queried structures enabled as they came) and
+    /// its queues.
+    fn create(
+        instance: &ash::Instance,
+        pd: vk::PhysicalDevice,
+        opt: &Optional,
+        f: Features,
+    ) -> Result<(ash::Device, [Queue; 3])> {
+        let families = unsafe { instance.get_physical_device_queue_family_properties(pd) };
+        let find = |want: vk::QueueFlags, not: vk::QueueFlags| {
+            families
+                .iter()
+                .position(|q| q.queue_flags.contains(want) && !q.queue_flags.intersects(not))
+                .map(|i| i as u32)
+        };
+        let graphics = find(
+            vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE,
+            vk::QueueFlags::empty(),
+        )
+        .ok_or_else(|| Error::Other("no queue family does graphics and compute".into()))?;
+        let compute = find(vk::QueueFlags::COMPUTE, vk::QueueFlags::GRAPHICS).unwrap_or(graphics);
+        let transfer = find(
+            vk::QueueFlags::TRANSFER,
+            vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE,
+        )
+        .unwrap_or(compute);
+        // The compute queue is a second queue of the graphics family where there is no
+        // compute-only family but the graphics one has two.
+        let mut counts: Vec<(u32, u32)> = Vec::new();
+        let mut take = |family: u32| -> u32 {
+            let available = families[family as usize].queue_count;
+            match counts.iter_mut().find(|c| c.0 == family) {
+                Some(c) if c.1 < available => {
+                    c.1 += 1;
+                    c.1 - 1
+                }
+                Some(_) => available - 1,
+                None => {
+                    counts.push((family, 1));
+                    0
+                }
+            }
+        };
+        let picks = [
+            (graphics, take(graphics)),
+            (compute, take(compute)),
+            (transfer, take(transfer)),
+        ];
+        let priorities = [1.0f32; 4];
+        let queue_infos: Vec<_> = counts
+            .iter()
+            .map(|&(family, n)| {
+                vk::DeviceQueueCreateInfo::default()
+                    .queue_family_index(family)
+                    .queue_priorities(&priorities[..n as usize])
+            })
+            .collect();
+        let mut names: Vec<*const c_char> =
+            REQUIRED_EXTENSIONS.iter().map(|n| n.as_ptr()).collect();
+        names.extend(opt.extensions().iter().map(|n| n.as_ptr()));
+        let (mut v11, mut v12, mut v13) = (f.v11, f.v12, f.v13);
+        let (mut mutable, mut robustness2) = (f.mutable, f.robustness2);
+        let (mut mesh, mut ray_query, mut accel, mut int64_image) =
+            (f.mesh, f.ray_query, f.accel, f.int64_image);
+        let (mut bary, mut interlock) = (f.bary, f.interlock);
+        // Task programs are not translated; their pipeline statistics would cost the mesh
+        // pipelines for nothing.
+        mesh.task_shader = vk::FALSE;
+        mesh.mesh_shader_queries = vk::FALSE;
+        mesh.multiview_mesh_shader = vk::FALSE;
+        mesh.primitive_fragment_shading_rate_mesh_shader = vk::FALSE;
+        // (a host-side build of acceleration structures is not used)
+        accel.acceleration_structure_host_commands = vk::FALSE;
+        accel.acceleration_structure_capture_replay = vk::FALSE;
+        let mut f2 = vk::PhysicalDeviceFeatures2::default()
+            .features(f.core)
+            .push_next(&mut v11)
+            .push_next(&mut v12)
+            .push_next(&mut v13)
+            .push_next(&mut mutable)
+            .push_next(&mut robustness2);
+        if opt.mesh {
+            f2 = f2.push_next(&mut mesh);
+        }
+        if opt.ray_query {
+            f2 = f2.push_next(&mut ray_query).push_next(&mut accel);
+        }
+        if opt.int64_image {
+            f2 = f2.push_next(&mut int64_image);
+        }
+        if opt.bary {
+            f2 = f2.push_next(&mut bary);
+        }
+        if opt.interlock {
+            f2 = f2.push_next(&mut interlock);
+        }
+        let info = vk::DeviceCreateInfo::default()
+            .queue_create_infos(&queue_infos)
+            .enabled_extension_names(&names)
+            .push_next(&mut f2);
+        let raw =
+            unsafe { instance.create_device(pd, &info, None) }.map_err(vk_err("vkCreateDevice"))?;
+        let mut made: Vec<((u32, u32), Queue)> = Vec::new();
+        let queues = picks.map(|(family, index)| {
+            if let Some((_, q)) = made.iter().find(|m| m.0 == (family, index)) {
+                return q.clone();
+            }
+            let q = Queue {
+                raw: unsafe { raw.get_device_queue(family, index) },
+                family,
+                lock: Arc::new(Mutex::new(())),
+            };
+            made.push(((family, index), q.clone()));
+            q
+        });
+        Ok((raw, queues))
+    }
+
+    pub fn queue(&self, kind: QueueKind) -> &Queue {
+        &self.queues[kind as usize]
+    }
+
+    /// Validation errors reported so far (0 without validation).
+    pub fn validation_errors(&self) -> u32 {
+        self.validation_errors.load(Ordering::Relaxed)
+    }
+
+    /// Whether the validation layer is on.
+    pub fn validating(&self) -> bool {
+        self.debug.is_some()
+    }
+
+    /// The device's name.
+    pub fn name(&self) -> String {
+        self.props
+            .device_name_as_c_str()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    }
+
+    /// Waits until the device is idle.
+    pub fn wait_idle(&self) -> Result<()> {
+        // (every queue's lock: vkDeviceWaitIdle uses them all)
+        let _locks: Vec<_> = self
+            .queues
+            .iter()
+            .map(|q| q.lock.lock().unwrap_or_else(|e| e.into_inner()))
+            .collect();
+        unsafe { self.raw.device_wait_idle() }.map_err(vk_err("vkDeviceWaitIdle"))
+    }
+
+    /// A memory type with `flags` among `bits`, the first that has them.
+    pub(crate) fn memory_type(&self, bits: u32, flags: vk::MemoryPropertyFlags) -> Option<u32> {
+        (0..self.memory.memory_type_count).find(|&i| {
+            bits >> i & 1 != 0
+                && self.memory.memory_types[i as usize]
+                    .property_flags
+                    .contains(flags)
+        })
+    }
+}
+
+impl Drop for Device {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.raw.device_wait_idle();
+            self.raw.destroy_device(None);
+            if let Some((du, m)) = self.debug.take() {
+                du.destroy_debug_utils_messenger(m, None);
+            }
+            self.instance.destroy_instance(None);
+        }
+    }
+}
+
+unsafe extern "system" fn debug_message(
+    severity: vk::DebugUtilsMessageSeverityFlagsEXT,
+    _kind: vk::DebugUtilsMessageTypeFlagsEXT,
+    data: *const vk::DebugUtilsMessengerCallbackDataEXT<'_>,
+    user: *mut std::ffi::c_void,
+) -> vk::Bool32 {
+    let text = unsafe { data.as_ref() }
+        .and_then(|d| unsafe { d.message_as_c_str() })
+        .map(|m| m.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if severity.contains(vk::DebugUtilsMessageSeverityFlagsEXT::ERROR) {
+        if let Some(count) = unsafe { (user as *const AtomicU32).as_ref() } {
+            count.fetch_add(1, Ordering::Relaxed);
+        }
+        tracing::error!("Vulkan: {text}");
+        eprintln!("Vulkan validation: {text}");
+    } else {
+        tracing::warn!("Vulkan: {text}");
+    }
+    vk::FALSE
+}

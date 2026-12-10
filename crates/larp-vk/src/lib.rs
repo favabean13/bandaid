@@ -1,0 +1,40 @@
+//! The Vulkan host of the native port (`docs/vulkan-port.md`): what `larp-gpu` asks of the PC's
+//! graphics API, on Vulkan 1.3 instead of D3D12.
+//!
+//! The interface keeps D3D12's shape, so that `larp-gpu`'s calls move over one for one: a
+//! [`Device`] with three queues, [`Fence`]s with values (timeline semaphores), [`Heap`]s with
+//! buffers and images placed in them, a view heap and a sampler heap indexed directly by the
+//! programs ([`DescriptorHeaps`]), root signatures as pipeline layouts ([`RootLayout`]), and
+//! [`List`]s recorded with resource states rather than image layouts.
+//!
+//! The bindings follow the translator's (`larp_shader::emit::translate_spirv`):
+//!
+//! | D3D12 | here |
+//! |---|---|
+//! | user data, `b0, space0` | set 0, binding 0: a dynamic uniform buffer into a ring, one offset per draw |
+//! | static samplers `s<n>, space0` | set 0, binding 768 + n: immutable samplers |
+//! | root CBVs, SRVs, UAVs of parameter n (`space1`) | set 1 (push descriptors): bindings n, 256 + n, 512 + n |
+//! | the view heap | set 2, binding 0: one array of mutable descriptors (any view type per slot) |
+//! | the sampler heap | set 3, binding 0: an array of samplers |
+//!
+//! Nothing here is Windows-only but the window surface, so the crate builds and its tests run
+//! on any system with a Vulkan driver (a software one does: Mesa's lavapipe).
+
+mod descriptor;
+mod device;
+mod error;
+mod fence;
+mod list;
+mod memory;
+mod pipeline;
+mod root;
+
+pub use ash::vk;
+pub use descriptor::{DescriptorHeaps, View};
+pub use device::{Caps, Device, DeviceOptions, Queue, QueueKind};
+pub use error::{Error, Result};
+pub use fence::Fence;
+pub use list::{Barrier, List, State};
+pub use memory::{Buffer, Heap, HeapKind, Image, ImageDesc};
+pub use pipeline::Pipeline;
+pub use root::{RootLayout, RootShape};

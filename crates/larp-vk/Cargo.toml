@@ -1,0 +1,19 @@
+[package]
+name = "larp-vk"
+description = "The Vulkan host: D3D12-shaped devices, heaps, descriptor heaps, pipelines and command lists on Vulkan 1.3."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ash = "0.38.0"
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+larp-shader.workspace = true
+
+[lints]
+workspace = true
