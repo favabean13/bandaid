@@ -9,6 +9,8 @@
 
 use std::collections::{BTreeSet, HashMap};
 
+pub mod cfg;
+
 /// The SPIR-V version written: 1.6, Vulkan 1.3's.
 pub const VERSION: u32 = 0x0001_0600;
 /// The generator word: no registered tool number (0), version 1.
@@ -421,7 +423,10 @@ pub fn string(s: &str) -> Vec<u32> {
     while bytes.len() % 4 != 0 {
         bytes.push(0);
     }
-    bytes.chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+    bytes
+        .chunks(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect()
 }
 
 /// A module being built.
@@ -447,7 +452,10 @@ pub struct Builder {
 
 impl Builder {
     pub fn new() -> Self {
-        Self { bound: 1, ..Self::default() }
+        Self {
+            bound: 1,
+            ..Self::default()
+        }
     }
 
     /// A fresh id.
@@ -571,8 +579,21 @@ impl Builder {
     /// `OpTypeImage`: sampled type, dimensionality, depth, arrayed, multisampled, sampled (1 with a
     /// sampler, 2 storage), format (0 unknown).
     #[allow(clippy::too_many_arguments)]
-    pub fn ty_image(&mut self, sampled_type: u32, dim: u32, depth: u32, arrayed: u32, ms: u32, sampled: u32, format: u32) -> u32 {
-        self.made(op::TYPE_IMAGE, None, &[sampled_type, dim, depth, arrayed, ms, sampled, format])
+    pub fn ty_image(
+        &mut self,
+        sampled_type: u32,
+        dim: u32,
+        depth: u32,
+        arrayed: u32,
+        ms: u32,
+        sampled: u32,
+        format: u32,
+    ) -> u32 {
+        self.made(
+            op::TYPE_IMAGE,
+            None,
+            &[sampled_type, dim, depth, arrayed, ms, sampled, format],
+        )
     }
     pub fn ty_sampler(&mut self) -> u32 {
         self.made(op::TYPE_SAMPLER, None, &[])
@@ -601,7 +622,12 @@ impl Builder {
     }
 
     /// A struct decorated by `decorate`, made once per `name`.
-    pub fn named_struct(&mut self, name: &str, members: &[u32], decorate: impl FnOnce(&mut Self, u32)) -> u32 {
+    pub fn named_struct(
+        &mut self,
+        name: &str,
+        members: &[u32],
+        decorate: impl FnOnce(&mut Self, u32),
+    ) -> u32 {
         self.named(name, |b, id| {
             decorate(b, id);
             let mut words = Vec::new();
@@ -638,7 +664,15 @@ impl Builder {
     }
 
     pub fn const_bool(&mut self, ty: u32, v: bool) -> u32 {
-        self.made(if v { op::CONSTANT_TRUE } else { op::CONSTANT_FALSE }, Some(ty), &[])
+        self.made(
+            if v {
+                op::CONSTANT_TRUE
+            } else {
+                op::CONSTANT_FALSE
+            },
+            Some(ty),
+            &[],
+        )
     }
     pub fn const_u32(&mut self, ty: u32, v: u32) -> u32 {
         self.made(op::CONSTANT, Some(ty), &[v])
@@ -690,7 +724,14 @@ impl Builder {
         }
         // Logical addressing, or 64-bit physical storage buffer addresses when they are used;
         // the GLSL450 memory model (Vulkan's default without the Vulkan memory model).
-        let addressing = if self.capabilities.contains(&cap::PHYSICAL_STORAGE_BUFFER_ADDRESSES) { 5348 } else { 0 };
+        let addressing = if self
+            .capabilities
+            .contains(&cap::PHYSICAL_STORAGE_BUFFER_ADDRESSES)
+        {
+            5348
+        } else {
+            0
+        };
         inst(&mut out, op::MEMORY_MODEL, &[addressing, 1]);
         out.extend(&self.entry_points);
         out.extend(&self.modes);
@@ -725,7 +766,11 @@ pub fn validate(words: &[u32]) -> Option<Result<(), String>> {
     Some(if out.status.success() {
         Ok(())
     } else {
-        Err(format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+        Err(format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        ))
     })
 }
 
