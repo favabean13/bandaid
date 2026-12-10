@@ -1,0 +1,109 @@
+# Native Vulkan port
+
+Goal: bandaid runs the title on Vulkan itself, on Windows, with no D3D12 on the host and no
+translation layer (Proton, vkd3d-proton) under it. This file is the plan and the record of where the
+port stands.
+
+## What changes and what stays
+
+The title speaks D3D12.X. Nothing about that changes: `larp-hle` still hands the title its device,
+`larp-gpu` still implements the D3D12.X objects the title calls (devices, lists, heaps, root
+signatures, pipelines, queries), and `larp-shader` still decodes the console's GFX10 programs. What the
+port replaces is the **host** side, everything bandaid itself asks of the PC's graphics API:
+
+| Part | Today | Port |
+|---|---|---|
+| Title programs (`larp-shader`) | GFX10 → IR → an in-memory DXIL module (`emit::bitcode::Module`) → DXIL container | the same module → SPIR-V (`emit::spirv`), so all of `lower.rs`, the rules by hash and the ray-query sites stay shared |
+| Replacement programs (`shaders/replace/`) | dxc → DXIL (`apps/larp/build.rs`) | dxc `-spirv` (`scripts/compile_spirv.py`, same binding rule as the translator) |
+| The layer's own programs (`mvfg.hlsl`, NIS, HLSL strings in `host.rs`, `indirect.rs`, `rt.rs`, `rrdecode.rs`, `planes.rs`, `postfx.rs`) | `D3DCompile` (FXC, cs_5_1) at run time | compiled to SPIR-V at build time (the strings moved to files; `format!` parameters become specialisation constants or defines) |
+| The host API (`larp-gpu`, ~153k lines, 67 files touch D3D12) | D3D12 + DXGI | Vulkan 1.3 (below) |
+| Memory allocator | D3D12 Memory Allocator | Vulkan Memory Allocator |
+| Swap chain, HDR, pacing | DXGI, Reflex through NVAPI | `VK_KHR_swapchain` on a Win32 surface, `VK_EXT_swapchain_colorspace` + `VK_EXT_hdr_metadata`, `VK_NV_low_latency2` |
+| Upscalers and frame generation | NGX D3D12, FidelityFX D3D12, Streamline D3D12, DittoSR | NGX Vulkan, FidelityFX SDK Vulkan backend, Streamline Vulkan, DittoSR (no Vulkan path known: dropped until it has one) |
+| F10 menu, F9 panel | Dear ImGui D3D12 backend | Dear ImGui Vulkan backend (`imgui_impl_vulkan`, same version, in `third-party/`) |
+| Crash breadcrumbs | DRED, Aftermath D3D12 | `VK_EXT_device_fault`, `VK_NV_device_diagnostic_checkpoints`, Aftermath Vulkan |
+| CPU-visible card memory | NVAPI CVV (`LARP_CVV`) | `DEVICE_LOCAL | HOST_VISIBLE` memory types (resizable BAR): no vendor API |
+
+## Host requirements
+
+Vulkan 1.3 with: `descriptorIndexing` (update-after-bind, partially bound, runtime arrays),
+`VK_EXT_descriptor_buffer` (or `VK_EXT_mutable_descriptor_type` as the fallback), `bufferDeviceAddress`,
+`scalarBlockLayout`, `shaderInt64`, `shaderInt16`/`shaderFloat16` (the translator's 16-bit paths),
+`VK_EXT_subgroup_size_control` (32-lane waves; 64 where the console program needs them),
+`VK_KHR_shader_maximal_reconvergence`, `VK_EXT_mesh_shader`, `VK_KHR_acceleration_structure` +
+`VK_KHR_ray_query`, `VK_EXT_external_memory_host` (the title's memory seen by the card in place),
+`VK_EXT_robustness2` (`robustBufferAccess2`, `nullDescriptor`: D3D12 reads zeros past a view's end
+and through a null view, and the translation relies on both), `timelineSemaphore`, `synchronization2`, `dynamicRendering`, `VK_EXT_extended_dynamic_state` 1-3,
+sparse binding and residency (reserved resources), `VK_EXT_shader_demote_to_helper_invocation`,
+`VK_KHR_shader_quad_control` where present, `VK_EXT_shader_image_atomic_int64`,
+storage images without format.
+
+That is any current NVIDIA (RTX 20 and later) or AMD (RX 6000 and later) driver on Windows; Intel Arc
+lacks some of it (64-bit image atomics) and would need fallbacks.
+
+## The host side, D3D12 → Vulkan
+
+| D3D12 as `larp-gpu` uses it | Vulkan |
+|---|---|
+| `ID3D12Device`, queues (direct, compute, copy) | `VkDevice`, a graphics, an async compute and a transfer queue family |
+| `ID3D12Fence` | timeline semaphores (CPU waits: `vkWaitSemaphores`) |
+| command allocators, lists | command pools (one per recording thread and frame), command buffers |
+| shader-visible CBV/SRV/UAV heap of 1,000,000 views, directly indexed (SM 6.6) | one descriptor buffer (or one update-after-bind mutable descriptor set) holding sampled images, storage images, uniform/storage texel buffers, storage buffers and uniform buffers at the same index: the SPIR-V reads `set 2, binding 0` as an array of each type |
+| sampler heap, directly indexed | `set 3, binding 0`: a sampler descriptor buffer |
+| root signature | one pipeline layout per stage kind: user data in push constants (`b0, space0`), root views as 64-bit buffer device addresses beside it, static samplers as immutable samplers in `set 0` |
+| root constants beyond the push-constant limit (128 bytes is all that is guaranteed; 256 on current desktop drivers) | the user data in a per-draw ring buffer, its address in push constants |
+| `CreatePlacedResource`, `CreateHeap` | `VkDeviceMemory` per heap, `vkBind{Buffer,Image}Memory` at the offset |
+| `OpenExistingHeapFromAddress` (title memory) | `VK_EXT_external_memory_host` import of the same pages |
+| reserved resources, `UpdateTileMappings` | sparse resources, `vkQueueBindSparse` |
+| `ResourceBarrier` with resource states (70 call sites) | `vkCmdPipelineBarrier2`; image layouts tracked per subresource by the layer (D3D12 states carry no layout) |
+| `OMSetRenderTargets`, clears | dynamic rendering (`vkCmdBeginRendering`), `vkCmdClearAttachments` / `vkCmdClearColorImage` |
+| graphics and mesh pipeline states | pipelines with the D3D12-shaped state dynamic (extended dynamic state 3), formats from the PSO description; `VkPipelineCache` beside the translation cache |
+| `ExecuteIndirect` with command signatures | `vkCmdDrawIndirectCount`, `vkCmdDispatchIndirect`, `vkCmdDrawMeshTasksIndirectCountEXT`; a signature that changes root constants per draw: `VK_EXT_device_generated_commands`, else a compute pass that expands it |
+| query heaps, `ResolveQueryData` | query pools, `vkCmdCopyQueryPoolResults` |
+| `WriteBufferImmediate` | `vkCmdUpdateBuffer` / `vkCmdFillBuffer` (ordered by a barrier), `VK_AMD_buffer_marker` where present |
+| `BuildRaytracingAccelerationStructure` | `vkCmdBuildAccelerationStructuresKHR` (the layer already builds the host structures from the title's: `rt.rs`, `bvh.rs`) |
+| `IDXGISwapChain`, `Present` | `VkSwapchainKHR` on `vkCreateWin32SurfaceKHR`, `vkQueuePresentKHR` |
+
+The translated programs' binding contract (`larp_shader::emit`'s module comment) changes in one place:
+registers become Vulkan bindings by a fixed rule, the same one `scripts/compile_spirv.py` applies to the
+replacement programs:
+
+- register space N → descriptor set N; binding = register + 0 (b), + 256 (t), + 512 (u), + 768 (s);
+- `ResourceDescriptorHeap` → set 2, binding 0; `SamplerDescriptorHeap` → set 3, binding 0;
+- user data (`b0, space0`): a push-constant block.
+
+## How it is built, in order
+
+Each milestone builds and is checked on its own. Milestones 1 and 2 are checked offline (any OS, no
+GPU). From milestone 3 on, each needs Windows, a GPU and the game to check.
+
+1. **Replacement and layer programs to SPIR-V.** `scripts/compile_spirv.py`. *Check:* every file
+   compiles and passes `spirv-val`.
+2. **The translator's SPIR-V backend** (`larp-shader`, `emit::spirv`, `emit::to_spirv`): the module
+   `lower.rs` builds is written as SPIR-V instead of DXIL; control flow structured (merge and
+   continue blocks), phis kept, each `dx.op` class mapped. *Check:* synthetic console programs
+   (the tests' GFX10 assembler) translate to modules `spirv-val` accepts; then, with the game's
+   programs, `larp translate --spirv` over the whole cache (the census reports which fail).
+3. **A Vulkan device beside D3D12** (`larp-gpu`, feature `vulkan`): instance, device, queues,
+   allocator, Win32 surface and swap chain, the overlay drawn with ImGui's Vulkan backend. *Check:*
+   bandaid starts, shows the F10 menu over a cleared screen.
+4. **Resources and memory**: heaps, placed and committed resources, title memory imported, the fed
+   heap's copies, the texture paths, sparse resources. *Check:* the title's loading screen.
+5. **Descriptors and pipelines**: the descriptor buffers, pipeline layouts, compute and graphics and
+   mesh pipelines from the SPIR-V backend, barriers with layout tracking, dynamic rendering.
+   *Check:* the menu, then the first scene.
+6. **Ray tracing, indirect execution, queries.** *Check:* the city with shadows and reflections; the
+   performance panel's timings.
+7. **Presentation and the rest**: HDR, pacing and low latency, DLSS, FSR, frame generation,
+   breadcrumbs. *Check:* each switch of the README.
+8. **D3D12 removed** from the host side (or kept as a build feature while Vulkan is proven).
+
+## Status
+
+- [x] 1. `scripts/compile_spirv.py`: all 95 programs compile (85 replacements, 8 MVFG passes, NIS SDR
+  and HDR) with dxc 1.10.2611 and pass `spirv-val --target-env vulkan1.3 --scalar-block-layout`. Six
+  replacements needed `ret.x` → `ret` in their SPIRV-Cross `spvTextureSize(Texture1D ...)` helper (a
+  scalar's swizzle as an `out` argument crashes dxc's SPIR-V backend); their DXIL is byte-identical.
+  `[WaveSize(32)]` gives a warning: the host asks for 32-lane subgroups at pipeline creation.
+- [ ] 2. SPIR-V backend for the translator: in progress.
+- [ ] 3-8.

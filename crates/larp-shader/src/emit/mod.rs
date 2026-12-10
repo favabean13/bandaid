@@ -114,6 +114,8 @@ mod own_bits;
 mod rect;
 mod sampler;
 mod shader;
+/// SPIR-V modules (the Vulkan port).
+pub(crate) mod spirv;
 mod threading;
 pub mod validator;
 mod wave;
