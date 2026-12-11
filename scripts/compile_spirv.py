@@ -7,14 +7,10 @@ What is compiled:
   `apps/larp/build.rs` compiles to DXIL, with the same entry (`main`), profiles (`cs_6_6`, `ps_6_6`,
   `vs_6_6`, `ms_6_6`), HLSL 2021 and `-O3`. Each goes to `<out>/shader-replace/<hash>.<stage>.spv`;
   a `.views` or `.interface` file beside a source is copied beside its output, as build.rs does.
-- `crates/larp-gpu/src/mvfg.hlsl`: once per pass, `PASS` 0 to 7, as `crate::mvfg` compiles it, into
-  `<out>/layer/mvfg.pass<N>.spv`.
-- `crates/larp-gpu/src/nis/NIS_Main.hlsl`: the sharpening pass with `crate::sharpen`'s defines, SDR and
-  HDR, into `<out>/layer/nis.sdr.spv` and `nis.hdr.spv`. NIS's own Vulkan binding path (`NIS_DXC=1`) is on.
 
-The layer's other utility shaders, HLSL in Rust strings that `D3DCompile` builds at run time
-(`host.rs`, `indirect.rs`, `rt.rs`, `rrdecode.rs`, `planes.rs`, `postfx.rs`), are not compiled here, and
-neither are the title's own programs, which `larp-shader` translates to DXIL at run time.
+The layer's own programs (`crates/larp-gpu/shaders/*.hlsl`, `mvfg.hlsl`, NIS) are compiled by the
+`larp-spirv` crate's build script, with the same flags and binding rule, whenever the workspace is
+built (`crates/larp-spirv/build.rs`); the title's own programs are translated by `larp-shader`.
 
 How D3D12 bindings become Vulkan bindings (one rule for every file):
 
@@ -39,7 +35,7 @@ github.com/microsoft/DirectXShaderCompiler. The Windows SDK's dxc has none. It i
 `DXC` names, else `$VULKAN_SDK/bin/dxc`, else `dxc` on the path. dxc validates every module it writes
 (SPIRV-Tools' validator, for the target environment and layout above).
 
-Usage: python scripts/compile_spirv.py [--dxc PATH] [--out DIR] [--jobs N] [--only replace|layer]
+Usage: python scripts/compile_spirv.py [--dxc PATH] [--out DIR] [--jobs N]
 Writes `<out>/report.txt` (each file: compiled or failed, with dxc's messages). Exits 1 if any failed.
 """
 
@@ -79,10 +75,6 @@ for kind, shift in SHIFTS.items():
 COMMON += ["-fvk-bind-resource-heap", *map(str, RESOURCE_HEAP)]
 COMMON += ["-fvk-bind-sampler-heap", *map(str, SAMPLER_HEAP)]
 
-# crate::sharpen: NIS's block and group sizes (`BLOCK`, `THREADS`).
-NIS_BLOCK = 32
-NIS_THREADS = 128
-MVFG_PASSES = 8  # crate::mvfg `PASSES`
 
 
 @dataclass
@@ -153,26 +145,6 @@ def replacement_jobs(shaders: Path, out: Path) -> tuple[list[Job], list[str]]:
     return jobs, problems
 
 
-def layer_jobs(out: Path) -> list[Job]:
-    src = REPO / "crates" / "larp-gpu" / "src"
-    dest = out / "layer"
-    dest.mkdir(parents=True, exist_ok=True)
-    # D3DCompile builds these as cs_5_1; dxc's lowest compute profile is cs_6_0.
-    jobs = [Job(src / "mvfg.hlsl", dest / f"mvfg.pass{p}.spv", "cs_6_0", [f"PASS={p}"]) for p in range(MVFG_PASSES)]
-    for hdr, label in ((0, "sdr"), (1, "hdr")):
-        defines = [
-            "NIS_DXC=1",
-            "NIS_SCALER=0",
-            f"NIS_HDR_MODE={hdr}",
-            f"NIS_CLAMP_OUTPUT={1 - hdr}",
-            f"NIS_BLOCK_WIDTH={NIS_BLOCK}",
-            f"NIS_BLOCK_HEIGHT={NIS_BLOCK}",
-            f"NIS_THREAD_GROUP_SIZE={NIS_THREADS}",
-        ]
-        jobs.append(Job(src / "nis" / "NIS_Main.hlsl", dest / f"nis.{label}.spv", "cs_6_0", defines))
-    return jobs
-
-
 def shown(path: Path) -> str:
     try:
         return str(path.relative_to(REPO))
@@ -203,7 +175,6 @@ def main() -> int:
     parser.add_argument("--dxc", help="a dxc with SPIR-V support")
     parser.add_argument("--out", type=Path, default=REPO / "target" / "spirv", help="output folder")
     parser.add_argument("--jobs", type=int, default=os.cpu_count() or 1)
-    parser.add_argument("--only", choices=("replace", "layer"))
     args = parser.parse_args()
 
     dxc = find_dxc(args.dxc)
@@ -214,11 +185,8 @@ def main() -> int:
 
     jobs: list[Job] = []
     problems: list[str] = []
-    if args.only in (None, "replace"):
-        found, problems = replacement_jobs(shaders, out)
-        jobs += found
-    if args.only in (None, "layer"):
-        jobs += layer_jobs(out)
+    found, problems = replacement_jobs(shaders, out)
+    jobs += found
 
     print(f"dxc: {dxc}\ncompiling {len(jobs)} shaders into {out} with {args.jobs} jobs", flush=True)
     results: list[Result] = []

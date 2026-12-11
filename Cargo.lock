@@ -499,6 +499,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "larp-spirv"
+version = "0.1.0"
+dependencies = [
+ "larp-vk",
+]
+
+[[package]]
 name = "larp-tracy"
 version = "0.1.0"
 dependencies = [

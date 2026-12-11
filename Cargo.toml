@@ -25,6 +25,7 @@ larp-opus = { path = "crates/larp-opus" }
 larp-deflate = { path = "crates/larp-deflate" }
 larp-imgui = { path = "crates/larp-imgui" }
 larp-vk = { path = "crates/larp-vk" }
+larp-spirv = { path = "crates/larp-spirv" }
 
 # External crates
 anyhow = "1.0.104"

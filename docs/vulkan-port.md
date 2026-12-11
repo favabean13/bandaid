@@ -15,10 +15,10 @@ port replaces is the **host** side, everything bandaid itself asks of the PC's g
 |---|---|---|
 | Title programs (`larp-shader`) | GFX10 → IR → an in-memory DXIL module (`emit::bitcode::Module`) → DXIL container | the same module → SPIR-V (`emit::spirv`), so all of `lower.rs`, the rules by hash and the ray-query sites stay shared |
 | Replacement programs (`shaders/replace/`) | dxc → DXIL (`apps/larp/build.rs`) | dxc `-spirv` (`scripts/compile_spirv.py`, same binding rule as the translator) |
-| The layer's own programs (`mvfg.hlsl`, NIS, HLSL strings in `host.rs`, `indirect.rs`, `rt.rs`, `rrdecode.rs`, `planes.rs`, `postfx.rs`) | `D3DCompile` (FXC, cs_5_1) at run time | compiled to SPIR-V at build time (the strings moved to files; `format!` parameters become specialisation constants or defines) |
+| The layer's own programs (`mvfg.hlsl`, NIS, HLSL strings in `host.rs`, `indirect.rs`, `rt.rs`, `rrdecode.rs`, `planes.rs`, `postfx.rs`) | `D3DCompile` (FXC, cs_5_1) at run time | compiled to SPIR-V at build time by `larp-spirv`'s build script (the strings moved to `crates/larp-gpu/shaders/`, which the D3D12 path reads with `include_str!`; the one `format!` parameter, `rrdecode`'s root signature, a define) |
 | The host API (`larp-gpu`, ~153k lines, 67 files touch D3D12) | D3D12 + DXGI | Vulkan 1.3 (below) |
 | Memory allocator | D3D12 Memory Allocator | Vulkan Memory Allocator |
-| Swap chain, HDR, pacing | DXGI, Reflex through NVAPI | `VK_KHR_swapchain` on a Win32 surface, `VK_EXT_swapchain_colorspace` + `VK_EXT_hdr_metadata`, `VK_NV_low_latency2` |
+| Swap chain, HDR, pacing | DXGI, Reflex through NVAPI | `VK_KHR_swapchain` on a window's surface (`raw-window-handle`: Win32, X11, Wayland), `VK_EXT_swapchain_colorspace` + `VK_EXT_hdr_metadata`, `VK_NV_low_latency2` |
 | Upscalers and frame generation | NGX D3D12, FidelityFX D3D12, Streamline D3D12, DittoSR | NGX Vulkan, FidelityFX SDK Vulkan backend, Streamline Vulkan, DittoSR (no Vulkan path known: dropped until it has one) |
 | F10 menu, F9 panel | Dear ImGui D3D12 backend | Dear ImGui Vulkan backend (`imgui_impl_vulkan`, same version, in `third-party/`) |
 | Crash breadcrumbs | DRED, Aftermath D3D12 | `VK_EXT_device_fault`, `VK_NV_device_diagnostic_checkpoints`, Aftermath Vulkan |
@@ -91,8 +91,8 @@ replacement programs:
 Each milestone builds and is checked on its own. Milestones 1 and 2 are checked offline (any OS, no
 GPU). From milestone 3 on, each needs Windows, a GPU and the game to check.
 
-1. **Replacement and layer programs to SPIR-V.** `scripts/compile_spirv.py`. *Check:* every file
-   compiles and passes `spirv-val`.
+1. **Replacement and layer programs to SPIR-V.** `scripts/compile_spirv.py` (replacements) and
+   `larp-spirv` (the layer's). *Check:* every file compiles and passes `spirv-val`.
 2. **The translator's SPIR-V backend** (`larp-shader`, `emit::spirv`, `emit::to_spirv`): the module
    `lower.rs` builds is written as SPIR-V instead of DXIL; control flow structured (merge and
    continue blocks), phis kept, each `dx.op` class mapped. *Check:* synthetic console programs
@@ -140,4 +140,26 @@ GPU). From milestone 3 on, each needs Windows, a GPU and the game to check.
   - Next: with the game's shader book, `LARP_BOOK=<file> cargo test -p larp-shader --release
     the_book_writes_valid_spirv -- --ignored --nocapture` translates every program for Vulkan and
     lists the commonest failures (`LARP_SPIRV_DUMP=<dir>` keeps the invalid modules).
-- [ ] 3-8.
+- [x] 1b. The layer's programs: the 14 HLSL strings of `host.rs`, `indirect.rs`, `planes.rs`,
+  `postfx.rs`, `rrdecode.rs` and `rt.rs` are files in `crates/larp-gpu/shaders/` (the D3D12 path reads
+  the same text with `include_str!`). `larp-spirv`'s build script compiles them, `mvfg.hlsl`'s eight
+  passes and NIS's two into 27 modules with a dxc that writes SPIR-V (`LARP_DXC_SPIRV`, `DXC`,
+  `VULKAN_SDK`, the path), else takes the committed copies in `crates/larp-spirv/prebuilt/`
+  (`LARP_SPIRV_PREBUILT=write` refreshes them; a build with dxc writes the same bytes). Root views of
+  space 0 (t and u registers) are moved to set 1, where `larp-vk` pushes root views. *Checked:* all
+  pass `spirv-val`, and a device under validation takes each (`cargo test -p larp-spirv`).
+- [ ] 3-5. **`larp-vk`**, the host crate, written D3D12-shaped so that `larp-gpu`'s calls move over one
+  for one, and tested on Mesa's lavapipe under the Khronos validation layer (`cargo test -p larp-vk`,
+  every test fails on a validation error):
+  - device and three queues, timeline-semaphore fences, heaps with placed buffers and images, the
+    view and sampler heaps (mutable descriptors), root layouts (user data in a dynamic uniform
+    block, root views pushed), barriers from D3D12 resource states;
+  - compute pipelines (a translated GFX10 program runs and its stores are read back), graphics and
+    mesh pipelines from a D3D12 pipeline description's state with dynamic rendering, image views,
+    clears, viewports kept in D3D12's orientation, vertex and index buffers, texture copies, DXGI
+    formats, a pipeline cache;
+  - swap chains on window or headless surfaces: tearing, HDR10 and its metadata, frame latency,
+    resize.
+  - Next: typed buffer views, samplers from D3D12 descriptions, queries, indirect execution and
+    ray-tracing structures; then `larp-gpu` on it, which needs Windows and the game to check.
+- [ ] 6-8.
