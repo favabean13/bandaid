@@ -37,12 +37,23 @@ pub enum Desc {
     Empty,
     /// A shader-resource or unordered-access view, as the heap holds it, and the Vulkan object
     /// behind it.
-    View { view: larp_vk::View, uav: bool, kept: Option<Kept> },
+    View {
+        view: larp_vk::View,
+        uav: bool,
+        kept: Option<Kept>,
+    },
     /// A constant buffer view.
-    Cbv { buffer: vk::Buffer, offset: u64, size: u64 },
+    Cbv {
+        buffer: vk::Buffer,
+        offset: u64,
+        size: u64,
+    },
     Sampler(vk::Sampler),
     /// A render-target or depth-stencil view (with read-only depth or stencil).
-    Target { view: Arc<larp_vk::ImageView>, read_only: bool },
+    Target {
+        view: Arc<larp_vk::ImageView>,
+        read_only: bool,
+    },
 }
 
 /// A slot: what a descriptor handle points at.
@@ -77,10 +88,6 @@ impl HasCommon for Heap {
     }
 }
 
-/// The heaps of a device (nothing to look up: a handle is its slot's address).
-#[derive(Default)]
-pub(crate) struct Registry;
-
 impl Heap {
     pub fn base(&self) -> usize {
         self.slots.as_ptr() as usize
@@ -95,9 +102,18 @@ impl Heap {
         if let Some(sets) = &self.vk {
             match &desc {
                 Desc::View { view, .. } => sets.write_view(index, *view),
-                Desc::Cbv { buffer, offset, size } => {
-                    sets.write_view(index, larp_vk::View::Bytes { buffer: *buffer, offset: *offset, range: *size })
-                }
+                Desc::Cbv {
+                    buffer,
+                    offset,
+                    size,
+                } => sets.write_view(
+                    index,
+                    larp_vk::View::Bytes {
+                        buffer: *buffer,
+                        offset: *offset,
+                        range: *size,
+                    },
+                ),
                 Desc::Sampler(s) => sets.write_sampler(index, *s),
                 Desc::Empty => {
                     if !self.is_sampler() {
@@ -107,7 +123,10 @@ impl Heap {
                 Desc::Target { .. } => {}
             }
         }
-        *self.slots[index as usize].desc.lock().unwrap_or_else(|e| e.into_inner()) = desc;
+        *self.slots[index as usize]
+            .desc
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = desc;
     }
 }
 
@@ -126,7 +145,11 @@ pub unsafe fn slot<'a>(ptr: usize) -> &'a Slot {
 /// As [`slot`].
 pub unsafe fn read(ptr: usize) -> Desc {
     // SAFETY: the caller's.
-    unsafe { slot(ptr) }.desc.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    unsafe { slot(ptr) }
+        .desc
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
 
 /// Writes `desc` into the slot of `handle`.
@@ -142,6 +165,11 @@ unsafe fn write(handle: D3D12_CPU_DESCRIPTOR_HANDLE, desc: Desc) {
 }
 
 impl ID3D12DescriptorHeap {
+    pub unsafe fn GetDevice<T: Interface>(&self, out: *mut Option<T>) -> Result<()> {
+        // SAFETY: the caller's place.
+        unsafe { crate::device::give_device(&self.0.device, out) }
+    }
+
     pub unsafe fn GetDesc(&self) -> D3D12_DESCRIPTOR_HEAP_DESC {
         self.0.desc
     }
@@ -151,7 +179,9 @@ impl ID3D12DescriptorHeap {
     }
 
     pub unsafe fn GetGPUDescriptorHandleForHeapStart(&self) -> D3D12_GPU_DESCRIPTOR_HANDLE {
-        D3D12_GPU_DESCRIPTOR_HANDLE { ptr: self.0.base() as u64 }
+        D3D12_GPU_DESCRIPTOR_HANDLE {
+            ptr: self.0.base() as u64,
+        }
     }
 }
 
@@ -159,7 +189,11 @@ impl ID3D12DescriptorHeap {
 pub(crate) fn sampler_desc(d: &D3D12_SAMPLER_DESC) -> larp_vk::SamplerDesc {
     larp_vk::SamplerDesc {
         filter: d.Filter.0 as u32,
-        address: [d.AddressU.0 as u32, d.AddressV.0 as u32, d.AddressW.0 as u32],
+        address: [
+            d.AddressU.0 as u32,
+            d.AddressV.0 as u32,
+            d.AddressW.0 as u32,
+        ],
         mip_lod_bias: d.MipLODBias,
         max_anisotropy: d.MaxAnisotropy,
         comparison: d.ComparisonFunc.0 as u32,
@@ -178,7 +212,11 @@ pub(crate) fn static_sampler_desc(s: &D3D12_STATIC_SAMPLER_DESC) -> larp_vk::Sam
     };
     larp_vk::SamplerDesc {
         filter: s.Filter.0 as u32,
-        address: [s.AddressU.0 as u32, s.AddressV.0 as u32, s.AddressW.0 as u32],
+        address: [
+            s.AddressU.0 as u32,
+            s.AddressV.0 as u32,
+            s.AddressW.0 as u32,
+        ],
         mip_lod_bias: s.MipLODBias,
         max_anisotropy: s.MaxAnisotropy,
         comparison: s.ComparisonFunc.0 as u32,
@@ -193,14 +231,29 @@ pub(crate) fn static_sampler_desc(s: &D3D12_STATIC_SAMPLER_DESC) -> larp_vk::Sam
 fn swizzle(mapping: u32, own: vk::ComponentMapping) -> vk::ComponentMapping {
     use vk::ComponentSwizzle as S;
     let base = [own.r, own.g, own.b, own.a];
-    let channel = |i: usize, s: S| if s == S::IDENTITY { [S::R, S::G, S::B, S::A][i] } else { s };
-    let base: Vec<S> = base.iter().enumerate().map(|(i, &s)| channel(i, s)).collect();
+    let channel = |i: usize, s: S| {
+        if s == S::IDENTITY {
+            [S::R, S::G, S::B, S::A][i]
+        } else {
+            s
+        }
+    };
+    let base: Vec<S> = base
+        .iter()
+        .enumerate()
+        .map(|(i, &s)| channel(i, s))
+        .collect();
     let pick = |k: u32| match (mapping >> (3 * k)) & 7 {
         c @ 0..=3 => base[c as usize],
         4 => S::ZERO,
         _ => S::ONE,
     };
-    vk::ComponentMapping { r: pick(0), g: pick(1), b: pick(2), a: pick(3) }
+    vk::ComponentMapping {
+        r: pick(0),
+        g: pick(1),
+        b: pick(2),
+        a: pick(3),
+    }
 }
 
 /// What a resource keeps its views by.
@@ -230,36 +283,70 @@ impl Resource {
         if let Some(Kept::Image(i)) = views.get(&key) {
             return Ok(i.clone());
         }
-        let texture = self.texture().ok_or_else(|| invalid("a texture view of a buffer"))?;
+        let texture = self
+            .texture()
+            .ok_or_else(|| invalid("a texture view of a buffer"))?;
         let image_format = texture.desc().format;
-        let format = if v.format == 0 { None } else { larp_vk::format::view(v.format, image_format) };
+        let format = if v.format == 0 {
+            None
+        } else {
+            larp_vk::format::view(v.format, image_format)
+        };
         let mut format = format.unwrap_or(larp_vk::format::ViewFormat {
             format: image_format,
             aspect: if larp_vk::format::is_depth(image_format) {
-                if v.use_ == 3 { texture.aspects() } else { vk::ImageAspectFlags::DEPTH }
+                if v.use_ == 3 {
+                    texture.aspects()
+                } else {
+                    vk::ImageAspectFlags::DEPTH
+                }
             } else {
                 vk::ImageAspectFlags::COLOR
             },
             swizzle: vk::ComponentMapping::default(),
         });
-        let used = [larp_vk::ViewUse::Sampled, larp_vk::ViewUse::Storage, larp_vk::ViewUse::Target, larp_vk::ViewUse::Depth]
-            [usize::from(v.use_)];
+        let used = [
+            larp_vk::ViewUse::Sampled,
+            larp_vk::ViewUse::Storage,
+            larp_vk::ViewUse::Target,
+            larp_vk::ViewUse::Depth,
+        ][usize::from(v.use_)];
         if used == larp_vk::ViewUse::Sampled {
             format.swizzle = swizzle(v.mapping, format.swizzle);
         } else {
             format.swizzle = vk::ComponentMapping::default();
         }
         let (mips_all, layers_all) = (texture.desc().mips.max(1), self.mips_layers().1);
-        let mips = (v.mips.0, if v.mips.1 == u32::MAX { mips_all - v.mips.0 } else { v.mips.1 });
-        let layers_left = if texture.desc().dim == vk::ImageType::TYPE_3D && used == larp_vk::ViewUse::Target {
-            (texture.desc().depth_or_layers >> v.mips.0).max(1)
-        } else {
-            layers_all
-        };
-        let layers = (v.layers.0, if v.layers.1 == u32::MAX { layers_left - v.layers.0 } else { v.layers.1 });
+        let mips = (
+            v.mips.0,
+            if v.mips.1 == u32::MAX {
+                mips_all - v.mips.0
+            } else {
+                v.mips.1
+            },
+        );
+        let layers_left =
+            if texture.desc().dim == vk::ImageType::TYPE_3D && used == larp_vk::ViewUse::Target {
+                (texture.desc().depth_or_layers >> v.mips.0).max(1)
+            } else {
+                layers_all
+            };
+        let layers = (
+            v.layers.0,
+            if v.layers.1 == u32::MAX {
+                layers_left - v.layers.0
+            } else {
+                v.layers.1
+            },
+        );
         let view = larp_vk::ImageView::new(
             texture,
-            larp_vk::ViewDesc { format, dim: v.dim, mips, layers },
+            larp_vk::ViewDesc {
+                format,
+                dim: v.dim,
+                mips,
+                layers,
+            },
             used,
         );
         let view = Arc::new(self.device.check(view)?);
@@ -268,28 +355,58 @@ impl Resource {
     }
 
     /// The typed view of bytes `offset..offset + range` as `format`, made once.
-    fn buffer_view(&self, format: vk::Format, offset: u64, range: u64, storage: bool) -> Result<Arc<larp_vk::BufferView>> {
+    fn buffer_view(
+        &self,
+        format: vk::Format,
+        offset: u64,
+        range: u64,
+        storage: bool,
+    ) -> Result<Arc<larp_vk::BufferView>> {
         let key = ViewKey::Buffer(format, offset, range, storage);
         let mut views = self.views.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(Kept::Buffer(b)) = views.get(&key) {
             return Ok(b.clone());
         }
-        let buffer = self.buffer().ok_or_else(|| invalid("a buffer view of a texture"))?;
-        let view = Arc::new(self.device.check(larp_vk::BufferView::new(buffer, format, offset, range, storage))?);
+        let buffer = self
+            .buffer()
+            .ok_or_else(|| invalid("a buffer view of a texture"))?;
+        let view = Arc::new(self.device.check(larp_vk::BufferView::new(
+            buffer, format, offset, range, storage,
+        ))?);
         views.insert(key, Kept::Buffer(view.clone()));
         Ok(view)
     }
 
+    /// The ray-tracing structure made at `offset` of this buffer, of either level.
+    pub(crate) fn existing_structure(&self, offset: u64) -> Option<Arc<larp_vk::Structure>> {
+        let views = self.views.lock().unwrap_or_else(|e| e.into_inner());
+        [true, false]
+            .iter()
+            .find_map(|&top| match views.get(&ViewKey::Structure(offset, top)) {
+                Some(Kept::Structure(s)) => Some(s.clone()),
+                _ => None,
+            })
+    }
+
     /// The ray-tracing structure at `offset` of this buffer, made once.
-    pub(crate) fn structure(&self, offset: u64, level: larp_vk::Level) -> Result<Arc<larp_vk::Structure>> {
+    pub(crate) fn structure(
+        &self,
+        offset: u64,
+        level: larp_vk::Level,
+    ) -> Result<Arc<larp_vk::Structure>> {
         let key = ViewKey::Structure(offset, matches!(level, larp_vk::Level::Top));
         let mut views = self.views.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(Kept::Structure(s)) = views.get(&key) {
             return Ok(s.clone());
         }
-        let buffer = self.buffer().ok_or_else(|| invalid("a ray-tracing structure in a texture"))?;
+        let buffer = self
+            .buffer()
+            .ok_or_else(|| invalid("a ray-tracing structure in a texture"))?;
         let size = buffer.size.saturating_sub(offset);
-        let s = Arc::new(self.device.check(larp_vk::Structure::new(buffer, offset, size, level))?);
+        let s = Arc::new(
+            self.device
+                .check(larp_vk::Structure::new(buffer, offset, size, level))?,
+        );
         views.insert(key, Kept::Structure(s.clone()));
         Ok(s)
     }
@@ -324,25 +441,39 @@ fn buffer_elements(
         return Ok((first * 4, u64::from(count) * 4, None));
     }
     if stride > 0 {
-        return Ok((first * u64::from(stride), u64::from(count) * u64::from(stride), None));
+        return Ok((
+            first * u64::from(stride),
+            u64::from(count) * u64::from(stride),
+            None,
+        ));
     }
-    let f = larp_vk::format::resource(format.0 as u32).ok_or_else(|| invalid(format!("a buffer view of DXGI format {}", format.0)))?;
-    let (bytes, _) = larp_vk::format::texel(f, vk::ImageAspectFlags::COLOR).ok_or_else(|| invalid("a buffer view's format"))?;
+    let f = larp_vk::format::resource(format.0 as u32)
+        .ok_or_else(|| invalid(format!("a buffer view of DXGI format {}", format.0)))?;
+    let (bytes, _) = larp_vk::format::texel(f, vk::ImageAspectFlags::COLOR)
+        .ok_or_else(|| invalid("a buffer view's format"))?;
     let bytes = u64::from(bytes);
     Ok((first * bytes, u64::from(count) * bytes, Some(f)))
 }
 
 impl ID3D12Device {
-    pub unsafe fn CreateDescriptorHeap<T: Interface>(&self, desc: *const D3D12_DESCRIPTOR_HEAP_DESC) -> Result<T> {
+    pub unsafe fn CreateDescriptorHeap<T: Interface>(
+        &self,
+        desc: *const D3D12_DESCRIPTOR_HEAP_DESC,
+    ) -> Result<T> {
         self.0.alive()?;
         // SAFETY: the caller's description.
         let desc = unsafe { *desc };
         let n = desc.NumDescriptors.max(1);
-        let visible = desc.Flags.contains(D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE);
+        let visible = desc
+            .Flags
+            .contains(D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE);
         let vk = if visible {
             let sampler = desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
             let (views, samplers) = if sampler { (1, n) } else { (n, 1) };
-            Some(self.0.check(larp_vk::DescriptorHeaps::new(&self.0.vk, views, samplers))?)
+            Some(
+                self.0
+                    .check(larp_vk::DescriptorHeaps::new(&self.0.vk, views, samplers))?,
+            )
         } else {
             None
         };
@@ -354,13 +485,21 @@ impl ID3D12Device {
             vk,
         });
         let at: *const Heap = Arc::as_ptr(&heap);
-        let slots: Box<[Slot]> =
-            (0..n).map(|index| Slot { heap: at, index, desc: Mutex::new(Desc::Empty) }).collect();
+        let slots: Box<[Slot]> = (0..n)
+            .map(|index| Slot {
+                heap: at,
+                index,
+                desc: Mutex::new(Desc::Empty),
+            })
+            .collect();
         Arc::get_mut(&mut heap).expect("just made").slots = slots;
         ID3D12DescriptorHeap(heap).cast()
     }
 
-    pub unsafe fn GetDescriptorHandleIncrementSize(&self, _kind: D3D12_DESCRIPTOR_HEAP_TYPE) -> u32 {
+    pub unsafe fn GetDescriptorHandleIncrementSize(
+        &self,
+        _kind: D3D12_DESCRIPTOR_HEAP_TYPE,
+    ) -> u32 {
         INCREMENT
     }
 
@@ -379,12 +518,21 @@ impl ID3D12Device {
             // SAFETY: the caller's handles, of live heaps.
             unsafe {
                 let d = read(from.ptr + i * step);
-                write(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: to.ptr + i * step }, d);
+                write(
+                    D3D12_CPU_DESCRIPTOR_HANDLE {
+                        ptr: to.ptr + i * step,
+                    },
+                    d,
+                );
             }
         }
     }
 
-    pub unsafe fn CreateSampler(&self, desc: *const D3D12_SAMPLER_DESC, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    pub unsafe fn CreateSampler(
+        &self,
+        desc: *const D3D12_SAMPLER_DESC,
+        at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    ) {
         // SAFETY: the caller's description.
         let d = sampler_desc(unsafe { &*desc });
         match self.0.static_sampler(&d) {
@@ -394,12 +542,20 @@ impl ID3D12Device {
         }
     }
 
-    pub unsafe fn CreateConstantBufferView(&self, desc: Option<*const D3D12_CONSTANT_BUFFER_VIEW_DESC>, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    pub unsafe fn CreateConstantBufferView(
+        &self,
+        desc: Option<*const D3D12_CONSTANT_BUFFER_VIEW_DESC>,
+        at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    ) {
         // SAFETY: the caller's description.
         let made = desc.map(|d| unsafe { *d }).and_then(|d| {
             let (r, offset) = self.0.buffer_at(d.BufferLocation)?;
             let b = r.buffer()?;
-            Some(Desc::Cbv { buffer: b.raw, offset, size: u64::from(d.SizeInBytes).min(b.size - offset) })
+            Some(Desc::Cbv {
+                buffer: b.raw,
+                offset,
+                size: u64::from(d.SizeInBytes).min(b.size - offset),
+            })
         });
         // SAFETY: the caller's handle.
         unsafe { write(at, made.unwrap_or_default()) };
@@ -425,7 +581,11 @@ impl ID3D12Device {
         unsafe { write(at, d) };
     }
 
-    fn srv(&self, r: Option<&Arc<Resource>>, desc: Option<&D3D12_SHADER_RESOURCE_VIEW_DESC>) -> Result<Desc> {
+    fn srv(
+        &self,
+        r: Option<&Arc<Resource>>,
+        desc: Option<&D3D12_SHADER_RESOURCE_VIEW_DESC>,
+    ) -> Result<Desc> {
         if let Some(d) = desc
             && d.ViewDimension == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE
         {
@@ -435,7 +595,11 @@ impl ID3D12Device {
                 return Ok(null_view(false));
             };
             let s = r.structure(offset, larp_vk::Level::Top)?;
-            return Ok(Desc::View { view: larp_vk::View::Structure(s.raw), uav: false, kept: Some(Kept::Structure(s)) });
+            return Ok(Desc::View {
+                view: larp_vk::View::Structure(s.raw),
+                uav: false,
+                kept: Some(Kept::Structure(s)),
+            });
         }
         let Some(r) = r else {
             return Ok(null_view(false));
@@ -443,7 +607,11 @@ impl ID3D12Device {
         if let Some(b) = r.buffer() {
             let Some(d) = desc else {
                 return Ok(Desc::View {
-                    view: larp_vk::View::Bytes { buffer: b.raw, offset: 0, range: b.size },
+                    view: larp_vk::View::Bytes {
+                        buffer: b.raw,
+                        offset: 0,
+                        range: b.size,
+                    },
                     uav: false,
                     kept: None,
                 });
@@ -451,13 +619,31 @@ impl ID3D12Device {
             // SAFETY: a buffer's view.
             let v = unsafe { d.Anonymous.Buffer };
             let raw = v.Flags.contains(D3D12_BUFFER_SRV_FLAG_RAW);
-            let (offset, range, typed) = buffer_elements(d.Format, v.FirstElement, v.NumElements, v.StructureByteStride, raw)?;
+            let (offset, range, typed) = buffer_elements(
+                d.Format,
+                v.FirstElement,
+                v.NumElements,
+                v.StructureByteStride,
+                raw,
+            )?;
             let range = range.min(b.size.saturating_sub(offset));
             return Ok(match typed {
-                None => Desc::View { view: larp_vk::View::Bytes { buffer: b.raw, offset, range }, uav: false, kept: None },
+                None => Desc::View {
+                    view: larp_vk::View::Bytes {
+                        buffer: b.raw,
+                        offset,
+                        range,
+                    },
+                    uav: false,
+                    kept: None,
+                },
                 Some(f) => {
                     let view = r.buffer_view(f, offset, range, false)?;
-                    Desc::View { view: larp_vk::View::UniformTexel(view.raw), uav: false, kept: Some(Kept::Buffer(view)) }
+                    Desc::View {
+                        view: larp_vk::View::UniformTexel(view.raw),
+                        uav: false,
+                        kept: Some(Kept::Buffer(view)),
+                    }
                 }
             });
         }
@@ -477,31 +663,53 @@ impl ID3D12Device {
                 let (dim, mips, layers) = unsafe {
                     let a = &d.Anonymous;
                     match d.ViewDimension {
-                        D3D12_SRV_DIMENSION_TEXTURE1D => {
-                            (vk::ImageViewType::TYPE_1D, (a.Texture1D.MostDetailedMip, a.Texture1D.MipLevels), (0, 1))
-                        }
+                        D3D12_SRV_DIMENSION_TEXTURE1D => (
+                            vk::ImageViewType::TYPE_1D,
+                            (a.Texture1D.MostDetailedMip, a.Texture1D.MipLevels),
+                            (0, 1),
+                        ),
                         D3D12_SRV_DIMENSION_TEXTURE1DARRAY => {
                             let t = a.Texture1DArray;
-                            (vk::ImageViewType::TYPE_1D_ARRAY, (t.MostDetailedMip, t.MipLevels), (t.FirstArraySlice, t.ArraySize))
+                            (
+                                vk::ImageViewType::TYPE_1D_ARRAY,
+                                (t.MostDetailedMip, t.MipLevels),
+                                (t.FirstArraySlice, t.ArraySize),
+                            )
                         }
-                        D3D12_SRV_DIMENSION_TEXTURE2D => {
-                            (vk::ImageViewType::TYPE_2D, (a.Texture2D.MostDetailedMip, a.Texture2D.MipLevels), (0, 1))
-                        }
+                        D3D12_SRV_DIMENSION_TEXTURE2D => (
+                            vk::ImageViewType::TYPE_2D,
+                            (a.Texture2D.MostDetailedMip, a.Texture2D.MipLevels),
+                            (0, 1),
+                        ),
                         D3D12_SRV_DIMENSION_TEXTURE2DARRAY => {
                             let t = a.Texture2DArray;
-                            (vk::ImageViewType::TYPE_2D_ARRAY, (t.MostDetailedMip, t.MipLevels), (t.FirstArraySlice, t.ArraySize))
+                            (
+                                vk::ImageViewType::TYPE_2D_ARRAY,
+                                (t.MostDetailedMip, t.MipLevels),
+                                (t.FirstArraySlice, t.ArraySize),
+                            )
                         }
-                        D3D12_SRV_DIMENSION_TEXTURE2DMS => (vk::ImageViewType::TYPE_2D, (0, 1), (0, 1)),
+                        D3D12_SRV_DIMENSION_TEXTURE2DMS => {
+                            (vk::ImageViewType::TYPE_2D, (0, 1), (0, 1))
+                        }
                         D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY => {
                             let t = a.Texture2DMSArray;
-                            (vk::ImageViewType::TYPE_2D_ARRAY, (0, 1), (t.FirstArraySlice, t.ArraySize))
+                            (
+                                vk::ImageViewType::TYPE_2D_ARRAY,
+                                (0, 1),
+                                (t.FirstArraySlice, t.ArraySize),
+                            )
                         }
-                        D3D12_SRV_DIMENSION_TEXTURE3D => {
-                            (vk::ImageViewType::TYPE_3D, (a.Texture3D.MostDetailedMip, a.Texture3D.MipLevels), (0, 1))
-                        }
-                        D3D12_SRV_DIMENSION_TEXTURECUBE => {
-                            (vk::ImageViewType::CUBE, (a.TextureCube.MostDetailedMip, a.TextureCube.MipLevels), (0, 6))
-                        }
+                        D3D12_SRV_DIMENSION_TEXTURE3D => (
+                            vk::ImageViewType::TYPE_3D,
+                            (a.Texture3D.MostDetailedMip, a.Texture3D.MipLevels),
+                            (0, 1),
+                        ),
+                        D3D12_SRV_DIMENSION_TEXTURECUBE => (
+                            vk::ImageViewType::CUBE,
+                            (a.TextureCube.MostDetailedMip, a.TextureCube.MipLevels),
+                            (0, 6),
+                        ),
                         D3D12_SRV_DIMENSION_TEXTURECUBEARRAY => {
                             let t = a.TextureCubeArray;
                             (
@@ -513,11 +721,22 @@ impl ID3D12Device {
                         other => return Err(invalid(format!("an SRV of dimension {}", other.0))),
                     }
                 };
-                TexView { format: f, dim, mips, layers, mapping, use_: 0 }
+                TexView {
+                    format: f,
+                    dim,
+                    mips,
+                    layers,
+                    mapping,
+                    use_: 0,
+                }
             }
         };
         let view = r.image_view(v)?;
-        Ok(Desc::View { view: larp_vk::View::Sampled(view.raw), uav: false, kept: Some(Kept::Image(view)) })
+        Ok(Desc::View {
+            view: larp_vk::View::Sampled(view.raw),
+            uav: false,
+            kept: Some(Kept::Image(view)),
+        })
     }
 
     pub unsafe fn CreateUnorderedAccessView<P: Param<ID3D12Resource>, Q: Param<ID3D12Resource>>(
@@ -543,14 +762,22 @@ impl ID3D12Device {
         unsafe { write(at, d) };
     }
 
-    fn uav(&self, r: Option<&Arc<Resource>>, desc: Option<&D3D12_UNORDERED_ACCESS_VIEW_DESC>) -> Result<Desc> {
+    fn uav(
+        &self,
+        r: Option<&Arc<Resource>>,
+        desc: Option<&D3D12_UNORDERED_ACCESS_VIEW_DESC>,
+    ) -> Result<Desc> {
         let Some(r) = r else {
             return Ok(null_view(true));
         };
         if let Some(b) = r.buffer() {
             let Some(d) = desc else {
                 return Ok(Desc::View {
-                    view: larp_vk::View::Bytes { buffer: b.raw, offset: 0, range: b.size },
+                    view: larp_vk::View::Bytes {
+                        buffer: b.raw,
+                        offset: 0,
+                        range: b.size,
+                    },
                     uav: true,
                     kept: None,
                 });
@@ -558,32 +785,69 @@ impl ID3D12Device {
             // SAFETY: a buffer's view.
             let v = unsafe { d.Anonymous.Buffer };
             let raw = v.Flags.contains(D3D12_BUFFER_UAV_FLAG_RAW);
-            let (offset, range, typed) = buffer_elements(d.Format, v.FirstElement, v.NumElements, v.StructureByteStride, raw)?;
+            let (offset, range, typed) = buffer_elements(
+                d.Format,
+                v.FirstElement,
+                v.NumElements,
+                v.StructureByteStride,
+                raw,
+            )?;
             let range = range.min(b.size.saturating_sub(offset));
             return Ok(match typed {
-                None => Desc::View { view: larp_vk::View::Bytes { buffer: b.raw, offset, range }, uav: true, kept: None },
+                None => Desc::View {
+                    view: larp_vk::View::Bytes {
+                        buffer: b.raw,
+                        offset,
+                        range,
+                    },
+                    uav: true,
+                    kept: None,
+                },
                 Some(f) => {
                     let view = r.buffer_view(f, offset, range, true)?;
-                    Desc::View { view: larp_vk::View::StorageTexel(view.raw), uav: true, kept: Some(Kept::Buffer(view)) }
+                    Desc::View {
+                        view: larp_vk::View::StorageTexel(view.raw),
+                        uav: true,
+                        kept: Some(Kept::Buffer(view)),
+                    }
                 }
             });
         }
         let v = match desc {
-            None => TexView { format: 0, dim: whole_dim(r), mips: (0, 1), layers: (0, u32::MAX), mapping: 0x1688, use_: 1 },
+            None => TexView {
+                format: 0,
+                dim: whole_dim(r),
+                mips: (0, 1),
+                layers: (0, u32::MAX),
+                mapping: 0x1688,
+                use_: 1,
+            },
             Some(d) => {
                 // SAFETY: each arm reads the member its dimension names.
                 let (dim, mip, layers) = unsafe {
                     let a = &d.Anonymous;
                     match d.ViewDimension {
-                        D3D12_UAV_DIMENSION_TEXTURE1D => (vk::ImageViewType::TYPE_1D, a.Texture1D.MipSlice, (0, 1)),
+                        D3D12_UAV_DIMENSION_TEXTURE1D => {
+                            (vk::ImageViewType::TYPE_1D, a.Texture1D.MipSlice, (0, 1))
+                        }
                         D3D12_UAV_DIMENSION_TEXTURE1DARRAY => {
                             let t = a.Texture1DArray;
-                            (vk::ImageViewType::TYPE_1D_ARRAY, t.MipSlice, (t.FirstArraySlice, t.ArraySize))
+                            (
+                                vk::ImageViewType::TYPE_1D_ARRAY,
+                                t.MipSlice,
+                                (t.FirstArraySlice, t.ArraySize),
+                            )
                         }
-                        D3D12_UAV_DIMENSION_TEXTURE2D => (vk::ImageViewType::TYPE_2D, a.Texture2D.MipSlice, (0, 1)),
+                        D3D12_UAV_DIMENSION_TEXTURE2D => {
+                            (vk::ImageViewType::TYPE_2D, a.Texture2D.MipSlice, (0, 1))
+                        }
                         D3D12_UAV_DIMENSION_TEXTURE2DARRAY => {
                             let t = a.Texture2DArray;
-                            (vk::ImageViewType::TYPE_2D_ARRAY, t.MipSlice, (t.FirstArraySlice, t.ArraySize))
+                            (
+                                vk::ImageViewType::TYPE_2D_ARRAY,
+                                t.MipSlice,
+                                (t.FirstArraySlice, t.ArraySize),
+                            )
                         }
                         D3D12_UAV_DIMENSION_TEXTURE3D => {
                             // (a storage view of a 3D image is of all its slices)
@@ -592,11 +856,22 @@ impl ID3D12Device {
                         other => return Err(invalid(format!("a UAV of dimension {}", other.0))),
                     }
                 };
-                TexView { format: d.Format.0 as u32, dim, mips: (mip, 1), layers, mapping: 0x1688, use_: 1 }
+                TexView {
+                    format: d.Format.0 as u32,
+                    dim,
+                    mips: (mip, 1),
+                    layers,
+                    mapping: 0x1688,
+                    use_: 1,
+                }
             }
         };
         let view = r.image_view(v)?;
-        Ok(Desc::View { view: larp_vk::View::Storage(view.raw), uav: true, kept: Some(Kept::Image(view)) })
+        Ok(Desc::View {
+            view: larp_vk::View::Storage(view.raw),
+            uav: true,
+            kept: Some(Kept::Image(view)),
+        })
     }
 
     pub unsafe fn CreateRenderTargetView<P: Param<ID3D12Resource>>(
@@ -612,37 +887,75 @@ impl ID3D12Device {
         };
         // SAFETY: the caller's description; each arm reads the member its dimension names.
         let v = match desc.map(|d| unsafe { *d }) {
-            None => Ok(TexView { format: 0, dim: whole_dim(r), mips: (0, 1), layers: (0, u32::MAX), mapping: 0, use_: 2 }),
+            None => Ok(TexView {
+                format: 0,
+                dim: whole_dim(r),
+                mips: (0, 1),
+                layers: (0, u32::MAX),
+                mapping: 0,
+                use_: 2,
+            }),
             Some(d) => unsafe {
                 let a = &d.Anonymous;
                 let (dim, mip, layers) = match d.ViewDimension {
-                    D3D12_RTV_DIMENSION_TEXTURE2D => (vk::ImageViewType::TYPE_2D, a.Texture2D.MipSlice, (0, 1)),
+                    D3D12_RTV_DIMENSION_TEXTURE2D => {
+                        (vk::ImageViewType::TYPE_2D, a.Texture2D.MipSlice, (0, 1))
+                    }
                     D3D12_RTV_DIMENSION_TEXTURE2DMS => (vk::ImageViewType::TYPE_2D, 0, (0, 1)),
                     D3D12_RTV_DIMENSION_TEXTURE2DARRAY => {
                         let t = a.Texture2DArray;
-                        (vk::ImageViewType::TYPE_2D_ARRAY, t.MipSlice, (t.FirstArraySlice, t.ArraySize))
+                        (
+                            vk::ImageViewType::TYPE_2D_ARRAY,
+                            t.MipSlice,
+                            (t.FirstArraySlice, t.ArraySize),
+                        )
                     }
                     D3D12_RTV_DIMENSION_TEXTURE2DMSARRAY => {
                         let t = a.Texture2DMSArray;
-                        (vk::ImageViewType::TYPE_2D_ARRAY, 0, (t.FirstArraySlice, t.ArraySize))
+                        (
+                            vk::ImageViewType::TYPE_2D_ARRAY,
+                            0,
+                            (t.FirstArraySlice, t.ArraySize),
+                        )
                     }
                     D3D12_RTV_DIMENSION_TEXTURE3D => {
                         let t = a.Texture3D;
-                        (vk::ImageViewType::TYPE_2D_ARRAY, t.MipSlice, (t.FirstWSlice, t.WSize))
+                        (
+                            vk::ImageViewType::TYPE_2D_ARRAY,
+                            t.MipSlice,
+                            (t.FirstWSlice, t.WSize),
+                        )
                     }
-                    D3D12_RTV_DIMENSION_TEXTURE1D => (vk::ImageViewType::TYPE_1D, a.Texture1D.MipSlice, (0, 1)),
+                    D3D12_RTV_DIMENSION_TEXTURE1D => {
+                        (vk::ImageViewType::TYPE_1D, a.Texture1D.MipSlice, (0, 1))
+                    }
                     other => {
                         tracing::warn!("CreateRenderTargetView of dimension {}: refused", other.0);
                         return;
                     }
                 };
-                Ok::<_, Error>(TexView { format: d.Format.0 as u32, dim, mips: (mip, 1), layers, mapping: 0, use_: 2 })
+                Ok::<_, Error>(TexView {
+                    format: d.Format.0 as u32,
+                    dim,
+                    mips: (mip, 1),
+                    layers,
+                    mapping: 0,
+                    use_: 2,
+                })
             },
         };
         let made = v.and_then(|v| r.image_view(v));
         match made {
             // SAFETY: the caller's handle.
-            Ok(view) => unsafe { write(at, Desc::Target { view, read_only: false }) },
+            Ok(view) => unsafe {
+                write(
+                    at,
+                    Desc::Target {
+                        view,
+                        read_only: false,
+                    },
+                )
+            },
             Err(e) => tracing::warn!(error = %e, "CreateRenderTargetView: refused"),
         }
     }
@@ -663,26 +976,50 @@ impl ID3D12Device {
         let read_only = desc.is_some_and(|d| d.Flags.0 & 3 != 0);
         // SAFETY: each arm reads the member its dimension names.
         let v = match desc {
-            None => TexView { format: 0, dim: whole_dim(r), mips: (0, 1), layers: (0, u32::MAX), mapping: 0, use_: 3 },
+            None => TexView {
+                format: 0,
+                dim: whole_dim(r),
+                mips: (0, 1),
+                layers: (0, u32::MAX),
+                mapping: 0,
+                use_: 3,
+            },
             Some(d) => unsafe {
                 let a = &d.Anonymous;
                 let (dim, mip, layers) = match d.ViewDimension {
-                    D3D12_DSV_DIMENSION_TEXTURE2D => (vk::ImageViewType::TYPE_2D, a.Texture2D.MipSlice, (0, 1)),
+                    D3D12_DSV_DIMENSION_TEXTURE2D => {
+                        (vk::ImageViewType::TYPE_2D, a.Texture2D.MipSlice, (0, 1))
+                    }
                     D3D12_DSV_DIMENSION_TEXTURE2DMS => (vk::ImageViewType::TYPE_2D, 0, (0, 1)),
                     D3D12_DSV_DIMENSION_TEXTURE2DARRAY => {
                         let t = a.Texture2DArray;
-                        (vk::ImageViewType::TYPE_2D_ARRAY, t.MipSlice, (t.FirstArraySlice, t.ArraySize))
+                        (
+                            vk::ImageViewType::TYPE_2D_ARRAY,
+                            t.MipSlice,
+                            (t.FirstArraySlice, t.ArraySize),
+                        )
                     }
                     D3D12_DSV_DIMENSION_TEXTURE2DMSARRAY => {
                         let t = a.Texture2DMSArray;
-                        (vk::ImageViewType::TYPE_2D_ARRAY, 0, (t.FirstArraySlice, t.ArraySize))
+                        (
+                            vk::ImageViewType::TYPE_2D_ARRAY,
+                            0,
+                            (t.FirstArraySlice, t.ArraySize),
+                        )
                     }
                     other => {
                         tracing::warn!("CreateDepthStencilView of dimension {}: refused", other.0);
                         return;
                     }
                 };
-                TexView { format: d.Format.0 as u32, dim, mips: (mip, 1), layers, mapping: 0, use_: 3 }
+                TexView {
+                    format: d.Format.0 as u32,
+                    dim,
+                    mips: (mip, 1),
+                    layers,
+                    mapping: 0,
+                    use_: 3,
+                }
             },
         };
         match r.image_view(v) {
@@ -695,5 +1032,9 @@ impl ID3D12Device {
 
 /// A null view: reads zeros, writes go nowhere.
 fn null_view(uav: bool) -> Desc {
-    Desc::View { view: larp_vk::View::Null, uav, kept: None }
+    Desc::View {
+        view: larp_vk::View::Null,
+        uav,
+        kept: None,
+    }
 }

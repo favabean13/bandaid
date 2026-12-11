@@ -25,11 +25,12 @@ pub struct Device {
     pub(crate) init_value: Mutex<u64>,
     /// The descriptor heaps' set layouts (every heap's are alike).
     pub(crate) layouts: larp_vk::DescriptorHeaps,
-    pub(crate) descriptors: crate::descriptor::Registry,
     /// Static samplers, by their description's bits.
     pub(crate) samplers: Mutex<HashMap<Vec<u32>, vk::Sampler>>,
     removed: Mutex<Option<String>>,
     pub(crate) luid: LUID,
+    /// Fence events waiting (`SetEventOnCompletion`).
+    pub(crate) waiter: crate::queue::Waiter,
 }
 
 impl HasCommon for Device {
@@ -123,7 +124,9 @@ impl Drop for MappedView {
         // SAFETY: the view `map_view` made.
         unsafe {
             windows_sys::Win32::System::Memory::UnmapViewOfFile(
-                windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS { Value: self.at.cast() },
+                windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS {
+                    Value: self.at.cast(),
+                },
             );
         }
     }
@@ -136,14 +139,22 @@ fn map_view(mapping: HANDLE) -> Result<(MappedView, u64)> {
     // SAFETY: the caller's mapping; a view of all of it.
     let view = unsafe { MapViewOfFile(mapping.0, FILE_MAP_ALL_ACCESS, 0, 0, 0) };
     if view.Value.is_null() {
-        return Err(Error::from_win32());
+        return Err(Error::from_thread());
     }
-    let view = MappedView { at: view.Value.cast() };
+    let view = MappedView {
+        at: view.Value.cast(),
+    };
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: a mapped address.
-    let got = unsafe { VirtualQuery(view.at.cast(), &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
+    let got = unsafe {
+        VirtualQuery(
+            view.at.cast(),
+            &mut info,
+            size_of::<MEMORY_BASIC_INFORMATION>(),
+        )
+    };
     if got == 0 {
-        return Err(Error::from_win32());
+        return Err(Error::from_thread());
     }
     Ok((view, info.RegionSize as u64))
 }
@@ -205,6 +216,21 @@ pub unsafe fn D3D12CreateDevice<P: AdapterParam, T: Interface>(
     Ok(())
 }
 
+/// `GetDevice`: `device` as `T` in `out`.
+///
+/// # Safety
+/// `out` is null or a place for a `T`.
+pub(crate) unsafe fn give_device<T: Interface>(
+    device: &Arc<Device>,
+    out: *mut Option<T>,
+) -> Result<()> {
+    let d = ID3D12Device(device.clone()).cast::<T>()?;
+    if let Some(out) = unsafe { out.as_mut() } {
+        *out = Some(d);
+    }
+    Ok(())
+}
+
 /// A D3D12 device over Vulkan device `vk`.
 pub fn make_device(vk: Arc<larp_vk::Device>) -> Result<ID3D12Device> {
     let (_, luid) = vk.adapter_ids();
@@ -214,6 +240,7 @@ pub fn make_device(vk: Arc<larp_vk::Device>) -> Result<ID3D12Device> {
     });
     let layouts = larp_vk::DescriptorHeaps::new(&vk, 1, 1).map_err(crate::own::vk)?;
     let init_fence = larp_vk::Fence::new(&vk, 0).map_err(crate::own::vk)?;
+    crate::dxgi::register(&vk);
     tracing::info!(device = %vk.name(), "D3D12 device on Vulkan");
     Ok(ID3D12Device(Arc::new(Device {
         common: Common::default(),
@@ -222,16 +249,21 @@ pub fn make_device(vk: Arc<larp_vk::Device>) -> Result<ID3D12Device> {
         init_fence,
         init_value: Mutex::new(0),
         layouts,
-        descriptors: Default::default(),
         samplers: Mutex::new(HashMap::new()),
         removed: Mutex::new(None),
         luid,
+        waiter: Default::default(),
         vk,
     })))
 }
 
 /// Bytes of one texel (of one block) of `format`'s plane `plane`, and the block's width.
-fn plane_texel(device: &larp_vk::Device, format: DXGI_FORMAT, depth: bool, plane: u32) -> Option<(u32, u32, DXGI_FORMAT)> {
+fn plane_texel(
+    device: &larp_vk::Device,
+    format: DXGI_FORMAT,
+    depth: bool,
+    plane: u32,
+) -> Option<(u32, u32, DXGI_FORMAT)> {
     let dxgi = format.0 as u32;
     let f = if depth {
         larp_vk::format::depth(device, dxgi)
@@ -239,9 +271,13 @@ fn plane_texel(device: &larp_vk::Device, format: DXGI_FORMAT, depth: bool, plane
         larp_vk::format::resource(dxgi).or_else(|| larp_vk::format::depth(device, dxgi))
     }?;
     if larp_vk::format::is_depth(f) {
-        let aspect = if plane == 0 { vk::ImageAspectFlags::DEPTH } else { vk::ImageAspectFlags::STENCIL };
+        let aspect = if plane == 0 {
+            vk::ImageAspectFlags::DEPTH
+        } else {
+            vk::ImageAspectFlags::STENCIL
+        };
         let plane_format = match (f, plane) {
-            (_, 1) => DXGI_FORMAT(60),                           // R8_TYPELESS
+            (_, 1) => DXGI_FORMAT(60),                             // R8_TYPELESS
             (vk::Format::D16_UNORM, _) => DXGI_FORMAT(53),         // R16_TYPELESS
             (vk::Format::D24_UNORM_S8_UINT, _) => DXGI_FORMAT(44), // R24G8_TYPELESS
             _ => DXGI_FORMAT(39),                                  // R32_TYPELESS
@@ -269,7 +305,9 @@ impl ID3D12Device {
 
     /// The buffer that holds GPU virtual address `address`, and the offset in it.
     pub fn buffer_at(&self, address: u64) -> Option<(ID3D12Resource, u64)> {
-        self.0.buffer_at(address).map(|(r, o)| (ID3D12Resource(r), o))
+        self.0
+            .buffer_at(address)
+            .map(|(r, o)| (ID3D12Resource(r), o))
     }
 
     pub unsafe fn GetAdapterLuid(&self) -> LUID {
@@ -290,7 +328,12 @@ impl ID3D12Device {
         Ok(())
     }
 
-    pub unsafe fn CheckFeatureSupport(&self, feature: D3D12_FEATURE, data: *mut c_void, size: u32) -> Result<()> {
+    pub unsafe fn CheckFeatureSupport(
+        &self,
+        feature: D3D12_FEATURE,
+        data: *mut c_void,
+        size: u32,
+    ) -> Result<()> {
         let d = &self.0.vk;
         let caps = &d.caps;
         let b = |v: bool| BOOL::from(v);
@@ -307,7 +350,9 @@ impl ID3D12Device {
             }};
         }
         match feature {
-            D3D12_FEATURE_D3D12_OPTIONS => fill!(D3D12_FEATURE_DATA_D3D12_OPTIONS, |_| D3D12_FEATURE_DATA_D3D12_OPTIONS {
+            D3D12_FEATURE_D3D12_OPTIONS => {
+                fill!(D3D12_FEATURE_DATA_D3D12_OPTIONS, |_| {
+                    D3D12_FEATURE_DATA_D3D12_OPTIONS {
                 DoublePrecisionFloatShaderOps: b(true),
                 OutputMergerLogicOp: b(true),
                 MinPrecisionSupport: D3D12_SHADER_MIN_PRECISION_SUPPORT(2),
@@ -327,7 +372,9 @@ impl ID3D12Device {
                 CrossAdapterRowMajorTextureSupported: b(false),
                 VPAndRTArrayIndexFromAnyShaderFeedingRasterizerSupportedWithoutGSEmulation: b(true),
                 ResourceHeapTier: D3D12_RESOURCE_HEAP_TIER(2),
-            }),
+            }
+                })
+            }
             D3D12_FEATURE_D3D12_OPTIONS1 => fill!(D3D12_FEATURE_DATA_D3D12_OPTIONS1, |_| {
                 let (min, max) = caps.subgroup_sizes;
                 D3D12_FEATURE_DATA_D3D12_OPTIONS1 {
@@ -339,31 +386,51 @@ impl ID3D12Device {
                     Int64ShaderOps: b(true),
                 }
             }),
-            D3D12_FEATURE_D3D12_OPTIONS2 => fill!(D3D12_FEATURE_DATA_D3D12_OPTIONS2, |_| D3D12_FEATURE_DATA_D3D12_OPTIONS2 {
-                DepthBoundsTestSupported: b(caps.depth_bounds),
-                ProgrammableSamplePositionsTier: D3D12_PROGRAMMABLE_SAMPLE_POSITIONS_TIER(0),
+            D3D12_FEATURE_D3D12_OPTIONS2 => fill!(D3D12_FEATURE_DATA_D3D12_OPTIONS2, |_| {
+                D3D12_FEATURE_DATA_D3D12_OPTIONS2 {
+                    DepthBoundsTestSupported: b(caps.depth_bounds),
+                    ProgrammableSamplePositionsTier: D3D12_PROGRAMMABLE_SAMPLE_POSITIONS_TIER(0),
+                }
             }),
-            D3D12_FEATURE_D3D12_OPTIONS5 => fill!(D3D12_FEATURE_DATA_D3D12_OPTIONS5, |_| D3D12_FEATURE_DATA_D3D12_OPTIONS5 {
-                SRVOnlyTiledResourceTier3: b(false),
-                RenderPassesTier: D3D12_RENDER_PASS_TIER(0),
-                // ray queries only (inline ray tracing, 1.1's): no state objects
-                RaytracingTier: if caps.ray_query { D3D12_RAYTRACING_TIER(11) } else { D3D12_RAYTRACING_TIER(0) },
+            D3D12_FEATURE_D3D12_OPTIONS5 => fill!(D3D12_FEATURE_DATA_D3D12_OPTIONS5, |_| {
+                D3D12_FEATURE_DATA_D3D12_OPTIONS5 {
+                    SRVOnlyTiledResourceTier3: b(false),
+                    RenderPassesTier: D3D12_RENDER_PASS_TIER(0),
+                    // ray queries only (inline ray tracing, 1.1's): no state objects
+                    RaytracingTier: if caps.ray_query {
+                        D3D12_RAYTRACING_TIER(11)
+                    } else {
+                        D3D12_RAYTRACING_TIER(0)
+                    },
+                }
             }),
-            D3D12_FEATURE_D3D12_OPTIONS7 => fill!(D3D12_FEATURE_DATA_D3D12_OPTIONS7, |_| D3D12_FEATURE_DATA_D3D12_OPTIONS7 {
-                MeshShaderTier: if caps.mesh_shader { D3D12_MESH_SHADER_TIER(10) } else { D3D12_MESH_SHADER_TIER(0) },
-                SamplerFeedbackTier: D3D12_SAMPLER_FEEDBACK_TIER(0),
+            D3D12_FEATURE_D3D12_OPTIONS7 => fill!(D3D12_FEATURE_DATA_D3D12_OPTIONS7, |_| {
+                D3D12_FEATURE_DATA_D3D12_OPTIONS7 {
+                    MeshShaderTier: if caps.mesh_shader {
+                        D3D12_MESH_SHADER_TIER(10)
+                    } else {
+                        D3D12_MESH_SHADER_TIER(0)
+                    },
+                    SamplerFeedbackTier: D3D12_SAMPLER_FEEDBACK_TIER(0),
+                }
             }),
-            D3D12_FEATURE_D3D12_OPTIONS8 => fill!(D3D12_FEATURE_DATA_D3D12_OPTIONS8, |_| D3D12_FEATURE_DATA_D3D12_OPTIONS8 {
-                UnalignedBlockTexturesSupported: b(true),
+            D3D12_FEATURE_D3D12_OPTIONS8 => fill!(D3D12_FEATURE_DATA_D3D12_OPTIONS8, |_| {
+                D3D12_FEATURE_DATA_D3D12_OPTIONS8 {
+                    UnalignedBlockTexturesSupported: b(true),
+                }
             }),
-            D3D12_FEATURE_D3D12_OPTIONS12 => fill!(D3D12_FEATURE_DATA_D3D12_OPTIONS12, |_| D3D12_FEATURE_DATA_D3D12_OPTIONS12 {
-                MSPrimitivesPipelineStatisticIncludesCulledPrimitives: D3D12_TRI_STATE(0),
-                EnhancedBarriersSupported: b(true),
-                RelaxedFormatCastingSupported: b(true),
+            D3D12_FEATURE_D3D12_OPTIONS12 => fill!(D3D12_FEATURE_DATA_D3D12_OPTIONS12, |_| {
+                D3D12_FEATURE_DATA_D3D12_OPTIONS12 {
+                    MSPrimitivesPipelineStatisticIncludesCulledPrimitives: D3D12_TRI_STATE(0),
+                    EnhancedBarriersSupported: b(true),
+                    RelaxedFormatCastingSupported: b(true),
+                }
             }),
-            D3D12_FEATURE_D3D12_OPTIONS16 => fill!(D3D12_FEATURE_DATA_D3D12_OPTIONS16, |_| D3D12_FEATURE_DATA_D3D12_OPTIONS16 {
-                DynamicDepthBiasSupported: b(false),
-                GPUUploadHeapSupported: b(card_upload(d)),
+            D3D12_FEATURE_D3D12_OPTIONS16 => fill!(D3D12_FEATURE_DATA_D3D12_OPTIONS16, |_| {
+                D3D12_FEATURE_DATA_D3D12_OPTIONS16 {
+                    DynamicDepthBiasSupported: b(false),
+                    GPUUploadHeapSupported: b(card_upload(d)),
+                }
             }),
             // D3D12_OPTIONS22: views of buffers by byte offset (`TryCreateShaderResourceView`):
             // Vulkan's views are by bytes already.
@@ -379,28 +446,46 @@ impl ID3D12Device {
                 }
                 Ok(())
             }
-            D3D12_FEATURE_ARCHITECTURE => fill!(D3D12_FEATURE_DATA_ARCHITECTURE, |a: D3D12_FEATURE_DATA_ARCHITECTURE| {
-                let uma = d.props.device_type == vk::PhysicalDeviceType::INTEGRATED_GPU;
-                D3D12_FEATURE_DATA_ARCHITECTURE {
-                    NodeIndex: a.NodeIndex,
-                    TileBasedRenderer: b(false),
-                    UMA: b(uma),
-                    CacheCoherentUMA: b(uma),
+            D3D12_FEATURE_ARCHITECTURE => fill!(
+                D3D12_FEATURE_DATA_ARCHITECTURE,
+                |a: D3D12_FEATURE_DATA_ARCHITECTURE| {
+                    let uma = d.props.device_type == vk::PhysicalDeviceType::INTEGRATED_GPU;
+                    D3D12_FEATURE_DATA_ARCHITECTURE {
+                        NodeIndex: a.NodeIndex,
+                        TileBasedRenderer: b(false),
+                        UMA: b(uma),
+                        CacheCoherentUMA: b(uma),
+                    }
                 }
-            }),
-            D3D12_FEATURE_SHADER_MODEL => fill!(D3D12_FEATURE_DATA_SHADER_MODEL, |m: D3D12_FEATURE_DATA_SHADER_MODEL| {
-                // SM 6.6 and its directly indexed heaps (mutable descriptors), wave sizes
-                D3D12_FEATURE_DATA_SHADER_MODEL {
-                    HighestShaderModel: D3D_SHADER_MODEL(m.HighestShaderModel.0.min(0x66)),
+            ),
+            D3D12_FEATURE_SHADER_MODEL => fill!(
+                D3D12_FEATURE_DATA_SHADER_MODEL,
+                |m: D3D12_FEATURE_DATA_SHADER_MODEL| {
+                    // SM 6.6 and its directly indexed heaps (mutable descriptors), wave sizes
+                    D3D12_FEATURE_DATA_SHADER_MODEL {
+                        HighestShaderModel: D3D_SHADER_MODEL(m.HighestShaderModel.0.min(0x66)),
+                    }
                 }
-            }),
-            D3D12_FEATURE_FORMAT_INFO => fill!(D3D12_FEATURE_DATA_FORMAT_INFO, |f: D3D12_FEATURE_DATA_FORMAT_INFO| {
-                D3D12_FEATURE_DATA_FORMAT_INFO { Format: f.Format, PlaneCount: plane_count(f.Format) as u8 }
-            }),
+            ),
+            D3D12_FEATURE_FORMAT_INFO => fill!(
+                D3D12_FEATURE_DATA_FORMAT_INFO,
+                |f: D3D12_FEATURE_DATA_FORMAT_INFO| {
+                    D3D12_FEATURE_DATA_FORMAT_INFO {
+                        Format: f.Format,
+                        PlaneCount: plane_count(f.Format) as u8,
+                    }
+                }
+            ),
             D3D12_FEATURE_FORMAT_SUPPORT => {
-                fill!(D3D12_FEATURE_DATA_FORMAT_SUPPORT, |f: D3D12_FEATURE_DATA_FORMAT_SUPPORT| format_support(d, f.Format))
+                fill!(
+                    D3D12_FEATURE_DATA_FORMAT_SUPPORT,
+                    |f: D3D12_FEATURE_DATA_FORMAT_SUPPORT| format_support(d, f.Format)
+                )
             }
-            other => Err(invalid(format!("CheckFeatureSupport of feature {} is not answered on Vulkan", other.0))),
+            other => Err(invalid(format!(
+                "CheckFeatureSupport of feature {} is not answered on Vulkan",
+                other.0
+            ))),
         }
     }
 
@@ -421,7 +506,10 @@ impl ID3D12Device {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub unsafe fn CreateCommittedResource3<P: Param<ID3D12ProtectedResourceSession>, T: Interface>(
+    pub unsafe fn CreateCommittedResource3<
+        P: Param<ID3D12ProtectedResourceSession>,
+        T: Interface,
+    >(
         &self,
         heap: *const D3D12_HEAP_PROPERTIES,
         flags: D3D12_HEAP_FLAGS,
@@ -448,7 +536,9 @@ impl ID3D12Device {
         _clear: Option<*const D3D12_CLEAR_VALUE>,
         out: *mut Option<T>,
     ) -> Result<()> {
-        let heap = heap.param().ok_or_else(|| invalid("CreatePlacedResource without a heap"))?;
+        let heap = heap
+            .param()
+            .ok_or_else(|| invalid("CreatePlacedResource without a heap"))?;
         // SAFETY: the caller's description.
         let desc = desc1(unsafe { &*desc });
         let r = resource::make(&self.0, &desc, Place::Placed(heap, offset))?;
@@ -467,7 +557,9 @@ impl ID3D12Device {
         _castable: Option<&[DXGI_FORMAT]>,
         out: *mut Option<T>,
     ) -> Result<()> {
-        let heap = heap.param().ok_or_else(|| invalid("CreatePlacedResource2 without a heap"))?;
+        let heap = heap
+            .param()
+            .ok_or_else(|| invalid("CreatePlacedResource2 without a heap"))?;
         // SAFETY: the caller's description.
         let desc = unsafe { &*desc };
         let r = resource::make(&self.0, desc, Place::Placed(heap, offset))?;
@@ -489,12 +581,20 @@ impl ID3D12Device {
         unsafe { put(out, ID3D12Resource(r)) }
     }
 
-    pub unsafe fn CreateHeap<T: Interface>(&self, desc: *const D3D12_HEAP_DESC, out: *mut Option<T>) -> Result<()> {
+    pub unsafe fn CreateHeap<T: Interface>(
+        &self,
+        desc: *const D3D12_HEAP_DESC,
+        out: *mut Option<T>,
+    ) -> Result<()> {
         self.0.alive()?;
         // SAFETY: the caller's description.
         let mut desc = unsafe { *desc };
         let kind = resource::heap_kind(&desc.Properties);
-        let heap = self.0.check(larp_vk::Heap::new(&self.0.vk, kind, desc.SizeInBytes.max(1)))?;
+        let heap = self.0.check(larp_vk::Heap::new(
+            &self.0.vk,
+            kind,
+            desc.SizeInBytes.max(1),
+        ))?;
         if desc.Alignment == 0 {
             desc.Alignment = 65536;
         }
@@ -505,11 +605,16 @@ impl ID3D12Device {
 
     /// `OpenExistingHeapFromFileMapping`: the mapping's memory imported as a heap (mapped once
     /// more here, the same pages).
-    pub unsafe fn OpenExistingHeapFromFileMapping<T: Interface>(&self, mapping: HANDLE) -> Result<T> {
+    pub unsafe fn OpenExistingHeapFromFileMapping<T: Interface>(
+        &self,
+        mapping: HANDLE,
+    ) -> Result<T> {
         self.0.alive()?;
         let (view, bytes) = map_view(mapping)?;
         // SAFETY: the view is mapped, and lives as long as the heap.
-        let heap = self.0.check(unsafe { larp_vk::Heap::from_host(&self.0.vk, view.at, bytes) })?;
+        let heap = self
+            .0
+            .check(unsafe { larp_vk::Heap::from_host(&self.0.vk, view.at, bytes) })?;
         let desc = D3D12_HEAP_DESC {
             SizeInBytes: bytes,
             Properties: D3D12_HEAP_PROPERTIES {
@@ -522,10 +627,20 @@ impl ID3D12Device {
             Alignment: 65536,
             Flags: D3D12_HEAP_FLAG_SHARED | D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER,
         };
-        ID3D12Heap(Arc::new(resource::Heap::new(&self.0, desc, heap, Some(view)))).cast()
+        ID3D12Heap(Arc::new(resource::Heap::new(
+            &self.0,
+            desc,
+            heap,
+            Some(view),
+        )))
+        .cast()
     }
 
-    pub unsafe fn GetResourceAllocationInfo(&self, _mask: u32, descs: &[D3D12_RESOURCE_DESC]) -> D3D12_RESOURCE_ALLOCATION_INFO {
+    pub unsafe fn GetResourceAllocationInfo(
+        &self,
+        _mask: u32,
+        descs: &[D3D12_RESOURCE_DESC],
+    ) -> D3D12_RESOURCE_ALLOCATION_INFO {
         let descs: Vec<_> = descs.iter().map(desc1).collect();
         self.allocation(&descs)
     }
@@ -578,13 +693,21 @@ impl ID3D12Device {
                         (bytes.next_multiple_of(align), align)
                     }
                     // D3D12's answer to a description it refuses
-                    Err(_) => return D3D12_RESOURCE_ALLOCATION_INFO { SizeInBytes: u64::MAX, Alignment: 0 },
+                    Err(_) => {
+                        return D3D12_RESOURCE_ALLOCATION_INFO {
+                            SizeInBytes: u64::MAX,
+                            Alignment: 0,
+                        };
+                    }
                 }
             };
             size = size.next_multiple_of(align) + bytes;
             alignment = alignment.max(align);
         }
-        D3D12_RESOURCE_ALLOCATION_INFO { SizeInBytes: size, Alignment: alignment }
+        D3D12_RESOURCE_ALLOCATION_INFO {
+            SizeInBytes: size,
+            Alignment: alignment,
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -657,21 +780,39 @@ impl ID3D12Device {
         let depth_stencil = d.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
         let three = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
         let mips = if d.MipLevels == 0 {
-            64 - d.Width.max(u64::from(d.Height)).max(if three { u64::from(d.DepthOrArraySize) } else { 1 }).leading_zeros()
+            64 - d
+                .Width
+                .max(u64::from(d.Height))
+                .max(if three {
+                    u64::from(d.DepthOrArraySize)
+                } else {
+                    1
+                })
+                .leading_zeros()
         } else {
             u32::from(d.MipLevels)
         };
-        let layers = if three { 1 } else { u32::from(d.DepthOrArraySize).max(1) };
+        let layers = if three {
+            1
+        } else {
+            u32::from(d.DepthOrArraySize).max(1)
+        };
         for i in 0..count {
             let sub = first + i;
             let mip = sub % mips;
             let plane = sub / (mips * layers);
-            let Some((bytes, block, plane_format)) = plane_texel(&self.0.vk, d.Format, depth_stencil, plane) else {
+            let Some((bytes, block, plane_format)) =
+                plane_texel(&self.0.vk, d.Format, depth_stencil, plane)
+            else {
                 return fail();
             };
             let width = ((d.Width >> mip) as u32).max(1);
             let height = (d.Height >> mip).max(1);
-            let depth = if three { (u32::from(d.DepthOrArraySize) >> mip).max(1) } else { 1 };
+            let depth = if three {
+                (u32::from(d.DepthOrArraySize) >> mip).max(1)
+            } else {
+                1
+            };
             let row = width.div_ceil(block) * bytes;
             let pitch = row.next_multiple_of(256);
             let row_count = height.div_ceil(block);
@@ -684,8 +825,16 @@ impl ID3D12Device {
                         Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
                             Format: plane_format,
                             // (block-compressed: whole blocks)
-                            Width: if block > 1 { width.next_multiple_of(block) } else { width },
-                            Height: if block > 1 { height.next_multiple_of(block) } else { height },
+                            Width: if block > 1 {
+                                width.next_multiple_of(block)
+                            } else {
+                                width
+                            },
+                            Height: if block > 1 {
+                                height.next_multiple_of(block)
+                            } else {
+                                height
+                            },
                             Depth: depth,
                             RowPitch: pitch,
                         },
@@ -716,9 +865,12 @@ impl ID3D12Device {
 fn card_upload(d: &larp_vk::Device) -> bool {
     let memory = unsafe { d.instance.get_physical_device_memory_properties(d.physical) };
     let all = vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::HOST_VISIBLE;
-    let big = memory.memory_types[..memory.memory_type_count as usize].iter().any(|t| {
-        t.property_flags.contains(all) && memory.memory_heaps[t.heap_index as usize].size > 256 << 20
-    });
+    let big = memory.memory_types[..memory.memory_type_count as usize]
+        .iter()
+        .any(|t| {
+            t.property_flags.contains(all)
+                && memory.memory_heaps[t.heap_index as usize].size > 256 << 20
+        });
     big && d.props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU
 }
 
@@ -737,9 +889,18 @@ fn format_support(d: &larp_vk::Device, format: DXGI_FORMAT) -> D3D12_FEATURE_DAT
                 s1 |= bits.0;
             }
         };
-        set(b.contains(F::UNIFORM_TEXEL_BUFFER), D3D12_FORMAT_SUPPORT1_BUFFER);
-        set(b.contains(F::VERTEX_BUFFER), D3D12_FORMAT_SUPPORT1_IA_VERTEX_BUFFER);
-        set(matches!(dxgi, 42 | 57), D3D12_FORMAT_SUPPORT1_IA_INDEX_BUFFER);
+        set(
+            b.contains(F::UNIFORM_TEXEL_BUFFER),
+            D3D12_FORMAT_SUPPORT1_BUFFER,
+        );
+        set(
+            b.contains(F::VERTEX_BUFFER),
+            D3D12_FORMAT_SUPPORT1_IA_VERTEX_BUFFER,
+        );
+        set(
+            matches!(dxgi, 42 | 57),
+            D3D12_FORMAT_SUPPORT1_IA_INDEX_BUFFER,
+        );
         let sampled = t.contains(F::SAMPLED_IMAGE);
         for bits in [
             D3D12_FORMAT_SUPPORT1_TEXTURE1D,
@@ -761,7 +922,10 @@ fn format_support(d: &larp_vk::Device, format: DXGI_FORMAT) -> D3D12_FEATURE_DAT
         set(target, D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RENDERTARGET);
         set(target, D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RESOLVE);
         set(target, D3D12_FORMAT_SUPPORT1_DISPLAY);
-        set(t.contains(F::COLOR_ATTACHMENT_BLEND), D3D12_FORMAT_SUPPORT1_BLENDABLE);
+        set(
+            t.contains(F::COLOR_ATTACHMENT_BLEND),
+            D3D12_FORMAT_SUPPORT1_BLENDABLE,
+        );
         let storage = t.contains(F::STORAGE_IMAGE);
         set(storage, D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW);
         if storage {
@@ -777,7 +941,9 @@ fn format_support(d: &larp_vk::Device, format: DXGI_FORMAT) -> D3D12_FEATURE_DAT
         }
     }
     if let Some(f) = larp_vk::format::depth(d, dxgi)
-        && d.format_features(f).optimal_tiling_features.contains(F::DEPTH_STENCIL_ATTACHMENT)
+        && d.format_features(f)
+            .optimal_tiling_features
+            .contains(F::DEPTH_STENCIL_ATTACHMENT)
         && matches!(dxgi, 20 | 40 | 45 | 55)
     {
         s1 |= D3D12_FORMAT_SUPPORT1_DEPTH_STENCIL.0 | D3D12_FORMAT_SUPPORT1_TEXTURE2D.0;

@@ -425,6 +425,25 @@ impl Swapchain {
         self.make(desc)
     }
 
+    /// `SetColorSpace1`: the swap chain made again in HDR10 (ST 2084 over BT.2020) or not.
+    pub fn set_hdr10(&mut self, on: bool) -> Result<()> {
+        if self.asked.hdr10 == on {
+            return Ok(());
+        }
+        self.asked.hdr10 = on;
+        self.make(self.asked)
+    }
+
+    /// The present mode changed: presents that do not wait for the screen (`Present` at
+    /// interval 0) or that do (interval 1 and up). Made again only when it changes.
+    pub fn set_tearing(&mut self, on: bool) -> Result<()> {
+        if self.asked.tearing == on {
+            return Ok(());
+        }
+        self.asked.tearing = on;
+        self.make(self.asked)
+    }
+
     /// `GetCurrentBackBufferIndex` and `GetBuffer`: the image the next present shows, which
     /// the swap chain gives now (it may wait for one). `None`: the swap chain no longer fits
     /// the window; [`Swapchain::resize`] it.
@@ -470,6 +489,18 @@ impl Swapchain {
         signals: &[(&Fence, u64)],
         frame: u64,
     ) -> Result<bool> {
+        self.present_after(lists, &[], signals, frame)
+    }
+
+    /// [`Swapchain::present_frame`] once each `(fence, value)` of `waits` is reached as well (the
+    /// work of another queue, or of submissions of its own, that drew the frame).
+    pub fn present_after(
+        &mut self,
+        lists: &[vk::CommandBuffer],
+        waits: &[(&Fence, u64)],
+        signals: &[(&Fence, u64)],
+        frame: u64,
+    ) -> Result<bool> {
         let id = self.latency.present_id(frame);
         let Some((index, slot)) = self.current.take() else {
             return Err(Error::Other("a present without a back buffer".into()));
@@ -477,9 +508,18 @@ impl Swapchain {
         let d = &self.device;
         self.submitted += 1;
         self.acquired[slot].1 = self.submitted;
-        let waits = [vk::SemaphoreSubmitInfo::default()
-            .semaphore(self.acquired[slot].0)
-            .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
+        let mut wait_infos = Vec::with_capacity(waits.len() + 1);
+        wait_infos.push(
+            vk::SemaphoreSubmitInfo::default()
+                .semaphore(self.acquired[slot].0)
+                .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS),
+        );
+        wait_infos.extend(waits.iter().map(|(f, v)| {
+            vk::SemaphoreSubmitInfo::default()
+                .semaphore(f.raw)
+                .value(*v)
+                .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+        }));
         let mut signal_infos: Vec<_> = signals
             .iter()
             .map(|(f, v)| {
@@ -507,7 +547,7 @@ impl Swapchain {
         let mut submitted_id =
             vk::LatencySubmissionPresentIdNV::default().present_id(id.unwrap_or(0));
         let mut submit = vk::SubmitInfo2::default()
-            .wait_semaphore_infos(&waits)
+            .wait_semaphore_infos(&wait_infos)
             .command_buffer_infos(&list_infos)
             .signal_semaphore_infos(&signal_infos);
         if id.is_some() {

@@ -24,7 +24,8 @@ pub trait Interface: Clone + Sized {
     fn from_object(object: Object) -> Option<Self>;
     /// The object as interface `T`: `E_NOINTERFACE` where it is no `T`.
     fn cast<T: Interface>(&self) -> Result<T> {
-        T::from_object(self.object()).ok_or_else(|| Error::from_hresult(HRESULT(0x8000_4002u32 as i32)))
+        T::from_object(self.object())
+            .ok_or_else(|| Error::from_hresult(HRESULT(0x8000_4002u32 as i32)))
     }
     /// The object's address.
     fn as_raw(&self) -> *mut c_void;
@@ -69,7 +70,8 @@ pub struct IUnknown(std::ptr::NonNull<c_void>);
 #[repr(C)]
 #[allow(non_snake_case)]
 pub struct IUnknown_Vtbl {
-    pub QueryInterface: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+    pub QueryInterface:
+        unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
     pub AddRef: unsafe extern "system" fn(*mut c_void) -> u32,
     pub Release: unsafe extern "system" fn(*mut c_void) -> u32,
 }
@@ -113,6 +115,14 @@ impl Drop for IUnknown {
         unsafe { (self.vtbl().Release)(self.as_raw()) };
     }
 }
+
+impl PartialEq for IUnknown {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl Eq for IUnknown {}
 
 impl fmt::Debug for IUnknown {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -158,10 +168,6 @@ impl Common {
         if let Some(d) = data {
             p.push((*key, d));
         }
-    }
-
-    pub(crate) fn name(&self) -> String {
-        self.name.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 }
 
@@ -246,6 +252,21 @@ macro_rules! objects {
             impl From<Arc<$inner>> for $name {
                 fn from(inner: Arc<$inner>) -> Self {
                     Self(inner)
+                }
+            }
+
+            impl $name {
+                /// Another reference to the object at `raw` (an `as_raw` of one alive).
+                ///
+                /// # Safety
+                /// `raw` is the address `as_raw` gave of a `$name` still alive.
+                pub unsafe fn from_raw_clone(raw: *const c_void) -> Self {
+                    let raw = raw.cast::<$inner>();
+                    // SAFETY: the caller's: an `Arc`'s object, alive.
+                    unsafe {
+                        Arc::increment_strong_count(raw);
+                        Self(Arc::from_raw(raw))
+                    }
                 }
             }
 
@@ -334,13 +355,24 @@ impl ID3D12Object {
     pub unsafe fn SetName<P: AsWide>(&self, name: P) -> Result<()> {
         let name = name.to_string_lossy();
         self.0.named(&name);
-        *self.0.common().name.lock().unwrap_or_else(|e| e.into_inner()) = name;
+        *self
+            .0
+            .common()
+            .name
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = name;
         Ok(())
     }
 
-    pub unsafe fn SetPrivateDataInterface<P: IntoPrivate>(&self, key: *const GUID, data: P) -> Result<()> {
+    pub unsafe fn SetPrivateDataInterface<P: IntoPrivate>(
+        &self,
+        key: *const GUID,
+        data: P,
+    ) -> Result<()> {
         // SAFETY: the caller's id.
-        self.0.common().set_private(unsafe { &*key }, Some(data.into_private()));
+        self.0
+            .common()
+            .set_private(unsafe { &*key }, Some(data.into_private()));
         Ok(())
     }
 }

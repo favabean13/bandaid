@@ -267,6 +267,9 @@ impl Default for DrawState {
     }
 }
 
+/// Descriptors [`List::push_root`] pushes at once.
+pub const PUSH_CHUNK: usize = 32;
+
 /// A command list and its allocator: one primary command buffer from a pool of its own.
 pub struct List {
     pub(crate) device: Arc<Device>,
@@ -274,6 +277,8 @@ pub struct List {
     pub raw: vk::CommandBuffer,
     /// The layout of the last pipeline bound, for root arguments.
     pub(crate) bound: Option<(vk::PipelineBindPoint, Arc<RootLayout>)>,
+    /// The user data set last bound: its layout, ring and set ([`List::bind_user`]).
+    user_cache: Option<(Arc<RootLayout>, vk::Buffer, vk::DescriptorSet)>,
     /// The render targets (`OMSetRenderTargets`): colors, and depth with whether it is read
     /// only.
     colors: Vec<Option<Attachment>>,
@@ -332,6 +337,7 @@ impl List {
             pool,
             raw,
             bound: None,
+            user_cache: None,
             colors: Vec::new(),
             depth: None,
             rendering: false,
@@ -398,6 +404,24 @@ impl List {
         };
         unsafe { self.device.raw.end_command_buffer(self.raw) }
             .map_err(vk_err("vkEndCommandBuffer"))
+    }
+
+    /// `Barrier` (D3D12's enhanced barriers), in Vulkan's terms: work and memory accesses of
+    /// `before` against those of `after`, over all memory (images stay in `GENERAL`, so no
+    /// layout changes; see [`State::usage`]).
+    pub fn memory_barrier(
+        &mut self,
+        before: (vk::PipelineStageFlags2, vk::AccessFlags2),
+        after: (vk::PipelineStageFlags2, vk::AccessFlags2),
+    ) {
+        self.end_pass();
+        let b = vk::MemoryBarrier2::default()
+            .src_stage_mask(before.0)
+            .src_access_mask(before.1)
+            .dst_stage_mask(after.0)
+            .dst_access_mask(after.1);
+        let info = vk::DependencyInfo::default().memory_barriers(std::slice::from_ref(&b));
+        unsafe { self.device.raw.cmd_pipeline_barrier2(self.raw, &info) };
     }
 
     /// `ResourceBarrier`.
@@ -641,87 +665,120 @@ impl List {
         user: [u32; 2],
         pushed: &[(u32, vk::DescriptorType, crate::root::Pushed)],
     ) -> Result<()> {
-        use crate::root::Pushed as P;
-        let Some((point, root)) = self.bound.clone() else {
+        self.bind_user(ring, user)?;
+        self.push_root(pushed)
+    }
+
+    /// Binds set 0, the user data, read from `ring` at `user[0]` for every stage but the pixel
+    /// stage and `user[1]` for the pixel stage. The set of a layout and ring is looked up once
+    /// while they stay the same.
+    pub fn bind_user(&mut self, ring: vk::Buffer, user: [u32; 2]) -> Result<()> {
+        let Some((point, root)) = &self.bound else {
             return Err(crate::Error::Other(
                 "root arguments before a pipeline".into(),
             ));
         };
-        let set0 = root.user_set(ring)?;
+        let set = match &self.user_cache {
+            Some((r, b, set)) if Arc::ptr_eq(r, root) && *b == ring => *set,
+            _ => {
+                let set = root.user_set(ring)?;
+                self.user_cache = Some((root.clone(), ring, set));
+                set
+            }
+        };
         unsafe {
             self.device.raw.cmd_bind_descriptor_sets(
                 self.raw,
-                point,
+                *point,
                 root.layout,
                 0,
-                &[set0],
+                &[set],
                 &user,
-            );
-        }
+            )
+        };
+        Ok(())
+    }
+
+    /// Pushes descriptors to set 1, each `(binding, type, descriptor)`, with no allocation: in
+    /// pushes of up to [`PUSH_CHUNK`] each.
+    pub fn push_root(
+        &mut self,
+        pushed: &[(u32, vk::DescriptorType, crate::root::Pushed)],
+    ) -> Result<()> {
+        use crate::root::Pushed as P;
         if pushed.is_empty() {
             return Ok(());
         }
-        let mut buffers = Vec::new();
-        let mut images = Vec::new();
-        let mut texels = Vec::new();
-        let mut structures = Vec::new();
-        for &(_, _, p) in pushed {
-            match p {
-                P::Buffer(b, offset, range) => buffers.push([vk::DescriptorBufferInfo::default()
-                    .buffer(b)
-                    .offset(offset)
-                    .range(range)]),
-                P::Image(view, layout) => images.push([vk::DescriptorImageInfo::default()
-                    .image_view(view)
-                    .image_layout(layout)]),
-                P::Sampler(sampler) => {
-                    images.push([vk::DescriptorImageInfo::default().sampler(sampler)])
+        let Some((point, root)) = &self.bound else {
+            return Err(crate::Error::Other(
+                "root arguments before a pipeline".into(),
+            ));
+        };
+        let (point, layout) = (*point, root.layout);
+        for chunk in pushed.chunks(PUSH_CHUNK) {
+            let mut buffers = [vk::DescriptorBufferInfo::default(); PUSH_CHUNK];
+            let mut images = [vk::DescriptorImageInfo::default(); PUSH_CHUNK];
+            let mut texels = [vk::BufferView::null(); PUSH_CHUNK];
+            let mut structures = [vk::AccelerationStructureKHR::null(); PUSH_CHUNK];
+            for (i, &(_, _, p)) in chunk.iter().enumerate() {
+                match p {
+                    P::Buffer(b, offset, range) => {
+                        buffers[i] = vk::DescriptorBufferInfo {
+                            buffer: b,
+                            offset,
+                            range,
+                        }
+                    }
+                    P::Image(view, layout) => {
+                        images[i] = vk::DescriptorImageInfo::default()
+                            .image_view(view)
+                            .image_layout(layout)
+                    }
+                    P::Sampler(sampler) => {
+                        images[i] = vk::DescriptorImageInfo::default().sampler(sampler)
+                    }
+                    P::Texel(view) => texels[i] = view,
+                    P::Structure(s) => structures[i] = s,
                 }
-                P::Texel(view) => texels.push([view]),
-                P::Structure(s) => structures.push([s]),
             }
-        }
-        let mut structure_infos: Vec<_> = structures
-            .iter()
-            .map(|s| {
-                vk::WriteDescriptorSetAccelerationStructureKHR::default().acceleration_structures(s)
-            })
-            .collect();
-        let (mut b, mut i, mut t) = (0, 0, 0);
-        let mut s_infos = structure_infos.iter_mut();
-        let writes: Vec<_> = pushed
-            .iter()
-            .map(|&(binding, ty, p)| {
-                let w = vk::WriteDescriptorSet::default()
+            let mut structure_infos: [vk::WriteDescriptorSetAccelerationStructureKHR<'_>;
+                PUSH_CHUNK] = std::array::from_fn(|i| {
+                vk::WriteDescriptorSetAccelerationStructureKHR::default()
+                    .acceleration_structures(std::slice::from_ref(&structures[i]))
+            });
+            let mut writes = [vk::WriteDescriptorSet::default(); PUSH_CHUNK];
+            for (((i, &(binding, ty, p)), w), s) in chunk
+                .iter()
+                .enumerate()
+                .zip(&mut writes)
+                .zip(&mut structure_infos)
+            {
+                let base = vk::WriteDescriptorSet::default()
                     .dst_binding(binding)
                     .descriptor_type(ty);
-                match p {
-                    P::Buffer(..) => {
-                        b += 1;
-                        w.buffer_info(&buffers[b - 1])
-                    }
+                *w = match p {
+                    P::Buffer(..) => base.buffer_info(std::slice::from_ref(&buffers[i])),
                     P::Image(..) | P::Sampler(_) => {
-                        i += 1;
-                        w.image_info(&images[i - 1])
+                        base.image_info(std::slice::from_ref(&images[i]))
                     }
-                    P::Texel(_) => {
-                        t += 1;
-                        w.texel_buffer_view(&texels[t - 1])
-                    }
+                    P::Texel(_) => base.texel_buffer_view(std::slice::from_ref(&texels[i])),
                     P::Structure(_) => {
-                        let info = s_infos.next().expect("one per structure");
-                        let mut w = w.push_next(info);
+                        let mut w = base.push_next(s);
                         w.descriptor_count = 1;
                         w
                     }
-                }
-            })
-            .collect();
-        unsafe {
-            self.device
-                .push
-                .cmd_push_descriptor_set(self.raw, point, root.layout, 1, &writes)
-        };
+                };
+            }
+            unsafe {
+                self.device.push.cmd_push_descriptor_set(
+                    self.raw,
+                    point,
+                    layout,
+                    1,
+                    &writes[..chunk.len()],
+                )
+            };
+        }
         Ok(())
     }
 

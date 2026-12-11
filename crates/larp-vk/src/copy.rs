@@ -45,6 +45,46 @@ fn is_color(aspect: vk::ImageAspectFlags) -> bool {
 }
 
 impl List {
+    /// The whole of mip 0, layer 0 of `from` scaled and converted into `to`'s (a swap chain
+    /// image of another format or size): `from` in [`State::CopySource`](crate::State), `to` in
+    /// `CopyDest`.
+    pub fn blit(&mut self, to: &dyn Texture, from: &dyn Texture) {
+        self.crumb("Blit");
+        self.end_pass();
+        let layers = vk::ImageSubresourceLayers {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            mip_level: 0,
+            base_array_layer: 0,
+            layer_count: 1,
+        };
+        let corner = |t: &dyn Texture| {
+            let d = t.desc();
+            vk::Offset3D {
+                x: d.width as i32,
+                y: d.height as i32,
+                z: 1,
+            }
+        };
+        let region = vk::ImageBlit2::default()
+            .src_subresource(layers)
+            .src_offsets([vk::Offset3D::default(), corner(from)])
+            .dst_subresource(layers)
+            .dst_offsets([vk::Offset3D::default(), corner(to)]);
+        let same = from.desc().width == to.desc().width && from.desc().height == to.desc().height;
+        let info = vk::BlitImageInfo2::default()
+            .src_image(from.image())
+            .src_image_layout(vk::ImageLayout::GENERAL)
+            .dst_image(to.image())
+            .dst_image_layout(vk::ImageLayout::GENERAL)
+            .regions(std::slice::from_ref(&region))
+            .filter(if same {
+                vk::Filter::NEAREST
+            } else {
+                vk::Filter::LINEAR
+            });
+        unsafe { self.device.raw.cmd_blit_image2(self.raw, &info) };
+    }
+
     /// `CopyTextureRegion` from a texture to a texture: `region` of `from`'s subresource (all of
     /// it with `None`) to `to`'s at `at`. `from` is in [`State::CopySource`](crate::State) and
     /// `to` in `CopyDest`.

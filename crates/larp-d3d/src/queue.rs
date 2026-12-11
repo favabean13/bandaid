@@ -1,1 +1,504 @@
-//! TODO
+//! Command queues and fences.
+//!
+//! A queue's `Wait` holds back what is submitted after it, which a Vulkan semaphore wait in a
+//! batch of its own would not (later batches start without it), so waits are kept and carried
+//! by the queue's next batch. Every batch also signals the queue's own timeline, which the swap
+//! chain waits for before it presents.
+//!
+//! Textures start in no layout: the first batch after one is made changes them to `GENERAL`
+//! first ([`crate::resource::Inits`]), and signals the device's init fence, which batches on other
+//! queues wait for once.
+
+#![allow(non_snake_case)]
+
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
+
+use larp_vk::{QueueKind, vk};
+
+use crate::com::*;
+use crate::device::Device;
+use crate::own::*;
+use crate::types::*;
+
+pub struct Fence {
+    common: Common,
+    pub(crate) device: Arc<Device>,
+    pub(crate) vk: larp_vk::Fence,
+}
+
+impl HasCommon for Fence {
+    fn common(&self) -> &Common {
+        &self.common
+    }
+}
+
+struct QState {
+    /// The queue's timeline: the value its last batch signals.
+    value: u64,
+    /// `Wait`s the next batch carries.
+    waits: Vec<(ID3D12Fence, u64)>,
+    /// The device's init value this queue's batches have waited for.
+    init_seen: u64,
+    /// Lists that changed textures' layouts, and the timeline value their batch signals.
+    init_lists: Vec<(larp_vk::List, u64)>,
+}
+
+pub struct Queue {
+    common: Common,
+    pub(crate) device: Arc<Device>,
+    desc: D3D12_COMMAND_QUEUE_DESC,
+    pub(crate) kind: QueueKind,
+    pub vk: larp_vk::Queue,
+    /// The queue's own timeline.
+    pub timeline: larp_vk::Fence,
+    state: Mutex<QState>,
+}
+
+impl HasCommon for Queue {
+    fn common(&self) -> &Common {
+        &self.common
+    }
+}
+
+impl Queue {
+    /// Submits `lists` with the queue's waits, its textures' first layouts and its timeline:
+    /// the timeline value the batch signals.
+    pub fn submit(
+        &self,
+        lists: &[vk::CommandBuffer],
+        signals: &[(&larp_vk::Fence, u64)],
+    ) -> Result<u64> {
+        let device = &self.device;
+        device.alive()?;
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut buffers: Vec<vk::CommandBuffer> = Vec::with_capacity(lists.len() + 1);
+        let mut init_signal = None;
+        let pending = device.inits.take();
+        if !pending.is_empty() {
+            let done = device.check(self.timeline.completed())?;
+            let reuse = s.init_lists.iter().position(|(_, v)| *v <= done);
+            let mut l = match reuse {
+                Some(i) => s.init_lists.swap_remove(i).0,
+                None => device.check(larp_vk::List::new(&device.vk, self.kind))?,
+            };
+            device.check(l.begin())?;
+            let barriers: Vec<_> = pending
+                .iter()
+                .filter_map(|r| r.texture())
+                .map(|t| larp_vk::Barrier::Image {
+                    image: t,
+                    before: larp_vk::State::Undefined,
+                    after: larp_vk::State::Common,
+                    mips: None,
+                    layers: None,
+                })
+                .collect();
+            l.barrier(&barriers);
+            device.check(l.end())?;
+            buffers.push(l.raw);
+            let mut v = device.init_value.lock().unwrap_or_else(|e| e.into_inner());
+            *v += 1;
+            init_signal = Some(*v);
+            let next = s.value + 1;
+            s.init_lists.push((l, next));
+        }
+        buffers.extend_from_slice(lists);
+        let init_now = *device.init_value.lock().unwrap_or_else(|e| e.into_inner());
+        let mut waits: Vec<(&larp_vk::Fence, u64)> =
+            s.waits.iter().map(|(f, v)| (&f.0.vk, *v)).collect();
+        if init_signal.is_none() && init_now > s.init_seen {
+            waits.push((&device.init_fence, init_now));
+        }
+        let value = s.value + 1;
+        let mut all_signals: Vec<(&larp_vk::Fence, u64)> = Vec::with_capacity(signals.len() + 2);
+        all_signals.extend_from_slice(signals);
+        all_signals.push((&self.timeline, value));
+        if let Some(v) = init_signal {
+            all_signals.push((&device.init_fence, v));
+        }
+        let r = self.vk.submit(&device.vk, &buffers, &waits, &all_signals);
+        drop(waits);
+        device.check(r)?;
+        s.waits.clear();
+        s.value = value;
+        s.init_seen = init_now.max(init_signal.unwrap_or(0));
+        Ok(value)
+    }
+
+    /// The value of the queue's last batch, once what its next would carry (`Wait`s, textures'
+    /// first layouts) is submitted: what a present waits for.
+    pub(crate) fn flushed(&self) -> Result<u64> {
+        let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if s.waits.is_empty() && !self.device.inits.any() {
+            return Ok(s.value);
+        }
+        drop(s);
+        self.submit(&[], &[])
+    }
+}
+
+impl ID3D12Device {
+    pub unsafe fn CreateCommandQueue<T: Interface>(
+        &self,
+        pdesc: *const D3D12_COMMAND_QUEUE_DESC,
+    ) -> Result<T> {
+        self.0.alive()?;
+        // SAFETY: the caller's description.
+        let desc = *unsafe { pdesc.as_ref() }.ok_or_else(|| invalid("no description"))?;
+        let kind = match desc.Type.0 {
+            0 => QueueKind::Graphics,
+            2 => QueueKind::Compute,
+            3 => QueueKind::Transfer,
+            t => return Err(invalid(format!("queue type {t}"))),
+        };
+        let timeline = self.0.check(larp_vk::Fence::new(&self.0.vk, 0))?;
+        ID3D12CommandQueue(Arc::new(Queue {
+            common: Common::default(),
+            device: self.0.clone(),
+            desc,
+            kind,
+            vk: self.0.vk.queue(kind).clone(),
+            timeline,
+            state: Mutex::new(QState {
+                value: 0,
+                waits: Vec::new(),
+                init_seen: 0,
+                init_lists: Vec::new(),
+            }),
+        }))
+        .cast()
+    }
+
+    pub unsafe fn CreateFence<T: Interface>(
+        &self,
+        initial: u64,
+        _flags: D3D12_FENCE_FLAGS,
+    ) -> Result<T> {
+        self.0.alive()?;
+        let vk = self.0.check(larp_vk::Fence::new(&self.0.vk, initial))?;
+        ID3D12Fence(Arc::new(Fence {
+            common: Common::default(),
+            device: self.0.clone(),
+            vk,
+        }))
+        .cast()
+    }
+}
+
+impl ID3D12CommandQueue {
+    pub unsafe fn ExecuteCommandLists(&self, lists: &[Option<ID3D12CommandList>]) {
+        let mut buffers = Vec::with_capacity(lists.len());
+        for l in lists.iter().flatten() {
+            let rec = l.0.rec.lock().unwrap_or_else(|e| e.into_inner());
+            match (&rec.vk, rec.open) {
+                (Some(v), false) => buffers.push(v.raw),
+                _ => tracing::warn!("ExecuteCommandLists of a list not closed: left out"),
+            }
+        }
+        if let Err(e) = self.0.submit(&buffers, &[]) {
+            tracing::error!(error = %e, "ExecuteCommandLists: not submitted");
+        }
+    }
+
+    pub unsafe fn Signal<P0: Param<ID3D12Fence>>(&self, fence: P0, value: u64) -> Result<()> {
+        let f = fence.param().ok_or_else(|| invalid("no fence"))?;
+        self.0.submit(&[], &[(&f.0.vk, value)]).map(|_| ())
+    }
+
+    pub unsafe fn Wait<P0: Param<ID3D12Fence>>(&self, fence: P0, value: u64) -> Result<()> {
+        let f = fence.param().ok_or_else(|| invalid("no fence"))?;
+        self.0
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .waits
+            .push((f.clone(), value));
+        Ok(())
+    }
+
+    pub unsafe fn GetDesc(&self) -> D3D12_COMMAND_QUEUE_DESC {
+        self.0.desc
+    }
+
+    pub unsafe fn GetTimestampFrequency(&self) -> Result<u64> {
+        Ok(self.0.device.vk.timestamp_frequency())
+    }
+
+    /// Not offered: Vulkan's calibrated timestamps are not asked of the device.
+    pub unsafe fn GetClockCalibration(&self, _gpu: *mut u64, _cpu: *mut u64) -> Result<()> {
+        Err(fail("no clock calibration"))
+    }
+
+    pub unsafe fn SetMarker(
+        &self,
+        _metadata: u32,
+        _data: Option<*const std::ffi::c_void>,
+        _size: u32,
+    ) {
+    }
+
+    pub unsafe fn GetDevice<T: Interface>(&self, out: *mut Option<T>) -> Result<()> {
+        // SAFETY: the caller's place.
+        unsafe { crate::device::give_device(&self.0.device, out) }
+    }
+
+    /// `UpdateTileMappings` of a reserved buffer.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn UpdateTileMappings<P0: Param<ID3D12Resource>, P4: Param<ID3D12Heap>>(
+        &self,
+        resource: P0,
+        region_count: u32,
+        starts: Option<*const D3D12_TILED_RESOURCE_COORDINATE>,
+        sizes: Option<*const D3D12_TILE_REGION_SIZE>,
+        heap: P4,
+        range_count: u32,
+        range_flags: Option<*const D3D12_TILE_RANGE_FLAGS>,
+        heap_starts: Option<*const u32>,
+        range_tiles: Option<*const u32>,
+        _flags: D3D12_TILE_MAPPING_FLAGS,
+    ) {
+        let r = (|| -> Result<()> {
+            let res = resource.param().ok_or_else(|| invalid("no resource"))?;
+            let buffer = res
+                .0
+                .buffer()
+                .ok_or_else(|| invalid("tile mappings of a texture"))?;
+            let whole = (buffer.size.div_ceil(larp_vk::TILE)) as u32;
+            // SAFETY: the caller's arrays of the counts given.
+            let at = |p: Option<*const u32>, i: usize| {
+                p.filter(|p| !p.is_null()).map(|p| unsafe { *p.add(i) })
+            };
+            // The regions' tiles, in order.
+            let regions: Vec<(u32, u32)> = (0..region_count.max(1) as usize)
+                .map(|i| {
+                    // SAFETY: as above.
+                    let start = starts
+                        .filter(|p| !p.is_null())
+                        .map_or(0, |p| unsafe { (*p.add(i)).X });
+                    // SAFETY: as above.
+                    let n = sizes
+                        .filter(|p| !p.is_null())
+                        .map_or(whole - start, |p| unsafe { (*p.add(i)).NumTiles });
+                    (start, n)
+                })
+                .collect();
+            // The ranges' tiles: (flags, heap tile, count).
+            let ranges: Vec<(i32, u32, u32)> = (0..range_count as usize)
+                .map(|i| {
+                    // SAFETY: as above.
+                    let flags = range_flags
+                        .filter(|p| !p.is_null())
+                        .map_or(0, |p| unsafe { (*p.add(i)).0 });
+                    (
+                        flags,
+                        at(heap_starts, i).unwrap_or(0),
+                        at(range_tiles, i).unwrap_or(u32::MAX),
+                    )
+                })
+                .collect();
+            let heap = heap.param().map(|h| h.0.vk.clone());
+            let mut runs = Vec::new();
+            let (mut ri, mut used_in_range) = (0usize, 0u32);
+            for (start, count) in regions {
+                let mut done = 0;
+                while done < count {
+                    let Some(&(flags, heap_tile, tiles)) = ranges.get(ri) else {
+                        break;
+                    };
+                    let n = (count - done).min(tiles - used_in_range);
+                    let memory = match flags {
+                        1 => None,
+                        2 => {
+                            done += n;
+                            used_in_range += n;
+                            if used_in_range == tiles {
+                                ri += 1;
+                                used_in_range = 0;
+                            }
+                            continue;
+                        }
+                        4 => heap.as_ref().map(|h| (h.clone(), heap_tile)),
+                        _ => heap
+                            .as_ref()
+                            .map(|h| (h.clone(), heap_tile + used_in_range)),
+                    };
+                    if flags == 4 {
+                        // (one heap tile for every tile of the run)
+                        for k in 0..n {
+                            runs.push((start + done + k, 1, memory.clone()));
+                        }
+                    } else {
+                        runs.push((start + done, n, memory));
+                    }
+                    done += n;
+                    used_in_range += n;
+                    if used_in_range == tiles {
+                        ri += 1;
+                        used_in_range = 0;
+                    }
+                }
+            }
+            let ranges: Vec<larp_vk::TileRange<'_>> = runs
+                .iter()
+                .map(|(tile, tiles, m)| larp_vk::TileRange {
+                    tile: *tile,
+                    tiles: *tiles,
+                    memory: m.as_ref().map(|(h, t)| (&**h, *t)),
+                })
+                .collect();
+            let q = &self.0;
+            let mut s = q.state.lock().unwrap_or_else(|e| e.into_inner());
+            let waits: Vec<(&larp_vk::Fence, u64)> =
+                s.waits.iter().map(|(f, v)| (&f.0.vk, *v)).collect();
+            let value = s.value + 1;
+            let r = q.vk.map_tiles(
+                &q.device.vk,
+                buffer,
+                &ranges,
+                &waits,
+                &[(&q.timeline, value)],
+            );
+            drop(waits);
+            q.device.check(r)?;
+            s.waits.clear();
+            s.value = value;
+            Ok(())
+        })();
+        if let Err(e) = r {
+            tracing::warn!(error = %e, "UpdateTileMappings: left out");
+        }
+    }
+}
+
+impl ID3D12Fence {
+    pub unsafe fn GetCompletedValue(&self) -> u64 {
+        if self.0.device.alive().is_err() {
+            return u64::MAX;
+        }
+        self.0.vk.completed().unwrap_or(u64::MAX)
+    }
+
+    pub unsafe fn Signal(&self, value: u64) -> Result<()> {
+        self.0.device.check(self.0.vk.signal(value))?;
+        self.0.device.waiter.poke();
+        Ok(())
+    }
+
+    /// Sets `event` once the fence reaches `value`; with no event, waits for it.
+    pub unsafe fn SetEventOnCompletion(&self, value: u64, event: HANDLE) -> Result<()> {
+        if event.0.is_null() {
+            loop {
+                self.0.device.alive()?;
+                if self
+                    .0
+                    .device
+                    .check(self.0.vk.wait(value, Some(Duration::from_millis(500))))?
+                {
+                    return Ok(());
+                }
+            }
+        }
+        if self.0.vk.completed().is_ok_and(|v| v >= value) {
+            set_event(event);
+            return Ok(());
+        }
+        self.0.device.waiter.add(self.clone(), value, event);
+        Ok(())
+    }
+
+    pub unsafe fn GetDevice<T: Interface>(&self, out: *mut Option<T>) -> Result<()> {
+        // SAFETY: the caller's place.
+        unsafe { crate::device::give_device(&self.0.device, out) }
+    }
+}
+
+fn set_event(event: HANDLE) {
+    #[cfg(windows)]
+    // SAFETY: the caller's event handle.
+    unsafe {
+        windows_sys::Win32::System::Threading::SetEvent(event.0);
+    }
+    #[cfg(not(windows))]
+    let _ = event;
+}
+
+/// Events waiting for fences: one thread a device sets them, started at the first.
+#[derive(Default)]
+pub(crate) struct Waiter {
+    pending: Arc<(Mutex<WaitList>, Condvar)>,
+}
+
+#[derive(Default)]
+struct WaitList {
+    entries: Vec<(ID3D12Fence, u64, usize)>,
+    started: bool,
+    /// Bumped to make the thread look again.
+    poked: u64,
+}
+
+impl Waiter {
+    fn add(&self, fence: ID3D12Fence, value: u64, event: HANDLE) {
+        let (lock, cv) = &*self.pending;
+        let mut w = lock.lock().unwrap_or_else(|e| e.into_inner());
+        w.entries.push((fence, value, event.0 as usize));
+        w.poked += 1;
+        if !w.started {
+            w.started = true;
+            let pending = self.pending.clone();
+            let spawned = std::thread::Builder::new()
+                .name("larp-d3d fences".into())
+                .spawn(move || run(pending));
+            if let Err(e) = spawned {
+                tracing::error!(error = %e, "fence events: no thread");
+                w.started = false;
+            }
+        }
+        cv.notify_one();
+    }
+
+    fn poke(&self) {
+        let (lock, cv) = &*self.pending;
+        let mut w = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !w.entries.is_empty() {
+            w.poked += 1;
+            cv.notify_one();
+        }
+    }
+}
+
+/// The waiter thread: waits for any pending fence (up to a few milliseconds at a time, so a
+/// new entry or a CPU signal is looked at soon), sets the events of those reached.
+fn run(pending: Arc<(Mutex<WaitList>, Condvar)>) {
+    let (lock, cv) = &*pending;
+    loop {
+        let batch: Vec<(ID3D12Fence, u64)> = {
+            let mut w = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while w.entries.is_empty() {
+                w = cv.wait(w).unwrap_or_else(|e| e.into_inner());
+            }
+            // Set what is reached.
+            w.entries.retain(|(f, v, e)| {
+                let reached =
+                    f.0.device.alive().is_err() || f.0.vk.completed().is_ok_and(|c| c >= *v);
+                if reached {
+                    set_event(HANDLE(*e as *mut _));
+                }
+                !reached
+            });
+            w.entries.iter().map(|(f, v, _)| (f.clone(), *v)).collect()
+        };
+        if batch.is_empty() {
+            continue;
+        }
+        let device = &batch[0].0.0.device;
+        let semaphores: Vec<vk::Semaphore> = batch.iter().map(|(f, _)| f.0.vk.raw).collect();
+        let values: Vec<u64> = batch.iter().map(|(_, v)| *v).collect();
+        let info = vk::SemaphoreWaitInfo::default()
+            .flags(vk::SemaphoreWaitFlags::ANY)
+            .semaphores(&semaphores)
+            .values(&values);
+        // SAFETY: the device's semaphores, alive while their fences are held.
+        let _ = unsafe { device.vk.raw.wait_semaphores(&info, 4_000_000) };
+    }
+}

@@ -27,7 +27,7 @@ pub struct Heap {
     pub(crate) desc: D3D12_HEAP_DESC,
     pub vk: Arc<larp_vk::Heap>,
     /// A view of a file mapping the heap was opened from, unmapped when it goes.
-    pub(crate) view: Option<crate::device::MappedView>,
+    pub(crate) _view: Option<crate::device::MappedView>,
 }
 
 impl HasCommon for Heap {
@@ -46,11 +46,22 @@ impl Heap {
         vk: Arc<larp_vk::Heap>,
         view: Option<crate::device::MappedView>,
     ) -> Self {
-        Self { common: Common::default(), device: device.clone(), desc, vk, view }
+        Self {
+            common: Common::default(),
+            device: device.clone(),
+            desc,
+            vk,
+            _view: view,
+        }
     }
 }
 
 impl ID3D12Heap {
+    pub unsafe fn GetDevice<T: Interface>(&self, out: *mut Option<T>) -> Result<()> {
+        // SAFETY: the caller's place.
+        unsafe { crate::device::give_device(&self.0.device, out) }
+    }
+
     pub unsafe fn GetDesc(&self) -> D3D12_HEAP_DESC {
         self.0.desc
     }
@@ -71,7 +82,7 @@ pub struct Resource {
     pub(crate) heap_flags: D3D12_HEAP_FLAGS,
     pub memory: Memory,
     /// The heap a placed resource is in, held as long as it.
-    pub(crate) heap: Option<ID3D12Heap>,
+    pub(crate) _heap: Option<ID3D12Heap>,
     /// A buffer's address and its key among the device's addresses.
     pub(crate) address: u64,
     pub(crate) serial: u64,
@@ -202,10 +213,8 @@ impl ID3D12Resource {
     }
 
     pub unsafe fn GetDevice<T: Interface>(&self, out: *mut Option<T>) -> Result<()> {
-        let device = ID3D12Device(self.0.device.clone()).cast::<T>()?;
         // SAFETY: the caller's place.
-        unsafe { *out = Some(device) };
-        Ok(())
+        unsafe { crate::device::give_device(&self.0.device, out) }
     }
 
     /// The Vulkan buffer, where this is a buffer.
@@ -235,7 +244,10 @@ impl Addresses {
     pub(crate) fn insert(&self, resource: &Arc<Resource>) {
         let bytes = resource.buffer().map_or(0, |b| b.size);
         let mut m = self.map.write().unwrap_or_else(|e| e.into_inner());
-        m.0.insert((resource.address, resource.serial), (resource.address + bytes, Arc::downgrade(resource)));
+        m.0.insert(
+            (resource.address, resource.serial),
+            (resource.address + bytes, Arc::downgrade(resource)),
+        );
         m.1 = m.1.max(bytes);
     }
 
@@ -269,7 +281,18 @@ pub(crate) struct Inits {
 
 impl Inits {
     pub(crate) fn add(&self, r: &Arc<Resource>) {
-        self.pending.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(r));
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Arc::downgrade(r));
+    }
+
+    pub(crate) fn any(&self) -> bool {
+        !self
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
     }
 
     pub(crate) fn take(&self) -> Vec<Arc<Resource>> {
@@ -294,7 +317,9 @@ pub(crate) fn heap_kind(p: &D3D12_HEAP_PROPERTIES) -> larp_vk::HeapKind {
         D3D12_HEAP_TYPE_GPU_UPLOAD => K::CardUpload,
         D3D12_HEAP_TYPE_CUSTOM => match p.CPUPageProperty {
             D3D12_CPU_PAGE_PROPERTY_WRITE_BACK => K::Readback,
-            D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE if p.MemoryPoolPreference == D3D12_MEMORY_POOL_L1 => {
+            D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE
+                if p.MemoryPoolPreference == D3D12_MEMORY_POOL_L1 =>
+            {
                 K::CardUpload
             }
             D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE => K::Upload,
@@ -321,7 +346,10 @@ pub(crate) fn heap_properties(kind: larp_vk::HeapKind) -> D3D12_HEAP_PROPERTIES 
 }
 
 /// A texture's description as `larp-vk`'s.
-pub(crate) fn image_desc(device: &larp_vk::Device, d: &D3D12_RESOURCE_DESC1) -> Result<larp_vk::ImageDesc> {
+pub(crate) fn image_desc(
+    device: &larp_vk::Device,
+    d: &D3D12_RESOURCE_DESC1,
+) -> Result<larp_vk::ImageDesc> {
     let dim = match d.Dimension {
         D3D12_RESOURCE_DIMENSION_TEXTURE1D => vk::ImageType::TYPE_1D,
         D3D12_RESOURCE_DIMENSION_TEXTURE2D => vk::ImageType::TYPE_2D,
@@ -347,11 +375,14 @@ pub(crate) fn image_desc(device: &larp_vk::Device, d: &D3D12_RESOURCE_DESC1) -> 
     };
     let mips = if d.MipLevels == 0 {
         // every level down to 1x1
-        let largest = d.Width.max(u64::from(d.Height)).max(if dim == vk::ImageType::TYPE_3D {
-            u64::from(d.DepthOrArraySize)
-        } else {
-            1
-        });
+        let largest = d
+            .Width
+            .max(u64::from(d.Height))
+            .max(if dim == vk::ImageType::TYPE_3D {
+                u64::from(d.DepthOrArraySize)
+            } else {
+                1
+            });
         64 - largest.leading_zeros()
     } else {
         u32::from(d.MipLevels)
@@ -372,14 +403,22 @@ pub(crate) fn image_desc(device: &larp_vk::Device, d: &D3D12_RESOURCE_DESC1) -> 
 }
 
 /// A resource of `desc` made at `place`.
-pub(crate) fn make(device: &Arc<Device>, desc: &D3D12_RESOURCE_DESC1, place: Place<'_>) -> Result<Arc<Resource>> {
+pub(crate) fn make(
+    device: &Arc<Device>,
+    desc: &D3D12_RESOURCE_DESC1,
+    place: Place<'_>,
+) -> Result<Arc<Resource>> {
     device.alive()?;
     let vkd = &device.vk;
     let mut desc = *desc;
     let (heap, heap_properties, heap_flags) = match &place {
         Place::Committed(p, f) => (None, **p, *f),
         Place::Placed(h, _) => (Some((*h).clone()), h.0.desc.Properties, h.0.desc.Flags),
-        Place::Reserved => (None, heap_properties(larp_vk::HeapKind::Default), D3D12_HEAP_FLAG_NONE),
+        Place::Reserved => (
+            None,
+            heap_properties(larp_vk::HeapKind::Default),
+            D3D12_HEAP_FLAG_NONE,
+        ),
     };
     let memory = if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
         let size = desc.Width.max(1);
@@ -399,7 +438,11 @@ pub(crate) fn make(device: &Arc<Device>, desc: &D3D12_RESOURCE_DESC1, place: Pla
         let i = match place {
             Place::Committed(..) => larp_vk::Image::committed(vkd, image),
             Place::Placed(h, offset) => larp_vk::Image::placed(&h.0.vk, offset, image),
-            Place::Reserved => return Err(invalid("reserved textures are not made (only reserved buffers)")),
+            Place::Reserved => {
+                return Err(invalid(
+                    "reserved textures are not made (only reserved buffers)",
+                ));
+            }
         }
         .map_err(vk)?;
         if desc.Alignment == 0 {
@@ -418,7 +461,7 @@ pub(crate) fn make(device: &Arc<Device>, desc: &D3D12_RESOURCE_DESC1, place: Pla
         heap_properties,
         heap_flags,
         memory,
-        heap,
+        _heap: heap,
         address,
         serial: device.addresses.serial(),
         views: Mutex::new(HashMap::new()),

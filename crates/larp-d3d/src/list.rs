@@ -1,1 +1,1896 @@
-//! TODO
+//! Command allocators and command lists.
+//!
+//! A list records into a [`larp_vk::List`] taken from its allocator, which gets it back when the
+//! list is reset again and reuses it once the allocator is reset (D3D12's rule: the work it
+//! recorded is done by then). Root constants and the user data go into the allocator's ring of
+//! upload memory, reset with it.
+//!
+//! Root arguments are kept as D3D12 sets them, each root parameter marked when it changes, and
+//! applied at the next draw or dispatch ([`Rec::flush`]): only what changed is pushed, by the
+//! per-parameter targets the pipeline's layout worked out when it was made
+//! ([`crate::root::Layout`]).
+
+#![allow(non_snake_case)]
+
+use std::sync::{Arc, Mutex};
+
+use larp_vk::vk;
+use larp_vk::{Pushed, QueueKind, State as VkState};
+
+use crate::com::*;
+use crate::descriptor::{self, Desc, INCREMENT};
+use crate::device::Device;
+use crate::hand::*;
+use crate::own::*;
+use crate::resource::Resource;
+use crate::root::{Layout, User};
+use crate::types::*;
+
+/// Bytes of each chunk of an allocator's ring.
+const RING_CHUNK: u64 = 4 << 20;
+/// What every ring allocation is aligned to (`minUniformBufferOffsetAlignment` is at most this).
+const RING_ALIGN: u64 = 256;
+
+/// Upload memory for root constants, in chunks; allocations only go forward until the
+/// allocator is reset.
+#[derive(Default)]
+pub(crate) struct Ring {
+    chunks: Vec<(larp_vk::Buffer, *mut u8)>,
+    chunk: usize,
+    used: u64,
+}
+
+// SAFETY: the pointers are the chunks' own mappings, used by one list at a time.
+unsafe impl Send for Ring {}
+
+impl Ring {
+    fn reset(&mut self) {
+        self.chunk = 0;
+        self.used = 0;
+    }
+
+    /// `bytes` of upload memory: the buffer, the offset in it and the CPU's pointer there.
+    fn alloc(
+        &mut self,
+        device: &Arc<larp_vk::Device>,
+        bytes: u64,
+    ) -> larp_vk::Result<(vk::Buffer, u32, *mut u8)> {
+        let bytes = bytes.max(16).next_multiple_of(RING_ALIGN);
+        loop {
+            if let Some((b, p)) = self.chunks.get(self.chunk) {
+                if self.used + bytes <= b.size {
+                    let at = self.used;
+                    self.used += bytes;
+                    // SAFETY: inside the chunk's mapping.
+                    return Ok((b.raw, at as u32, unsafe { p.add(at as usize) }));
+                }
+                self.chunk += 1;
+                self.used = 0;
+                continue;
+            }
+            let b = larp_vk::Buffer::committed(
+                device,
+                larp_vk::HeapKind::CardUpload,
+                RING_CHUNK.max(bytes),
+            )?;
+            // SAFETY: an upload buffer's mapping, alive with it.
+            let p = unsafe { b.mapped() }
+                .map(|s| s.as_mut_ptr())
+                .ok_or_else(|| larp_vk::Error::Other("an upload buffer with no mapping".into()))?;
+            self.chunks.push((b, p));
+        }
+    }
+}
+
+pub(crate) struct Pool {
+    free: Vec<larp_vk::List>,
+    used: Vec<larp_vk::List>,
+    /// None while a list records from the allocator (it has the ring).
+    ring: Option<Ring>,
+}
+
+pub struct Allocator {
+    common: Common,
+    /// Held: an object keeps its device.
+    _device: Arc<Device>,
+    pub(crate) pool: Mutex<Pool>,
+}
+
+impl HasCommon for Allocator {
+    fn common(&self) -> &Common {
+        &self.common
+    }
+}
+
+fn queue_kind(ty: D3D12_COMMAND_LIST_TYPE) -> Result<QueueKind> {
+    match ty.0 {
+        0 => Ok(QueueKind::Graphics),
+        2 => Ok(QueueKind::Compute),
+        3 => Ok(QueueKind::Transfer),
+        t => Err(invalid(format!("command list type {t}"))),
+    }
+}
+
+/// A root argument as set.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Arg {
+    #[default]
+    None,
+    /// A descriptor table's first descriptor (its slot's address).
+    Table(u64),
+    /// A root view's address.
+    View(u64),
+}
+
+/// One bind point's root arguments.
+#[derive(Default)]
+struct Bind {
+    root: Option<ID3D12RootSignature>,
+    args: Vec<Arg>,
+    constants: Vec<u32>,
+    /// Parameters changed since they were last applied.
+    dirty: u64,
+    /// The user data must be bound again.
+    user_dirty: bool,
+    /// The layout the arguments were last applied with.
+    layout: Option<Arc<Layout>>,
+}
+
+impl Bind {
+    fn set_root(&mut self, root: Option<&ID3D12RootSignature>) {
+        if self.root.as_ref() == root {
+            return;
+        }
+        self.root = root.cloned();
+        let (params, dwords) = root.map_or((0, 0), |r| {
+            (r.0.desc.params.len(), r.0.constant_dwords as usize)
+        });
+        self.args.clear();
+        self.args.resize(params, Arg::None);
+        self.constants.clear();
+        self.constants.resize(dwords, 0);
+        self.dirty = u64::MAX;
+        self.user_dirty = true;
+    }
+
+    fn set(&mut self, param: u32, arg: Arg) {
+        if let Some(a) = self.args.get_mut(param as usize) {
+            *a = arg;
+            self.dirty |= 1 << (param % 64);
+        }
+    }
+
+    fn constants(&mut self, param: u32, values: &[u32], offset: u32) {
+        let Some(root) = &self.root else { return };
+        let Some(&at) = root.0.constants_at.get(param as usize) else {
+            return;
+        };
+        let at = (at + offset) as usize;
+        if let Some(to) = self.constants.get_mut(at..at + values.len()) {
+            to.copy_from_slice(values);
+            self.dirty |= 1 << (param % 64);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Bound {
+    None,
+    Graphics,
+    Compute,
+}
+
+pub(crate) struct Rec {
+    pub(crate) vk: Option<larp_vk::List>,
+    allocator: Option<ID3D12CommandAllocator>,
+    ring: Ring,
+    pub(crate) open: bool,
+    view_set: vk::DescriptorSet,
+    sampler_set: vk::DescriptorSet,
+    gfx: Bind,
+    cmp: Bind,
+    gfx_pso: Option<ID3D12PipelineState>,
+    cmp_pso: Option<ID3D12PipelineState>,
+    /// Which pipeline the Vulkan list has bound, and its address.
+    bound: (Bound, usize),
+    pushes: Vec<(u32, vk::DescriptorType, Pushed)>,
+    /// The buffer the last address lookup found: its start, end and resource (most lookups of a
+    /// draw are of one buffer).
+    last_buffer: Option<(u64, u64, Arc<Resource>)>,
+}
+
+// SAFETY: the list's objects are used under its lock.
+unsafe impl Send for Rec {}
+
+pub struct List {
+    common: Common,
+    pub(crate) device: Arc<Device>,
+    pub(crate) kind: QueueKind,
+    ty: D3D12_COMMAND_LIST_TYPE,
+    pub(crate) rec: Mutex<Rec>,
+}
+
+impl HasCommon for List {
+    fn common(&self) -> &Common {
+        &self.common
+    }
+}
+
+/// The null descriptor of a type (robustness2's null descriptors).
+fn null_pushed(ty: vk::DescriptorType) -> Pushed {
+    use vk::DescriptorType as T;
+    match ty {
+        T::UNIFORM_TEXEL_BUFFER | T::STORAGE_TEXEL_BUFFER => Pushed::Texel(vk::BufferView::null()),
+        T::SAMPLED_IMAGE | T::STORAGE_IMAGE => {
+            Pushed::Image(vk::ImageView::null(), vk::ImageLayout::GENERAL)
+        }
+        T::ACCELERATION_STRUCTURE_KHR => Pushed::Structure(vk::AccelerationStructureKHR::null()),
+        T::SAMPLER => Pushed::Sampler(vk::Sampler::null()),
+        _ => Pushed::Buffer(vk::Buffer::null(), 0, vk::WHOLE_SIZE),
+    }
+}
+
+/// A slot's descriptor as pushed for a binding of type `ty`.
+fn slot_pushed(desc: &Desc, ty: vk::DescriptorType) -> Pushed {
+    use larp_vk::View as V;
+    let general = vk::ImageLayout::GENERAL;
+    match desc {
+        Desc::View { view, .. } => match *view {
+            V::Sampled(v) | V::Storage(v) => Pushed::Image(v, general),
+            V::UniformTexel(v) | V::StorageTexel(v) => Pushed::Texel(v),
+            V::Bytes {
+                buffer,
+                offset,
+                range,
+            } => Pushed::Buffer(buffer, offset, range),
+            V::Structure(s) => Pushed::Structure(s),
+            V::Null => null_pushed(ty),
+        },
+        Desc::Cbv {
+            buffer,
+            offset,
+            size,
+        } => Pushed::Buffer(*buffer, *offset, *size),
+        Desc::Sampler(s) => Pushed::Sampler(*s),
+        Desc::Empty | Desc::Target { .. } => null_pushed(ty),
+    }
+}
+
+impl Rec {
+    fn vk(&mut self) -> Result<&mut larp_vk::List> {
+        match &mut self.vk {
+            Some(l) if self.open => Ok(l),
+            _ => Err(fail("a command on a closed list")),
+        }
+    }
+
+    /// The buffer at address `va`, and the offset there.
+    fn buffer_at(&mut self, device: &Device, va: u64) -> Option<(Arc<Resource>, u64)> {
+        if let Some((start, end, r)) = &self.last_buffer
+            && (*start..*end).contains(&va)
+        {
+            return Some((r.clone(), va - start));
+        }
+        let (r, offset) = device.buffer_at(va)?;
+        let start = va - offset;
+        let end = start + r.buffer().map_or(0, |b| b.size);
+        self.last_buffer = Some((start, end, r.clone()));
+        Some((r, offset))
+    }
+
+    /// Applies the bind point's pipeline and changed root arguments before a draw or dispatch:
+    /// whether there is a pipeline to run.
+    fn flush(&mut self, device: &Device, compute: bool) -> Result<bool> {
+        let pso = if compute {
+            &self.cmp_pso
+        } else {
+            &self.gfx_pso
+        };
+        let Some(pso) = pso.clone() else {
+            tracing::warn!(
+                compute,
+                "a draw or dispatch with no pipeline state: left out"
+            );
+            return Ok(false);
+        };
+        let state = &pso.0;
+        let want = (
+            if compute {
+                Bound::Compute
+            } else {
+                Bound::Graphics
+            },
+            Arc::as_ptr(state) as usize,
+        );
+        let (view_set, sampler_set) = (self.view_set, self.sampler_set);
+        if self.bound != want {
+            self.vk()?.bind_sets(&state.vk, view_set, sampler_set);
+            self.bound = want;
+            let bind = if compute {
+                &mut self.cmp
+            } else {
+                &mut self.gfx
+            };
+            if bind
+                .layout
+                .as_ref()
+                .is_none_or(|l| !Arc::ptr_eq(l, &state.layout))
+            {
+                bind.layout = Some(state.layout.clone());
+                bind.dirty = u64::MAX;
+                bind.user_dirty = true;
+            }
+        }
+        let layout = state.layout.clone();
+        let bind = if compute { &self.cmp } else { &self.gfx };
+        let user_mask = layout.user.iter().fold(0u64, |m, u| match *u {
+            User::Constants(p) | User::Cbv { param: p, .. } => m | 1 << (p % 64),
+            User::None => m,
+        });
+        if bind.user_dirty || bind.dirty & user_mask != 0 {
+            self.bind_user(device, compute, &layout)?;
+        }
+        let bind = if compute {
+            &mut self.cmp
+        } else {
+            &mut self.gfx
+        };
+        let dirty = std::mem::take(&mut bind.dirty);
+        bind.user_dirty = false;
+        if dirty == 0 {
+            return Ok(true);
+        }
+        let mut pushes = std::mem::take(&mut self.pushes);
+        pushes.clear();
+        for (i, targets) in layout.pushes.iter().enumerate() {
+            if targets.is_empty() || dirty & (1 << (i % 64)) == 0 {
+                continue;
+            }
+            let arg = if compute {
+                self.cmp.args[i]
+            } else {
+                self.gfx.args[i]
+            };
+            for t in targets.iter() {
+                let pushed = match arg {
+                    Arg::None => continue,
+                    Arg::Table(base) => {
+                        let at = base as usize + t.index as usize * INCREMENT as usize;
+                        // SAFETY: a table of a live heap, as D3D12 asks of the caller.
+                        let desc = unsafe { descriptor::read(at) };
+                        slot_pushed(&desc, t.ty)
+                    }
+                    Arg::View(va) => match self.buffer_at(device, va) {
+                        None => null_pushed(t.ty),
+                        Some((r, offset)) => {
+                            let Some(b) = r.buffer() else { continue };
+                            match t.ty {
+                                vk::DescriptorType::ACCELERATION_STRUCTURE_KHR => {
+                                    Pushed::Structure(r.structure(offset, larp_vk::Level::Top)?.raw)
+                                }
+                                vk::DescriptorType::UNIFORM_BUFFER => {
+                                    Pushed::Buffer(b.raw, offset, (b.size - offset).min(65536))
+                                }
+                                _ => Pushed::Buffer(b.raw, offset, vk::WHOLE_SIZE),
+                            }
+                        }
+                    },
+                };
+                pushes.push((t.binding, t.ty, pushed));
+            }
+        }
+        let r = self.vk().and_then(|l| device.check(l.push_root(&pushes)));
+        self.pushes = pushes;
+        r.map(|()| true)
+    }
+
+    /// Binds the user data: each stage's from its root constants (copied into the ring) or its
+    /// constant buffer.
+    fn bind_user(&mut self, device: &Device, compute: bool, layout: &Layout) -> Result<()> {
+        let mut buffer = vk::Buffer::null();
+        let mut offsets = [0u32; 2];
+        let mut written: Option<(u32, u32)> = None;
+        for i in 0..2 {
+            let source = layout.user[i];
+            let bytes = u64::from(layout.user_bytes[i]);
+            let (b, at) = match source {
+                User::None | User::Constants(_) => {
+                    if let (User::Constants(p), Some((q, at))) = (source, written)
+                        && p == q
+                    {
+                        (buffer, at)
+                    } else {
+                        let (b, at, ptr) = device.check(self.ring.alloc(&device.vk, bytes))?;
+                        if let User::Constants(p) = source {
+                            let bind = if compute { &self.cmp } else { &self.gfx };
+                            let root = bind
+                                .root
+                                .as_ref()
+                                .ok_or_else(|| fail("no root signature"))?;
+                            let first = root.0.constants_at[p as usize] as usize;
+                            let count = match root.0.desc.params[p as usize].kind {
+                                crate::root::Kind::Constants { count, .. } => count as usize,
+                                _ => 0,
+                            };
+                            let values = &bind.constants[first..first + count];
+                            // SAFETY: `bytes` (at least the values') of the ring at `ptr`.
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(
+                                    values.as_ptr().cast::<u8>(),
+                                    ptr,
+                                    count * 4,
+                                )
+                            };
+                            written = Some((p, at));
+                        }
+                        (b, at)
+                    }
+                }
+                User::Cbv { param, index } => {
+                    let arg = if compute {
+                        self.cmp.args[param as usize]
+                    } else {
+                        self.gfx.args[param as usize]
+                    };
+                    match arg {
+                        Arg::View(va) => match self.buffer_at(device, va) {
+                            Some((r, offset)) => (
+                                r.buffer().map_or(vk::Buffer::null(), |b| b.raw),
+                                offset as u32,
+                            ),
+                            None => (vk::Buffer::null(), 0),
+                        },
+                        Arg::Table(base) => {
+                            let at = base as usize + index as usize * INCREMENT as usize;
+                            // SAFETY: a table of a live heap.
+                            match unsafe { descriptor::read(at) } {
+                                Desc::Cbv { buffer, offset, .. } => (buffer, offset as u32),
+                                _ => (vk::Buffer::null(), 0),
+                            }
+                        }
+                        Arg::None => (vk::Buffer::null(), 0),
+                    }
+                }
+            };
+            if i == 1 && buffer != vk::Buffer::null() && b != buffer {
+                // Both stages' user data come from one buffer (one set); the pixel stage's from
+                // another is read from the first's.
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| {
+                    tracing::warn!(
+                        "user data of two stages in two buffers: the pixel stage's misread"
+                    )
+                });
+                offsets[1] = offsets[0];
+                continue;
+            }
+            if b != vk::Buffer::null() {
+                buffer = b;
+            }
+            offsets[i] = at;
+        }
+        if buffer == vk::Buffer::null() {
+            let (b, at, _) = device.check(self.ring.alloc(&device.vk, 256))?;
+            buffer = b;
+            offsets = [at, at];
+        }
+        let l = self.vk()?;
+        device.check(l.bind_user(buffer, offsets))
+    }
+}
+
+impl List {
+    fn rec(&self) -> std::sync::MutexGuard<'_, Rec> {
+        self.rec.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Runs `f` on the open Vulkan list, warning where it fails or the list is closed (D3D12's
+    /// recording methods return nothing; the list's `Close` fails instead).
+    fn record(&self, what: &str, f: impl FnOnce(&mut Rec, &Device) -> Result<()>) {
+        let mut rec = self.rec();
+        if !rec.open {
+            tracing::warn!(what, "a command on a closed list: left out");
+            return;
+        }
+        if let Err(e) = f(&mut rec, &self.device) {
+            tracing::warn!(what, error = %e, "command left out");
+        }
+    }
+
+    /// The open Vulkan list for work of a caller's own (an upscaler's): the list's bindings are
+    /// set again at its next draw or dispatch.
+    pub fn with_vk<R>(&self, f: impl FnOnce(&mut larp_vk::List) -> R) -> Option<R> {
+        let mut rec = self.rec();
+        let r = f(rec.vk().ok()?);
+        rec.bound = (Bound::None, 0);
+        rec.gfx.dirty = u64::MAX;
+        rec.cmp.dirty = u64::MAX;
+        rec.gfx.user_dirty = true;
+        rec.cmp.user_dirty = true;
+        Some(r)
+    }
+}
+
+impl ID3D12Device {
+    pub unsafe fn CreateCommandAllocator<T: Interface>(
+        &self,
+        ty: D3D12_COMMAND_LIST_TYPE,
+    ) -> Result<T> {
+        self.0.alive()?;
+        queue_kind(ty)?;
+        ID3D12CommandAllocator(Arc::new(Allocator {
+            common: Common::default(),
+            _device: self.0.clone(),
+            pool: Mutex::new(Pool {
+                free: Vec::new(),
+                used: Vec::new(),
+                ring: Some(Ring::default()),
+            }),
+        }))
+        .cast()
+    }
+
+    fn new_list(&self, ty: D3D12_COMMAND_LIST_TYPE) -> Result<ID3D12GraphicsCommandList> {
+        let kind = queue_kind(ty)?;
+        let layouts = &self.0.layouts;
+        Ok(ID3D12GraphicsCommandList(Arc::new(List {
+            common: Common::default(),
+            device: self.0.clone(),
+            kind,
+            ty,
+            rec: Mutex::new(Rec {
+                vk: None,
+                allocator: None,
+                ring: Ring::default(),
+                open: false,
+                view_set: layouts.view_set,
+                sampler_set: layouts.sampler_set,
+                gfx: Bind::default(),
+                cmp: Bind::default(),
+                gfx_pso: None,
+                cmp_pso: None,
+                bound: (Bound::None, 0),
+                pushes: Vec::new(),
+                last_buffer: None,
+            }),
+        })))
+    }
+
+    pub unsafe fn CreateCommandList<
+        P2: Param<ID3D12CommandAllocator>,
+        P3: Param<ID3D12PipelineState>,
+        T: Interface,
+    >(
+        &self,
+        _nodemask: u32,
+        ty: D3D12_COMMAND_LIST_TYPE,
+        allocator: P2,
+        initial: P3,
+    ) -> Result<T> {
+        self.0.alive()?;
+        let list = self.new_list(ty)?;
+        // SAFETY: a list of this device's.
+        unsafe { list.Reset(allocator, initial) }?;
+        list.cast()
+    }
+
+    /// A list made closed, with no allocator.
+    pub unsafe fn CreateCommandList1<T: Interface>(
+        &self,
+        _nodemask: u32,
+        ty: D3D12_COMMAND_LIST_TYPE,
+        _flags: D3D12_COMMAND_LIST_FLAGS,
+    ) -> Result<T> {
+        self.0.alive()?;
+        self.new_list(ty)?.cast()
+    }
+
+    pub unsafe fn GetRaytracingAccelerationStructurePrebuildInfo(
+        &self,
+        pdesc: *const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS,
+        pinfo: *mut D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO,
+    ) {
+        // SAFETY: the caller's.
+        let (Some(d), Some(out)) = (unsafe { pdesc.as_ref() }, unsafe { pinfo.as_mut() }) else {
+            return;
+        };
+        let mut geometries = Vec::new();
+        // SAFETY: the caller's description.
+        let inputs = unsafe { build_inputs(d, &mut geometries) };
+        *out = match self.0.vk.prebuild(&inputs) {
+            Ok(p) => D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO {
+                ResultDataMaxSizeInBytes: p.result,
+                ScratchDataSizeInBytes: p.scratch,
+                UpdateScratchDataSizeInBytes: p.update_scratch,
+            },
+            Err(e) => {
+                tracing::warn!(error = %e, "ray-tracing prebuild: refused");
+                D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default()
+            }
+        };
+    }
+}
+
+/// A build's inputs in `larp_vk`'s terms, the geometries put in `geometries`.
+///
+/// # Safety
+/// The description's arrays alive.
+unsafe fn build_inputs<'a>(
+    d: &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS,
+    geometries: &'a mut Vec<larp_vk::Geometry>,
+) -> larp_vk::BuildInputs<'a> {
+    let flags = d.Flags.0 as u32;
+    if d.Type.0 == 0 {
+        // SAFETY: the union's member a top level has.
+        let instances = unsafe { d.Anonymous.InstanceDescs };
+        return larp_vk::BuildInputs::Top {
+            flags,
+            instances,
+            count: d.NumDescs,
+            pointers: d.DescsLayout.0 == 1,
+        };
+    }
+    for i in 0..d.NumDescs as usize {
+        // SAFETY: the caller's array (of descriptions or of pointers to them).
+        let g = unsafe {
+            if d.DescsLayout.0 == 1 {
+                &**d.Anonymous.ppGeometryDescs.add(i)
+            } else {
+                &*d.Anonymous.pGeometryDescs.add(i)
+            }
+        };
+        let gflags = g.Flags.0 as u32;
+        // SAFETY: the union's member the type names.
+        geometries.push(unsafe {
+            if g.Type.0 == 0 {
+                let t = &g.Anonymous.Triangles;
+                larp_vk::Geometry::Triangles(larp_vk::Triangles {
+                    flags: gflags,
+                    transform: t.Transform3x4,
+                    index_format: t.IndexFormat.0 as u32,
+                    vertex_format: t.VertexFormat.0 as u32,
+                    index_count: t.IndexCount,
+                    vertex_count: t.VertexCount,
+                    indices: t.IndexBuffer,
+                    vertices: t.VertexBuffer.StartAddress,
+                    vertex_stride: t.VertexBuffer.StrideInBytes,
+                })
+            } else {
+                let a = &g.Anonymous.AABBs;
+                larp_vk::Geometry::Aabbs(larp_vk::Aabbs {
+                    flags: gflags,
+                    count: a.AABBCount,
+                    address: a.AABBs.StartAddress,
+                    stride: a.AABBs.StrideInBytes,
+                })
+            }
+        });
+    }
+    larp_vk::BuildInputs::Bottom { flags, geometries }
+}
+
+impl ID3D12CommandAllocator {
+    pub unsafe fn Reset(&self) -> Result<()> {
+        let mut pool = self.0.pool.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(ring) = pool.ring.as_mut() else {
+            return Err(fail("an allocator reset while a list records from it"));
+        };
+        ring.reset();
+        let used = std::mem::take(&mut pool.used);
+        pool.free.extend(used);
+        Ok(())
+    }
+}
+
+/// A resource parameter's object.
+fn res<P: Param<ID3D12Resource>>(p: &P) -> Result<&Arc<Resource>> {
+    p.param()
+        .map(|r| &r.0)
+        .ok_or_else(|| invalid("no resource"))
+}
+
+/// A subresource index's mip, layer and aspect.
+fn subresource(r: &Resource, index: u32) -> (u32, u32, vk::ImageAspectFlags) {
+    let (mips, layers) = match r.texture() {
+        Some(t) => {
+            let d = t.desc();
+            (
+                d.mips.max(1),
+                if d.dim == vk::ImageType::TYPE_3D {
+                    1
+                } else {
+                    d.depth_or_layers.max(1)
+                },
+            )
+        }
+        None => r.mips_layers(),
+    };
+    let plane = index / (mips * layers);
+    let aspects = r
+        .texture()
+        .map_or(vk::ImageAspectFlags::COLOR, |t| t.aspects());
+    let aspect = if aspects.contains(vk::ImageAspectFlags::DEPTH) {
+        if plane == 1 {
+            vk::ImageAspectFlags::STENCIL
+        } else {
+            vk::ImageAspectFlags::DEPTH
+        }
+    } else if aspects == vk::ImageAspectFlags::STENCIL {
+        vk::ImageAspectFlags::STENCIL
+    } else {
+        vk::ImageAspectFlags::COLOR
+    };
+    (index % mips, (index / mips) % layers, aspect)
+}
+
+/// D3D12's barrier sync bits as Vulkan's stages.
+fn sync(bits: u32) -> vk::PipelineStageFlags2 {
+    use vk::PipelineStageFlags2 as S;
+    if bits & 0x1 != 0 {
+        return S::ALL_COMMANDS;
+    }
+    let pairs: [(u32, S); 16] = [
+        (0x2, S::ALL_GRAPHICS),
+        (0x4, S::INDEX_INPUT),
+        (0x8, S::PRE_RASTERIZATION_SHADERS),
+        (0x10, S::FRAGMENT_SHADER),
+        (
+            0x20,
+            S::from_raw(S::EARLY_FRAGMENT_TESTS.as_raw() | S::LATE_FRAGMENT_TESTS.as_raw()),
+        ),
+        (0x40, S::COLOR_ATTACHMENT_OUTPUT),
+        (0x80, S::COMPUTE_SHADER),
+        (
+            0x100,
+            S::from_raw(S::COMPUTE_SHADER.as_raw() | S::FRAGMENT_SHADER.as_raw()),
+        ),
+        (0x200, S::ALL_TRANSFER),
+        (0x400, S::ALL_TRANSFER),
+        (0x800, S::DRAW_INDIRECT),
+        (
+            0x1000,
+            S::from_raw(
+                S::PRE_RASTERIZATION_SHADERS.as_raw()
+                    | S::FRAGMENT_SHADER.as_raw()
+                    | S::COMPUTE_SHADER.as_raw(),
+            ),
+        ),
+        (
+            0x2000,
+            S::from_raw(S::PRE_RASTERIZATION_SHADERS.as_raw() | S::COMPUTE_SHADER.as_raw()),
+        ),
+        (0x4000, S::ACCELERATION_STRUCTURE_COPY_KHR),
+        (
+            0x8000,
+            S::from_raw(S::CLEAR.as_raw() | S::COMPUTE_SHADER.as_raw()),
+        ),
+        (
+            0x180_0000,
+            S::from_raw(
+                S::ACCELERATION_STRUCTURE_BUILD_KHR.as_raw()
+                    | S::ACCELERATION_STRUCTURE_COPY_KHR.as_raw(),
+            ),
+        ),
+    ];
+    pairs
+        .iter()
+        .filter(|(b, _)| bits & b != 0)
+        .fold(S::NONE, |s, (_, v)| s | *v)
+}
+
+/// D3D12's barrier access bits as Vulkan's accesses.
+fn access(bits: u32) -> vk::AccessFlags2 {
+    use vk::AccessFlags2 as A;
+    if bits == 0 {
+        return A::MEMORY_READ | A::MEMORY_WRITE;
+    }
+    if bits & 0x8000_0000 != 0 {
+        return A::NONE;
+    }
+    let pairs: [(u32, A); 15] = [
+        (0x1, A::VERTEX_ATTRIBUTE_READ),
+        (0x2, A::UNIFORM_READ),
+        (0x4, A::INDEX_READ),
+        (
+            0x8,
+            A::from_raw(A::COLOR_ATTACHMENT_READ.as_raw() | A::COLOR_ATTACHMENT_WRITE.as_raw()),
+        ),
+        (
+            0x10,
+            A::from_raw(A::SHADER_STORAGE_READ.as_raw() | A::SHADER_STORAGE_WRITE.as_raw()),
+        ),
+        (
+            0x20,
+            A::from_raw(
+                A::DEPTH_STENCIL_ATTACHMENT_READ.as_raw()
+                    | A::DEPTH_STENCIL_ATTACHMENT_WRITE.as_raw(),
+            ),
+        ),
+        (0x40, A::DEPTH_STENCIL_ATTACHMENT_READ),
+        (
+            0x80,
+            A::from_raw(A::SHADER_SAMPLED_READ.as_raw() | A::SHADER_STORAGE_READ.as_raw()),
+        ),
+        (0x200, A::INDIRECT_COMMAND_READ),
+        (0x400, A::TRANSFER_WRITE),
+        (0x800, A::TRANSFER_READ),
+        (0x1000, A::TRANSFER_WRITE),
+        (0x2000, A::TRANSFER_READ),
+        (0x4000, A::ACCELERATION_STRUCTURE_READ_KHR),
+        (
+            0x8000,
+            A::from_raw(
+                A::ACCELERATION_STRUCTURE_WRITE_KHR.as_raw()
+                    | A::ACCELERATION_STRUCTURE_READ_KHR.as_raw(),
+            ),
+        ),
+    ];
+    pairs
+        .iter()
+        .filter(|(b, _)| bits & b != 0)
+        .fold(A::NONE, |s, (_, v)| s | *v)
+}
+
+/// The offset of texel (`x`, `y`, `z`) in a footprint of `format` (blocks of a compressed one).
+fn footprint_at(
+    f: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    format: vk::Format,
+    aspect: vk::ImageAspectFlags,
+    x: u32,
+    y: u32,
+    z: u32,
+) -> u64 {
+    let (bytes, block) = larp_vk::format::texel(format, aspect).unwrap_or((4, 1));
+    let rows = f.Footprint.Height.div_ceil(block);
+    let pitch = u64::from(f.Footprint.RowPitch);
+    f.Offset
+        + u64::from(z) * pitch * u64::from(rows)
+        + u64::from(y / block) * pitch
+        + u64::from(x / block * bytes)
+}
+
+impl ID3D12GraphicsCommandList {
+    pub unsafe fn Close(&self) -> Result<()> {
+        let mut rec = self.0.rec();
+        if !rec.open {
+            return Err(fail("Close of a closed list"));
+        }
+        rec.open = false;
+        let ring = std::mem::take(&mut rec.ring);
+        if let Some(a) = rec.allocator.take() {
+            a.0.pool.lock().unwrap_or_else(|e| e.into_inner()).ring = Some(ring);
+            rec.allocator = Some(a);
+        }
+        rec.last_buffer = None;
+        let l = rec
+            .vk
+            .as_mut()
+            .ok_or_else(|| fail("Close of a list never reset"))?;
+        self.0.device.check(l.end())
+    }
+
+    pub unsafe fn Reset<P0: Param<ID3D12CommandAllocator>, P1: Param<ID3D12PipelineState>>(
+        &self,
+        allocator: P0,
+        initial: P1,
+    ) -> Result<()> {
+        let allocator = allocator
+            .param()
+            .ok_or_else(|| invalid("no allocator"))?
+            .clone();
+        let mut rec = self.0.rec();
+        if rec.open {
+            return Err(fail("Reset of an open list"));
+        }
+        let (old, previous) = (rec.vk.take(), rec.allocator.take());
+        if let (Some(old), Some(previous)) = (old, previous) {
+            previous
+                .0
+                .pool
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .used
+                .push(old);
+        }
+        let (taken, ring) = {
+            let mut pool = allocator.0.pool.lock().unwrap_or_else(|e| e.into_inner());
+            let ring = pool
+                .ring
+                .take()
+                .ok_or_else(|| fail("an allocator another list records from"))?;
+            (pool.free.pop(), ring)
+        };
+        let mut l = match taken {
+            Some(l) => l,
+            None => self
+                .0
+                .device
+                .check(larp_vk::List::new(&self.0.device.vk, self.0.kind))?,
+        };
+        if let Err(e) = self.0.device.check(l.begin()) {
+            allocator
+                .0
+                .pool
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .ring = Some(ring);
+            return Err(e);
+        }
+        rec.vk = Some(l);
+        rec.allocator = Some(allocator);
+        rec.ring = ring;
+        rec.open = true;
+        rec.gfx = Bind::default();
+        rec.cmp = Bind::default();
+        rec.bound = (Bound::None, 0);
+        rec.view_set = self.0.device.layouts.view_set;
+        rec.sampler_set = self.0.device.layouts.sampler_set;
+        rec.gfx_pso = None;
+        rec.cmp_pso = None;
+        if let Some(p) = initial.param() {
+            if p.0.compute {
+                rec.cmp_pso = Some(p.clone())
+            } else {
+                rec.gfx_pso = Some(p.clone())
+            }
+        }
+        Ok(())
+    }
+
+    pub unsafe fn GetType(&self) -> D3D12_COMMAND_LIST_TYPE {
+        self.0.ty
+    }
+
+    pub unsafe fn ResourceBarrier(&self, barriers: &[D3D12_RESOURCE_BARRIER]) {
+        self.0.record("ResourceBarrier", |rec, _| {
+            let mut held: Vec<Arc<Resource>> = Vec::with_capacity(barriers.len());
+            let mut kinds: Vec<(usize, u32, VkState, VkState)> = Vec::with_capacity(barriers.len());
+            let mut out: Vec<larp_vk::Barrier<'_>> = Vec::with_capacity(barriers.len());
+            for b in barriers {
+                // SAFETY: the union's member the type names.
+                unsafe {
+                    match b.Type.0 {
+                        0 => {
+                            let t = &b.Anonymous.Transition;
+                            let Some(r) = t.pResource.as_ref() else {
+                                continue;
+                            };
+                            kinds.push((
+                                held.len(),
+                                t.Subresource,
+                                VkState::from_d3d12(t.StateBefore.0 as u32),
+                                VkState::from_d3d12(t.StateAfter.0 as u32),
+                            ));
+                            held.push(r.0.clone());
+                        }
+                        1 => out.push(larp_vk::Barrier::Aliasing),
+                        _ => out.push(larp_vk::Barrier::Uav),
+                    }
+                }
+            }
+            for &(i, sub, before, after) in &kinds {
+                let r = &held[i];
+                // (COMMON and PRESENT are one: the back buffers are ordinary images)
+                let fix = |s: VkState| {
+                    if s == VkState::Present {
+                        VkState::Common
+                    } else {
+                        s
+                    }
+                };
+                let (before, after) = (fix(before), fix(after));
+                if let Some(b) = r.buffer() {
+                    out.push(larp_vk::Barrier::Buffer {
+                        buffer: b,
+                        before,
+                        after,
+                    });
+                } else if let Some(t) = r.texture() {
+                    let (mips, layers) = if sub == u32::MAX {
+                        (None, None)
+                    } else {
+                        let (mip, layer, _) = subresource(r, sub);
+                        (Some((mip, 1)), Some((layer, 1)))
+                    };
+                    out.push(larp_vk::Barrier::Image {
+                        image: t,
+                        before,
+                        after,
+                        mips,
+                        layers,
+                    });
+                }
+            }
+            rec.vk()?.barrier(&out);
+            Ok(())
+        });
+    }
+
+    pub unsafe fn Barrier(&self, groups: &[D3D12_BARRIER_GROUP]) {
+        self.0.record("Barrier", |rec, _| {
+            let (mut src, mut dst) = (
+                (vk::PipelineStageFlags2::NONE, vk::AccessFlags2::NONE),
+                (vk::PipelineStageFlags2::NONE, vk::AccessFlags2::NONE),
+            );
+            let mut add = |sb: u32, sa: u32, ab: u32, aa: u32| {
+                src.0 |= sync(sb);
+                dst.0 |= sync(sa);
+                src.1 |= access(ab);
+                dst.1 |= access(aa);
+            };
+            let mut discards: Vec<Arc<Resource>> = Vec::new();
+            for g in groups {
+                let n = g.NumBarriers as usize;
+                // SAFETY: the union's member the type names, of `n` barriers.
+                unsafe {
+                    match g.Type.0 {
+                        0 => {
+                            for b in std::slice::from_raw_parts(g.Anonymous.pGlobalBarriers, n) {
+                                add(
+                                    b.SyncBefore.0 as u32,
+                                    b.SyncAfter.0 as u32,
+                                    b.AccessBefore.0 as u32,
+                                    b.AccessAfter.0 as u32,
+                                );
+                            }
+                        }
+                        1 => {
+                            for b in std::slice::from_raw_parts(g.Anonymous.pTextureBarriers, n) {
+                                add(
+                                    b.SyncBefore.0 as u32,
+                                    b.SyncAfter.0 as u32,
+                                    b.AccessBefore.0 as u32,
+                                    b.AccessAfter.0 as u32,
+                                );
+                                if b.LayoutBefore.0 == -1
+                                    && let Some(r) = b.pResource.as_ref()
+                                {
+                                    discards.push(r.0.clone());
+                                }
+                            }
+                        }
+                        _ => {
+                            for b in std::slice::from_raw_parts(g.Anonymous.pBufferBarriers, n) {
+                                add(
+                                    b.SyncBefore.0 as u32,
+                                    b.SyncAfter.0 as u32,
+                                    b.AccessBefore.0 as u32,
+                                    b.AccessAfter.0 as u32,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            let l = rec.vk()?;
+            if src.0 == vk::PipelineStageFlags2::NONE {
+                src = (vk::PipelineStageFlags2::TOP_OF_PIPE, vk::AccessFlags2::NONE);
+            }
+            if dst.0 == vk::PipelineStageFlags2::NONE {
+                dst = (
+                    vk::PipelineStageFlags2::BOTTOM_OF_PIPE,
+                    vk::AccessFlags2::NONE,
+                );
+            }
+            l.memory_barrier(src, dst);
+            if !discards.is_empty() {
+                let images: Vec<_> = discards
+                    .iter()
+                    .filter_map(|r| r.texture())
+                    .map(|t| larp_vk::Barrier::Image {
+                        image: t,
+                        before: VkState::Undefined,
+                        after: VkState::Common,
+                        mips: None,
+                        layers: None,
+                    })
+                    .collect();
+                l.barrier(&images);
+            }
+            Ok(())
+        });
+    }
+
+    pub unsafe fn SetDescriptorHeaps(&self, heaps: &[Option<ID3D12DescriptorHeap>]) {
+        self.0.record("SetDescriptorHeaps", |rec, _| {
+            for h in heaps.iter().flatten() {
+                let Some(sets) = &h.0.vk else { continue };
+                if h.0.is_sampler() {
+                    rec.sampler_set = sets.sampler_set;
+                } else {
+                    rec.view_set = sets.view_set;
+                }
+            }
+            rec.bound = (Bound::None, 0);
+            Ok(())
+        });
+    }
+
+    pub unsafe fn SetPipelineState<P0: Param<ID3D12PipelineState>>(&self, pso: P0) {
+        let Some(p) = pso.param() else { return };
+        let mut rec = self.0.rec();
+        if p.0.compute {
+            rec.cmp_pso = Some(p.clone());
+        } else {
+            rec.gfx_pso = Some(p.clone());
+        }
+    }
+
+    pub unsafe fn SetGraphicsRootSignature<P0: Param<ID3D12RootSignature>>(&self, root: P0) {
+        self.0.rec().gfx.set_root(root.param());
+    }
+
+    pub unsafe fn SetComputeRootSignature<P0: Param<ID3D12RootSignature>>(&self, root: P0) {
+        self.0.rec().cmp.set_root(root.param());
+    }
+
+    pub unsafe fn SetGraphicsRoot32BitConstants(
+        &self,
+        param: u32,
+        count: u32,
+        data: *const std::ffi::c_void,
+        offset: u32,
+    ) {
+        // SAFETY: the caller's `count` values.
+        let values = unsafe { std::slice::from_raw_parts(data.cast::<u32>(), count as usize) };
+        self.0.rec().gfx.constants(param, values, offset);
+    }
+
+    pub unsafe fn SetComputeRoot32BitConstants(
+        &self,
+        param: u32,
+        count: u32,
+        data: *const std::ffi::c_void,
+        offset: u32,
+    ) {
+        // SAFETY: the caller's `count` values.
+        let values = unsafe { std::slice::from_raw_parts(data.cast::<u32>(), count as usize) };
+        self.0.rec().cmp.constants(param, values, offset);
+    }
+
+    pub unsafe fn SetGraphicsRoot32BitConstant(&self, param: u32, value: u32, offset: u32) {
+        self.0.rec().gfx.constants(param, &[value], offset);
+    }
+
+    pub unsafe fn SetComputeRoot32BitConstant(&self, param: u32, value: u32, offset: u32) {
+        self.0.rec().cmp.constants(param, &[value], offset);
+    }
+
+    pub unsafe fn SetGraphicsRootDescriptorTable(
+        &self,
+        param: u32,
+        base: D3D12_GPU_DESCRIPTOR_HANDLE,
+    ) {
+        self.0.rec().gfx.set(param, Arg::Table(base.ptr));
+    }
+
+    pub unsafe fn SetComputeRootDescriptorTable(
+        &self,
+        param: u32,
+        base: D3D12_GPU_DESCRIPTOR_HANDLE,
+    ) {
+        self.0.rec().cmp.set(param, Arg::Table(base.ptr));
+    }
+
+    pub unsafe fn SetGraphicsRootConstantBufferView(&self, param: u32, va: u64) {
+        self.0.rec().gfx.set(param, Arg::View(va));
+    }
+
+    pub unsafe fn SetComputeRootConstantBufferView(&self, param: u32, va: u64) {
+        self.0.rec().cmp.set(param, Arg::View(va));
+    }
+
+    pub unsafe fn SetGraphicsRootShaderResourceView(&self, param: u32, va: u64) {
+        self.0.rec().gfx.set(param, Arg::View(va));
+    }
+
+    pub unsafe fn SetComputeRootShaderResourceView(&self, param: u32, va: u64) {
+        self.0.rec().cmp.set(param, Arg::View(va));
+    }
+
+    pub unsafe fn SetGraphicsRootUnorderedAccessView(&self, param: u32, va: u64) {
+        self.0.rec().gfx.set(param, Arg::View(va));
+    }
+
+    pub unsafe fn SetComputeRootUnorderedAccessView(&self, param: u32, va: u64) {
+        self.0.rec().cmp.set(param, Arg::View(va));
+    }
+
+    pub unsafe fn IASetIndexBuffer(&self, view: Option<*const D3D12_INDEX_BUFFER_VIEW>) {
+        self.0.record("IASetIndexBuffer", |rec, device| {
+            // SAFETY: the caller's view.
+            let Some(v) = view.and_then(|v| unsafe { v.as_ref() }) else {
+                rec.vk()?.set_index_buffer(None);
+                return Ok(());
+            };
+            let ty = if v.Format.0 == 57 {
+                vk::IndexType::UINT16
+            } else {
+                vk::IndexType::UINT32
+            };
+            let found = rec.buffer_at(device, v.BufferLocation);
+            let l = rec.vk()?;
+            match &found {
+                Some((r, offset)) => l.set_index_buffer(r.buffer().map(|b| (b, *offset, ty))),
+                None => l.set_index_buffer(None),
+            }
+            Ok(())
+        });
+    }
+
+    pub unsafe fn IASetVertexBuffers(
+        &self,
+        start: u32,
+        views: Option<&[D3D12_VERTEX_BUFFER_VIEW]>,
+    ) {
+        self.0.record("IASetVertexBuffers", |rec, device| {
+            let views = views.unwrap_or(&[]);
+            let found: Vec<Option<(Arc<Resource>, u64, u64, u64)>> = views
+                .iter()
+                .map(|v| {
+                    if v.BufferLocation == 0 {
+                        return None;
+                    }
+                    let (r, offset) = rec.buffer_at(device, v.BufferLocation)?;
+                    Some((
+                        r,
+                        offset,
+                        u64::from(v.SizeInBytes),
+                        u64::from(v.StrideInBytes),
+                    ))
+                })
+                .collect();
+            let refs: Vec<Option<(&larp_vk::Buffer, u64, u64, u64)>> = found
+                .iter()
+                .map(|f| {
+                    f.as_ref()
+                        .and_then(|(r, o, s, st)| Some((r.buffer()?, *o, *s, *st)))
+                })
+                .collect();
+            rec.vk()?.set_vertex_buffers(start, &refs);
+            Ok(())
+        });
+    }
+
+    pub unsafe fn IASetPrimitiveTopology(&self, topology: D3D_PRIMITIVE_TOPOLOGY) {
+        self.0.record("IASetPrimitiveTopology", |rec, _| {
+            if let Some((t, _)) = larp_vk::d3d12::topology(topology.0 as u32) {
+                rec.vk()?.set_topology(t);
+            }
+            Ok(())
+        });
+    }
+
+    pub unsafe fn OMSetRenderTargets(
+        &self,
+        count: u32,
+        targets: Option<*const D3D12_CPU_DESCRIPTOR_HANDLE>,
+        single: bool,
+        depth: Option<*const D3D12_CPU_DESCRIPTOR_HANDLE>,
+    ) {
+        self.0.record("OMSetRenderTargets", |rec, _| {
+            let view = |ptr: usize| -> Option<(Arc<larp_vk::ImageView>, bool)> {
+                // SAFETY: a handle of a live heap, as D3D12 asks of the caller.
+                match unsafe { descriptor::read(ptr) } {
+                    Desc::Target { view, read_only } => Some((view, read_only)),
+                    _ => None,
+                }
+            };
+            let mut colors = Vec::with_capacity(count as usize);
+            if let Some(t) = targets.filter(|t| !t.is_null()) {
+                for i in 0..count as usize {
+                    // SAFETY: the caller's handles: one (a range) or `count`.
+                    let ptr = unsafe {
+                        if single {
+                            (*t).ptr + i * INCREMENT as usize
+                        } else {
+                            (*t.add(i)).ptr
+                        }
+                    };
+                    colors.push(view(ptr).map(|v| v.0));
+                }
+            }
+            // SAFETY: the caller's handle.
+            let depth = depth
+                .filter(|d| !d.is_null())
+                .and_then(|d| view(unsafe { (*d).ptr }));
+            let refs: Vec<Option<&larp_vk::ImageView>> =
+                colors.iter().map(|c| c.as_deref()).collect();
+            rec.vk()?
+                .set_targets(&refs, depth.as_ref().map(|(v, ro)| (&**v, *ro)));
+            Ok(())
+        });
+    }
+
+    pub unsafe fn OMSetBlendFactor(&self, factor: Option<&[f32; 4]>) {
+        self.0.record("OMSetBlendFactor", |rec, _| {
+            rec.vk()?
+                .set_blend_factor(factor.copied().unwrap_or([1.0; 4]));
+            Ok(())
+        });
+    }
+
+    pub unsafe fn OMSetStencilRef(&self, reference: u32) {
+        self.0.record("OMSetStencilRef", |rec, _| {
+            rec.vk()?.set_stencil_ref(reference);
+            Ok(())
+        });
+    }
+
+    pub unsafe fn OMSetDepthBounds(&self, min: f32, max: f32) {
+        self.0.record("OMSetDepthBounds", |rec, _| {
+            rec.vk()?.set_depth_bounds(min, max);
+            Ok(())
+        });
+    }
+
+    pub unsafe fn RSSetViewports(&self, viewports: &[D3D12_VIEWPORT]) {
+        self.0.record("RSSetViewports", |rec, _| {
+            let v: Vec<larp_vk::Viewport> = viewports
+                .iter()
+                .map(|v| larp_vk::Viewport {
+                    x: v.TopLeftX,
+                    y: v.TopLeftY,
+                    width: v.Width,
+                    height: v.Height,
+                    min_depth: v.MinDepth,
+                    max_depth: v.MaxDepth,
+                })
+                .collect();
+            rec.vk()?.set_viewports(&v);
+            Ok(())
+        });
+    }
+
+    pub unsafe fn RSSetScissorRects(&self, rects: &[RECT]) {
+        self.0.record("RSSetScissorRects", |rec, _| {
+            let r: Vec<vk::Rect2D> = rects.iter().map(rect).collect();
+            rec.vk()?.set_scissors(&r);
+            Ok(())
+        });
+    }
+
+    pub unsafe fn ClearRenderTargetView(
+        &self,
+        view: D3D12_CPU_DESCRIPTOR_HANDLE,
+        color: &[f32; 4],
+        rects: Option<&[RECT]>,
+    ) {
+        self.0.record("ClearRenderTargetView", |rec, _| {
+            // SAFETY: a handle of a live heap.
+            let Desc::Target { view, .. } = (unsafe { descriptor::read(view.ptr) }) else {
+                return Err(invalid("not a render-target view"));
+            };
+            let value = if larp_vk::format::is_integer(view.format) {
+                vk::ClearColorValue {
+                    uint32: color.map(|c| c as i64 as u32),
+                }
+            } else {
+                vk::ClearColorValue { float32: *color }
+            };
+            let r: Vec<vk::Rect2D> = rects.unwrap_or(&[]).iter().map(rect).collect();
+            rec.vk()?.clear_target(&view, value, &r);
+            Ok(())
+        });
+    }
+
+    pub unsafe fn ClearDepthStencilView(
+        &self,
+        view: D3D12_CPU_DESCRIPTOR_HANDLE,
+        flags: D3D12_CLEAR_FLAGS,
+        depth: f32,
+        stencil: u8,
+        rects: Option<&[RECT]>,
+    ) {
+        self.0.record("ClearDepthStencilView", |rec, _| {
+            // SAFETY: a handle of a live heap.
+            let Desc::Target { view, .. } = (unsafe { descriptor::read(view.ptr) }) else {
+                return Err(invalid("not a depth-stencil view"));
+            };
+            let f = flags.0;
+            let r: Vec<vk::Rect2D> = rects.unwrap_or(&[]).iter().map(rect).collect();
+            rec.vk()?.clear_depth(
+                &view,
+                (f & 1 != 0).then_some(depth),
+                (f & 2 != 0).then_some(stencil),
+                &r,
+            );
+            Ok(())
+        });
+    }
+
+    pub unsafe fn DrawInstanced(
+        &self,
+        vertices: u32,
+        instances: u32,
+        first_vertex: u32,
+        first_instance: u32,
+    ) {
+        self.0.record("DrawInstanced", |rec, device| {
+            if rec.flush(device, false)? {
+                rec.vk()?
+                    .draw(vertices, instances, first_vertex, first_instance);
+            }
+            Ok(())
+        });
+    }
+
+    pub unsafe fn DrawIndexedInstanced(
+        &self,
+        indices: u32,
+        instances: u32,
+        first_index: u32,
+        base_vertex: i32,
+        first_instance: u32,
+    ) {
+        self.0.record("DrawIndexedInstanced", |rec, device| {
+            if rec.flush(device, false)? {
+                rec.vk()?.draw_indexed(
+                    indices,
+                    instances,
+                    first_index,
+                    base_vertex,
+                    first_instance,
+                );
+            }
+            Ok(())
+        });
+    }
+
+    pub unsafe fn Dispatch(&self, x: u32, y: u32, z: u32) {
+        self.0.record("Dispatch", |rec, device| {
+            if rec.flush(device, true)? {
+                rec.vk()?.dispatch(x, y, z);
+            }
+            Ok(())
+        });
+    }
+
+    pub unsafe fn DispatchMesh(&self, x: u32, y: u32, z: u32) {
+        self.0.record("DispatchMesh", |rec, device| {
+            if rec.flush(device, false)? {
+                rec.vk()?.draw_mesh(x, y, z);
+            }
+            Ok(())
+        });
+    }
+
+    pub unsafe fn ExecuteIndirect<
+        P0: Param<ID3D12CommandSignature>,
+        P2: Param<ID3D12Resource>,
+        P4: Param<ID3D12Resource>,
+    >(
+        &self,
+        signature: P0,
+        max: u32,
+        arguments: P2,
+        offset: u64,
+        count: P4,
+        count_offset: u64,
+    ) {
+        self.0.record("ExecuteIndirect", |rec, device| {
+            let s = &signature
+                .param()
+                .ok_or_else(|| invalid("no command signature"))?
+                .0;
+            let compute = s.kind == larp_vk::Indirect::Dispatch;
+            if !rec.flush(device, compute)? {
+                return Ok(());
+            }
+            let args = res(&arguments)?
+                .buffer()
+                .ok_or_else(|| invalid("arguments in a texture"))?;
+            let counted = count
+                .param()
+                .and_then(|c| c.0.buffer())
+                .map(|b| (b, count_offset));
+            let l = rec.vk()?;
+            device.check(l.execute_indirect(s.kind, s.stride, max, args, offset, counted))?;
+            if compute && counted.is_some() {
+                // (the count's own program was bound in between)
+                rec.bound = (Bound::None, 0);
+                rec.cmp.dirty = u64::MAX;
+                rec.cmp.user_dirty = true;
+            }
+            Ok(())
+        });
+    }
+
+    pub unsafe fn CopyBufferRegion<P0: Param<ID3D12Resource>, P2: Param<ID3D12Resource>>(
+        &self,
+        to: P0,
+        to_offset: u64,
+        from: P2,
+        from_offset: u64,
+        bytes: u64,
+    ) {
+        self.0.record("CopyBufferRegion", |rec, _| {
+            let to = res(&to)?
+                .buffer()
+                .ok_or_else(|| invalid("a buffer copy into a texture"))?;
+            let from = res(&from)?
+                .buffer()
+                .ok_or_else(|| invalid("a buffer copy from a texture"))?;
+            rec.vk()?
+                .copy_buffer(to, to_offset, from, from_offset, bytes);
+            Ok(())
+        });
+    }
+
+    pub unsafe fn CopyResource<P0: Param<ID3D12Resource>, P1: Param<ID3D12Resource>>(
+        &self,
+        to: P0,
+        from: P1,
+    ) {
+        self.0.record("CopyResource", |rec, device| {
+            let (to, from) = (res(&to)?, res(&from)?);
+            let l = rec.vk()?;
+            match (to.buffer(), from.buffer(), to.texture(), from.texture()) {
+                (Some(t), Some(f), ..) => {
+                    l.copy_buffer(t, 0, f, 0, t.size.min(f.size));
+                    Ok(())
+                }
+                (_, _, Some(t), Some(f)) => device.check(l.copy_resource(t, f)),
+                _ => Err(invalid("a copy between a buffer and a texture")),
+            }
+        });
+    }
+
+    pub unsafe fn CopyTextureRegion(
+        &self,
+        to: *const D3D12_TEXTURE_COPY_LOCATION,
+        x: u32,
+        y: u32,
+        z: u32,
+        from: *const D3D12_TEXTURE_COPY_LOCATION,
+        region: Option<*const D3D12_BOX>,
+    ) {
+        self.0.record("CopyTextureRegion", |rec, device| {
+            // SAFETY: the caller's locations and box.
+            let (to, from) = unsafe { (to.as_ref(), from.as_ref()) };
+            let (Some(to), Some(from)) = (to, from) else {
+                return Err(invalid("no location"));
+            };
+            // SAFETY: as above.
+            let region = region.and_then(|r| unsafe { r.as_ref() }).copied();
+            let (Some(tr), Some(fr)) = (to.pResource.as_ref(), from.pResource.as_ref()) else {
+                return Err(invalid("no resource"));
+            };
+            let (tr, fr) = (&tr.0, &fr.0);
+            let l = rec.vk()?;
+            // SAFETY: the union's member the type names.
+            unsafe {
+                match (to.Type.0, from.Type.0) {
+                    (0, 0) => {
+                        let (tt, ft) = (tr.texture(), fr.texture());
+                        let (Some(tt), Some(ft)) = (tt, ft) else {
+                            return Err(invalid("not textures"));
+                        };
+                        let b = region.map(|b| larp_vk::Box3 {
+                            left: b.left,
+                            top: b.top,
+                            front: b.front,
+                            right: b.right,
+                            bottom: b.bottom,
+                            back: b.back,
+                        });
+                        device.check(l.copy_image(
+                            tt,
+                            subresource(tr, to.Anonymous.SubresourceIndex),
+                            vk::Offset3D {
+                                x: x as i32,
+                                y: y as i32,
+                                z: z as i32,
+                            },
+                            ft,
+                            subresource(fr, from.Anonymous.SubresourceIndex),
+                            b,
+                        ))
+                    }
+                    (0, _) => {
+                        let tt = tr.texture().ok_or_else(|| invalid("not a texture"))?;
+                        let fb = fr.buffer().ok_or_else(|| invalid("not a buffer"))?;
+                        let sub = subresource(tr, to.Anonymous.SubresourceIndex);
+                        let f = from.Anonymous.PlacedFootprint;
+                        let format = tt.desc().format;
+                        let (ox, oy, oz) = region.map_or((0, 0, 0), |b| (b.left, b.top, b.front));
+                        let (w, h, d) = region.map_or(
+                            (f.Footprint.Width, f.Footprint.Height, f.Footprint.Depth),
+                            |b| (b.right - b.left, b.bottom - b.top, b.back - b.front),
+                        );
+                        let footprint = larp_vk::Footprint {
+                            offset: footprint_at(&f, format, sub.2, ox, oy, oz),
+                            row_pitch: f.Footprint.RowPitch,
+                            width: w,
+                            height: h,
+                            depth: d.max(1),
+                        };
+                        device.check(l.copy_buffer_to_image(
+                            tt,
+                            sub,
+                            vk::Offset3D {
+                                x: x as i32,
+                                y: y as i32,
+                                z: z as i32,
+                            },
+                            fb,
+                            footprint,
+                        ))
+                    }
+                    (_, 0) => {
+                        let tb = tr.buffer().ok_or_else(|| invalid("not a buffer"))?;
+                        let ft = fr.texture().ok_or_else(|| invalid("not a texture"))?;
+                        let sub = subresource(fr, from.Anonymous.SubresourceIndex);
+                        let f = to.Anonymous.PlacedFootprint;
+                        let format = ft.desc().format;
+                        let (ox, oy, oz) = region.map_or((0, 0, 0), |b| (b.left, b.top, b.front));
+                        let (w, h, d) = region.map_or(
+                            (f.Footprint.Width, f.Footprint.Height, f.Footprint.Depth),
+                            |b| (b.right - b.left, b.bottom - b.top, b.back - b.front),
+                        );
+                        let footprint = larp_vk::Footprint {
+                            offset: footprint_at(&f, format, sub.2, x, y, z),
+                            row_pitch: f.Footprint.RowPitch,
+                            width: w,
+                            height: h,
+                            depth: d.max(1),
+                        };
+                        device.check(l.copy_image_to_buffer(
+                            tb,
+                            footprint,
+                            ft,
+                            sub,
+                            vk::Offset3D {
+                                x: ox as i32,
+                                y: oy as i32,
+                                z: oz as i32,
+                            },
+                        ))
+                    }
+                    _ => Err(invalid("a copy between two footprints")),
+                }
+            }
+        });
+    }
+
+    pub unsafe fn ResolveSubresource<P0: Param<ID3D12Resource>, P2: Param<ID3D12Resource>>(
+        &self,
+        to: P0,
+        to_sub: u32,
+        from: P2,
+        from_sub: u32,
+        format: DXGI_FORMAT,
+    ) {
+        self.0.record("ResolveSubresource", |rec, device| {
+            resolve(
+                rec,
+                device,
+                res(&to)?,
+                to_sub,
+                res(&from)?,
+                from_sub,
+                format,
+                None,
+            )
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn ResolveSubresourceRegion<P0: Param<ID3D12Resource>, P4: Param<ID3D12Resource>>(
+        &self,
+        to: P0,
+        to_sub: u32,
+        x: u32,
+        y: u32,
+        from: P4,
+        from_sub: u32,
+        src_rect: Option<*const RECT>,
+        format: DXGI_FORMAT,
+        _mode: D3D12_RESOLVE_MODE,
+    ) {
+        self.0.record("ResolveSubresourceRegion", |rec, device| {
+            // SAFETY: the caller's rectangle.
+            let r = src_rect.and_then(|r| unsafe { r.as_ref() }).map(rect);
+            if r.is_some_and(|r| r.offset.x != x as i32 || r.offset.y != y as i32)
+                || (r.is_none() && (x, y) != (0, 0))
+            {
+                tracing::warn!("a resolve to another place than its source's: resolved in place");
+            }
+            resolve(
+                rec,
+                device,
+                res(&to)?,
+                to_sub,
+                res(&from)?,
+                from_sub,
+                format,
+                r,
+            )
+        });
+    }
+
+    pub unsafe fn BeginQuery<P0: Param<ID3D12QueryHeap>>(
+        &self,
+        heap: P0,
+        _ty: D3D12_QUERY_TYPE,
+        index: u32,
+    ) {
+        self.0.record("BeginQuery", |rec, _| {
+            let h = heap.param().ok_or_else(|| invalid("no query heap"))?;
+            rec.vk()?.begin_query(&h.0.vk, index);
+            Ok(())
+        });
+    }
+
+    pub unsafe fn EndQuery<P0: Param<ID3D12QueryHeap>>(
+        &self,
+        heap: P0,
+        _ty: D3D12_QUERY_TYPE,
+        index: u32,
+    ) {
+        self.0.record("EndQuery", |rec, _| {
+            let h = heap.param().ok_or_else(|| invalid("no query heap"))?;
+            rec.vk()?.end_query(&h.0.vk, index);
+            Ok(())
+        });
+    }
+
+    pub unsafe fn ResolveQueryData<P0: Param<ID3D12QueryHeap>, P4: Param<ID3D12Resource>>(
+        &self,
+        heap: P0,
+        _ty: D3D12_QUERY_TYPE,
+        first: u32,
+        count: u32,
+        to: P4,
+        offset: u64,
+    ) {
+        self.0.record("ResolveQueryData", |rec, _| {
+            let h = heap.param().ok_or_else(|| invalid("no query heap"))?;
+            let b = res(&to)?
+                .buffer()
+                .ok_or_else(|| invalid("query data into a texture"))?;
+            rec.vk()?.resolve_queries(&h.0.vk, first, count, b, offset);
+            Ok(())
+        });
+    }
+
+    pub unsafe fn BuildRaytracingAccelerationStructure(
+        &self,
+        desc: *const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC,
+        postbuild: Option<&[D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC]>,
+    ) {
+        self.0
+            .record("BuildRaytracingAccelerationStructure", |rec, device| {
+                // SAFETY: the caller's description.
+                let d = unsafe { desc.as_ref() }.ok_or_else(|| invalid("no description"))?;
+                let level = if d.Inputs.Type.0 == 0 {
+                    larp_vk::Level::Top
+                } else {
+                    larp_vk::Level::Bottom
+                };
+                let at = |rec: &mut Rec, va: u64| {
+                    rec.buffer_at(device, va)
+                        .ok_or_else(|| invalid("no buffer at a structure's address"))
+                };
+                let (dest, offset) = at(rec, d.DestAccelerationStructureData)?;
+                let to = dest.structure(offset, level)?;
+                let from = if d.SourceAccelerationStructureData != 0 {
+                    let (r, o) = at(rec, d.SourceAccelerationStructureData)?;
+                    Some(r.structure(o, level)?)
+                } else {
+                    None
+                };
+                let mut compacted = None;
+                for p in postbuild.unwrap_or(&[]) {
+                    if p.InfoType.0 == 0 {
+                        compacted = Some(at(rec, p.DestBuffer)?);
+                    } else {
+                        tracing::warn!(
+                            ty = p.InfoType.0,
+                            "ray-tracing postbuild information: left out"
+                        );
+                    }
+                }
+                let mut geometries = Vec::new();
+                // SAFETY: the caller's description.
+                let inputs = unsafe { build_inputs(&d.Inputs, &mut geometries) };
+                let compacted = compacted
+                    .as_ref()
+                    .and_then(|(r, o)| Some((r.buffer()?, *o)));
+                let scratch = d.ScratchAccelerationStructureData;
+                device.check(rec.vk()?.build_structure(
+                    &to,
+                    &inputs,
+                    from.as_deref(),
+                    scratch,
+                    compacted,
+                ))
+            });
+    }
+
+    pub unsafe fn CopyRaytracingAccelerationStructure(
+        &self,
+        to: u64,
+        from: u64,
+        mode: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE,
+    ) {
+        self.0
+            .record("CopyRaytracingAccelerationStructure", |rec, device| {
+                let mode = match mode.0 {
+                    0 => larp_vk::CopyMode::Clone,
+                    1 => larp_vk::CopyMode::Compact,
+                    m => return Err(invalid(format!("structure copy mode {m}"))),
+                };
+                let (fr, fo) = rec
+                    .buffer_at(device, from)
+                    .ok_or_else(|| invalid("no source structure"))?;
+                let source = fr
+                    .existing_structure(fo)
+                    .ok_or_else(|| invalid("a copy of a structure never built"))?;
+                let (tr, to_offset) = rec
+                    .buffer_at(device, to)
+                    .ok_or_else(|| invalid("no buffer for the copy"))?;
+                let dest = tr.structure(to_offset, source.level)?;
+                device.check(rec.vk()?.copy_structure(&dest, &source, mode))
+            });
+    }
+
+    pub unsafe fn WriteBufferImmediate(
+        &self,
+        count: u32,
+        params: *const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER,
+        _modes: Option<*const D3D12_WRITEBUFFERIMMEDIATE_MODE>,
+    ) {
+        self.0.record("WriteBufferImmediate", |rec, device| {
+            // SAFETY: the caller's `count` parameters.
+            let params = unsafe { std::slice::from_raw_parts(params, count as usize) };
+            let found: Vec<_> = params
+                .iter()
+                .filter_map(|p| rec.buffer_at(device, p.Dest).map(|(r, o)| (r, o, p.Value)))
+                .collect();
+            let writes: Vec<_> = found
+                .iter()
+                .filter_map(|(r, o, v)| Some((r.buffer()?, *o, *v)))
+                .collect();
+            device.check(rec.vk()?.write_immediate(&writes))
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve(
+    rec: &mut Rec,
+    device: &Device,
+    to: &Arc<Resource>,
+    to_sub: u32,
+    from: &Arc<Resource>,
+    from_sub: u32,
+    format: DXGI_FORMAT,
+    region: Option<vk::Rect2D>,
+) -> Result<()> {
+    let (tt, ft) = (to.texture(), from.texture());
+    let (Some(tt), Some(ft)) = (tt, ft) else {
+        return Err(invalid("a resolve of buffers"));
+    };
+    let (mip, layer, _) = subresource(to, to_sub);
+    let (_, from_layer, _) = subresource(from, from_sub);
+    let d = format.0 as u32;
+    let format = larp_vk::format::resource(d)
+        .and_then(|i| larp_vk::format::view(d, i))
+        .map_or(tt.desc().format, |v| v.format);
+    device.check(
+        rec.vk()?
+            .resolve(tt, (mip, layer), ft, from_layer, format, region),
+    )
+}
+
+fn rect(r: &RECT) -> vk::Rect2D {
+    let (x, y) = (r.left.max(0), r.top.max(0));
+    vk::Rect2D {
+        offset: vk::Offset2D { x, y },
+        extent: vk::Extent2D {
+            width: (r.right - x).max(0) as u32,
+            height: (r.bottom - y).max(0) as u32,
+        },
+    }
+}

@@ -5,6 +5,7 @@
 #![allow(non_camel_case_types, non_snake_case, clippy::all)]
 
 use crate::com::*;
+use crate::own::*;
 use crate::types::*;
 
 #[repr(C)]
@@ -209,7 +210,8 @@ pub struct DXGI_FRAME_STATISTICS_MEDIA {
     pub SyncGPUTime: i64,
     pub CompositionMode: DXGI_FRAME_PRESENTATION_MODE,
     pub ApprovedPresentDuration: u32,
-}#[repr(C)]
+}
+#[repr(C)]
 #[derive(Clone, Debug, PartialEq)]
 pub struct D3D12_AUTO_BREADCRUMB_NODE {
     pub pCommandListDebugNameA: *const u8,
@@ -243,6 +245,17 @@ pub struct D3D12_AUTO_BREADCRUMB_NODE1 {
     pub pNext: *const D3D12_AUTO_BREADCRUMB_NODE1,
     pub BreadcrumbContextsCount: u32,
     pub pBreadcrumbContexts: *mut D3D12_DRED_BREADCRUMB_CONTEXT,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct D3D12_DRED_BREADCRUMB_CONTEXT {
+    pub BreadcrumbIndex: u32,
+    pub pContextString: PCWSTR,
+}
+impl Default for D3D12_DRED_BREADCRUMB_CONTEXT {
+    fn default() -> Self {
+        unsafe { core::mem::zeroed() }
+    }
 }
 impl Default for D3D12_AUTO_BREADCRUMB_NODE1 {
     fn default() -> Self {

@@ -884,7 +884,7 @@ impl Device {
                 continue;
             }
             if let Some(uuid) = options.uuid
-                && crate::adapter::ids(&instance, pd).0 != uuid
+                && crate::adapter::ids(instance, pd).0 != uuid
             {
                 continue;
             }

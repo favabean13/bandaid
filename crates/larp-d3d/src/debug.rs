@@ -52,7 +52,12 @@ impl ID3D12InfoQueue {
         0
     }
 
-    pub unsafe fn GetMessage(&self, _index: u64, _message: Option<*mut D3D12_MESSAGE>, _bytes: *mut usize) -> Result<()> {
+    pub unsafe fn GetMessage(
+        &self,
+        _index: u64,
+        _message: Option<*mut D3D12_MESSAGE>,
+        _bytes: *mut usize,
+    ) -> Result<()> {
         Err(invalid("no messages are stored: validation's are logged"))
     }
 
@@ -74,7 +79,10 @@ impl HasCommon for Dred {
 
 impl ID3D12DeviceRemovedExtendedDataSettings {
     pub unsafe fn SetAutoBreadcrumbsEnablement(&self, enablement: D3D12_DRED_ENABLEMENT) {
-        BREADCRUMBS.store(enablement == D3D12_DRED_ENABLEMENT_FORCED_ON, Ordering::Relaxed);
+        BREADCRUMBS.store(
+            enablement == D3D12_DRED_ENABLEMENT_FORCED_ON,
+            Ordering::Relaxed,
+        );
     }
 
     pub unsafe fn SetPageFaultEnablement(&self, _enablement: D3D12_DRED_ENABLEMENT) {}

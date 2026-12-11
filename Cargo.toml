@@ -1,7 +1,6 @@
 [workspace]
 resolver = "3"
 members = ["crates/*", "apps/*"]
-exclude = ["crates/larp-d3d"]  # work in progress: not compiling yet
 
 [workspace.package]
 version = "0.1.0"

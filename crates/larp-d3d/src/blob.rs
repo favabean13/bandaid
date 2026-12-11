@@ -32,8 +32,14 @@ impl ID3DBlob {
     pub fn new(bytes: &[u8]) -> Self {
         let mut words = vec![0u64; bytes.len().div_ceil(8)];
         // SAFETY: the words hold at least `bytes.len()` bytes.
-        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), words.as_mut_ptr().cast(), bytes.len()) };
-        Self(Arc::new(Blob { common: Common::default(), words, len: bytes.len() }))
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), words.as_mut_ptr().cast(), bytes.len())
+        };
+        Self(Arc::new(Blob {
+            common: Common::default(),
+            words,
+            len: bytes.len(),
+        }))
     }
 
     pub unsafe fn GetBufferPointer(&self) -> *mut c_void {

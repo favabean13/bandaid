@@ -19,6 +19,9 @@
 //! - images stay in Vulkan's `GENERAL` layout but when presented, so D3D12's resource states
 //!   and their implicit promotions are barriers of stages and accesses only ([`list`]).
 
+// The methods are unsafe as the `windows` crate's are, for the same reasons (raw pointers of D3D12's).
+#![allow(clippy::missing_safety_doc)]
+
 pub mod com;
 pub mod hand;
 pub mod own;
@@ -35,6 +38,7 @@ pub mod list;
 pub mod pipeline;
 pub mod query;
 pub mod queue;
+pub(crate) mod reflect;
 pub mod resource;
 pub mod root;
 

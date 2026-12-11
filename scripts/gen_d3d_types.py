@@ -180,6 +180,7 @@ def main():
         "#![allow(non_camel_case_types, non_snake_case, non_upper_case_globals, dead_code, clippy::all)]",
         "",
         "use crate::own::*;",
+        "use crate::com::IUnknown;",
         "use crate::hand::*;",
         "",
     ]
@@ -187,7 +188,7 @@ def main():
     def fix(text):
         text = re.sub(r"^#\[cfg\(feature = [^\]]*\]\n", "", text, flags=re.M)
         text = re.sub(r"^#\[cfg\(all\([^\]]*\]\n", "", text, flags=re.M)
-        text = text.replace("windows_core::BOOL", "BOOL")
+        text = text.replace("windows_core::BOOL", "BOOL").replace("windows_core::IUnknown", "IUnknown")
         text = text.replace("windows_core::PCSTR", "PCSTR").replace("windows_core::PCWSTR", "PCWSTR")
         text = text.replace("windows_core::PSTR", "*mut u8").replace("windows_core::PWSTR", "*mut u16")
         text = text.replace("windows_core::GUID", "GUID").replace("windows_core::HRESULT", "HRESULT")
@@ -196,6 +197,7 @@ def main():
         text = re.sub(r"\bsuper::(?:super::)*Graphics::Gdi::", "", text)
         text = re.sub(r"\bsuper::(?:super::)*Foundation::", "", text)
         text = re.sub(r"\bsuper::", "", text)
+        text = re.sub(r"\bCommon::", "", text)
         return text
 
     for n in sorted(want):

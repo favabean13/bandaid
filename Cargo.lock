@@ -374,6 +374,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "larp-d3d"
+version = "0.1.0"
+dependencies = [
+ "larp-spirv",
+ "larp-vk",
+ "raw-window-handle",
+ "tracing",
+ "windows-result",
+ "windows-sys",
+]
+
+[[package]]
 name = "larp-deflate"
 version = "0.1.0"
 dependencies = [
