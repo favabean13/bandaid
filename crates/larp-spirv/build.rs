@@ -150,6 +150,18 @@ fn jobs() -> Vec<Job> {
             "cs_6_0",
         ),
         job(
+            "vk.ui.vs",
+            s("crates/larp-vk/shaders/ui.hlsl"),
+            "vs",
+            "vs_6_0",
+        ),
+        job(
+            "vk.ui.ps",
+            s("crates/larp-vk/shaders/ui.hlsl"),
+            "ps",
+            "ps_6_0",
+        ),
+        job(
             "vk.count_dispatch",
             s("crates/larp-vk/shaders/count_dispatch.hlsl"),
             "main",
@@ -194,6 +206,9 @@ const FLAGS: &[&str] = &[
     "-spirv",
     "-fspv-target-env=vulkan1.3",
     "-fvk-use-dx-layout",
+    // (every module's entry is `main`, whatever its HLSL calls it: the name `larp-vk`'s
+    // pipelines ask for)
+    "-fspv-entrypoint-name=main",
     "-HV",
     "2021",
     "-O3",

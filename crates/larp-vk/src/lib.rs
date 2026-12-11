@@ -36,6 +36,7 @@ mod root;
 mod sampler;
 mod structure;
 mod swapchain;
+mod ui;
 mod view;
 
 pub use ash::vk;
@@ -58,4 +59,5 @@ pub use structure::{
     Aabbs, BuildInputs, CopyMode, Geometry, Level, PrebuildInfo, Structure, Triangles,
 };
 pub use swapchain::{BackBuffer, Hdr10Metadata, Surface, Swapchain, SwapchainDesc};
+pub use ui::{Ui, UiCommand, UiFormat, UiFrame, UiList, UiVertex};
 pub use view::{BufferView, ImageView, ViewDesc, ViewUse};

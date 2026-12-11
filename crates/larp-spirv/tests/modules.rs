@@ -5,6 +5,28 @@
 use larp_spirv::all;
 use larp_vk::{Device, DeviceOptions, vk};
 
+/// The names of a module's entry points (`OpEntryPoint`).
+fn entries(words: &[u32]) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut at = 5;
+    while at < words.len() {
+        let (count, op) = ((words[at] >> 16) as usize, words[at] & 0xFFFF);
+        if count == 0 {
+            break;
+        }
+        if op == 15 {
+            let name: Vec<u8> = words[at + 3..at + count]
+                .iter()
+                .flat_map(|w| w.to_le_bytes())
+                .take_while(|&b| b != 0)
+                .collect();
+            found.push(String::from_utf8_lossy(&name).into_owned());
+        }
+        at += count;
+    }
+    found
+}
+
 #[test]
 fn every_module_is_spirv() {
     let mut names = Vec::new();
@@ -14,9 +36,14 @@ fn every_module_is_spirv() {
             Some(&0x0723_0203),
             "{name}: SPIR-V's magic number"
         );
+        assert_eq!(
+            entries(words),
+            ["main"],
+            "{name}: one entry, named as pipelines ask"
+        );
         names.push(name);
     }
-    assert_eq!(names.len(), 28, "{names:?}");
+    assert_eq!(names.len(), 30, "{names:?}");
     assert!(larp_spirv::module("planes.texel").is_some());
     assert!(larp_spirv::module("no such module").is_none());
 }
