@@ -20,6 +20,7 @@
 //! Nothing here is Windows-only (window surfaces come from `raw-window-handle`), so the crate builds and its tests run
 //! on any system with a Vulkan driver (a software one does: Mesa's lavapipe).
 
+mod adapter;
 mod alloc;
 mod breadcrumbs;
 mod copy;
@@ -48,6 +49,7 @@ mod swapchain;
 mod ui;
 mod view;
 
+pub use adapter::{Adapter, adapters};
 pub use alloc::{HeapBytes, How, PlacedImage, Placement, SMALL_MOST, TextureHeaps};
 pub use ash::vk;
 pub use breadcrumbs::Breadcrumbs;
@@ -67,7 +69,7 @@ pub use pipeline::{
     VertexInput,
 };
 pub use query::{QueryHeap, QueryKind};
-pub use root::{Pushed, RootLayout, RootShape};
+pub use root::{PIXEL_SHIFT, Pushed, RootLayout, RootShape};
 pub use sampler::SamplerDesc;
 pub use sparse::{TILE, TileRange};
 pub use structure::{

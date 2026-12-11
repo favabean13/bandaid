@@ -7,9 +7,10 @@
 //! no Vulkan SDK): a `cargo:warning` says which was used.
 //!
 //! Bindings, one rule for every module (`docs/vulkan-port.md`): register space N is descriptor set
-//! N; binding = register + 0 (b), + 256 (t), + 512 (u), + 768 (s); D3D's buffer layout. Then the
-//! root views of space 0 (t and u registers: bindings 256 to 767 of set 0) move to set 1, where
-//! `larp_vk::RootLayout` pushes root views; the user data (`b0`) and static samplers stay in set 0.
+//! N; binding = register + 0 (b), + 256 (t), + 512 (u), + 768 (s), the pixel stage's 1024
+//! further on but its `b0` (binding 1); D3D's buffer layout. Then the root views and tables of
+//! space 0 (t and u registers) move to set 1, where `larp_vk::RootLayout` pushes them; the user
+//! data (`b0`) and static samplers stay in set 0.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -254,7 +255,8 @@ fn find_dxc() -> Option<PathBuf> {
     })
 }
 
-/// Moves the bindings 256 to 767 of set 0 (space 0's t and u registers) to set 1.
+/// Moves the bindings 256 to 767 of set 0 (space 0's t and u registers), and the pixel stage's
+/// 1280 to 1791, to set 1.
 fn root_views_to_set1(words: &mut [u32]) {
     const OP_DECORATE: u32 = 71;
     const BINDING: u32 = 33;
@@ -277,7 +279,7 @@ fn root_views_to_set1(words: &mut [u32]) {
     let found = decorations(words);
     let moved: Vec<u32> = found
         .iter()
-        .filter(|&&(_, _, d, v)| d == BINDING && (256..768).contains(&v))
+        .filter(|&&(_, _, d, v)| d == BINDING && ((256..768).contains(&v) || (1280..1792).contains(&v)))
         .map(|&(_, target, _, _)| target)
         .collect();
     for (at, target, d, v) in found {
@@ -320,12 +322,21 @@ fn main() {
                 // `larp_shader::emit::PIXEL_USER_DATA_BINDING` has it for translated programs.
                 let pixel = j.profile.starts_with("ps_");
                 let mut flags: Vec<&str> = FLAGS.to_vec();
+                // And its other registers `larp_vk::PIXEL_SHIFT` (1024) further on, as the
+                // translator's (`larp_shader::emit::PIXEL_SHIFT`).
                 if pixel {
-                    let at = flags
-                        .iter()
-                        .position(|f| *f == "-fvk-b-shift")
-                        .expect("in FLAGS");
-                    flags[at + 1] = "1";
+                    for (flag, shift) in [
+                        ("-fvk-b-shift", "1"),
+                        ("-fvk-t-shift", "1280"),
+                        ("-fvk-u-shift", "1536"),
+                        ("-fvk-s-shift", "1792"),
+                    ] {
+                        let at = flags
+                            .iter()
+                            .position(|f| *f == flag)
+                            .expect("in FLAGS");
+                        flags[at + 1] = shift;
+                    }
                 }
                 cmd.args(&flags).args(["-E", j.entry, "-T", j.profile]);
                 for d in &j.defines {

@@ -43,6 +43,10 @@ pub const VIEW_HEAP_SET: u32 = 2;
 pub const SAMPLER_HEAP_SET: u32 = 3;
 /// The binding of set 0 the pixel stage's user data is at (every other stage's is at 0).
 pub const PIXEL_USER_DATA_BINDING: u32 = 1;
+/// What the pixel stage adds to the binding of each of its other registers (sets 0 and 1): a
+/// D3D12 root signature gives each stage parameters of its own on the same registers, and a
+/// Vulkan binding is seen by every stage (`larp_vk::PIXEL_SHIFT`).
+pub const PIXEL_SHIFT: u32 = 1024;
 /// A mesh shader's per-primitive element at row `r` is at `Location` this plus `r`.
 pub const PRIM_LOCATION_BASE: u32 = 16;
 
@@ -1425,7 +1429,12 @@ impl Cx<'_> {
             Res::Bind { space, reg, class } => {
                 let shift =
                     [SHIFT_SRV, SHIFT_UAV, SHIFT_CBV, SHIFT_SAMPLER][usize::from(class.min(3))];
-                (space, reg + shift)
+                let pixel = if matches!(self.io.stage, Stage::Pixel) {
+                    PIXEL_SHIFT
+                } else {
+                    0
+                };
+                (space, reg + shift + pixel)
             }
             Res::Heap { sampler: true, .. } => (SAMPLER_HEAP_SET, 0),
             Res::Heap { .. } => (VIEW_HEAP_SET, 0),

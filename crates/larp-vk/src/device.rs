@@ -93,6 +93,8 @@ pub struct DeviceOptions {
     pub breadcrumbs: bool,
     /// A device whose name contains this (also `LARP_VK_DEVICE`); else the first discrete one.
     pub device: Option<String>,
+    /// The device of this `deviceUUID` ([`crate::Adapter::uuid`]), before [`Self::device`].
+    pub uuid: Option<[u8; 16]>,
     /// Instance extensions for a window surface (`VK_KHR_surface`, `VK_KHR_win32_surface`).
     pub surface_extensions: Vec<CString>,
     /// What [`Device::pipeline_cache_data`] gave last run, for the pipelines to be made from
@@ -554,6 +556,10 @@ fn required(f: &Features) -> Vec<(&'static str, bool)> {
             on(v12.descriptor_binding_update_unused_while_pending),
         ),
         (
+            "descriptorBindingVariableDescriptorCount",
+            on(v12.descriptor_binding_variable_descriptor_count),
+        ),
+        (
             "descriptorBindingSampledImageUpdateAfterBind",
             on(v12.descriptor_binding_sampled_image_update_after_bind),
         ),
@@ -872,7 +878,13 @@ impl Device {
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
             if let Some(w) = &wanted
+                && options.uuid.is_none()
                 && !name.to_lowercase().contains(&w.to_lowercase())
+            {
+                continue;
+            }
+            if let Some(uuid) = options.uuid
+                && crate::adapter::ids(&instance, pd).0 != uuid
             {
                 continue;
             }

@@ -80,7 +80,11 @@ impl State {
     }
 
     /// The stages that use a resource in this state, what they do with it, and an image's
-    /// layout in it.
+    /// layout in it: `GENERAL` in every state but the swap chain's `PRESENT` (and `UNDEFINED`
+    /// for contents not kept). With one layout, D3D12's implicit promotions of `COMMON` to the
+    /// state a copy or a read needs hold on Vulkan without a barrier, as they do on D3D12;
+    /// desktop GPUs lay images out alike in it (`VK_KHR_unified_image_layouts` says so where a
+    /// driver has it).
     pub fn usage(self) -> (vk::PipelineStageFlags2, vk::AccessFlags2, vk::ImageLayout) {
         use vk::AccessFlags2 as A;
         use vk::ImageLayout as L;
@@ -98,7 +102,7 @@ impl State {
             State::RenderTarget => (
                 S::COLOR_ATTACHMENT_OUTPUT,
                 A::COLOR_ATTACHMENT_READ | A::COLOR_ATTACHMENT_WRITE,
-                L::ATTACHMENT_OPTIMAL,
+                L::GENERAL,
             ),
             State::UnorderedAccess => (
                 shaders,
@@ -108,22 +112,22 @@ impl State {
             State::DepthWrite => (
                 S::EARLY_FRAGMENT_TESTS | S::LATE_FRAGMENT_TESTS,
                 A::DEPTH_STENCIL_ATTACHMENT_READ | A::DEPTH_STENCIL_ATTACHMENT_WRITE,
-                L::ATTACHMENT_OPTIMAL,
+                L::GENERAL,
             ),
             State::DepthRead => (
                 S::EARLY_FRAGMENT_TESTS | S::LATE_FRAGMENT_TESTS | shaders,
                 A::DEPTH_STENCIL_ATTACHMENT_READ | A::SHADER_SAMPLED_READ,
-                L::READ_ONLY_OPTIMAL,
+                L::GENERAL,
             ),
             State::ShaderResource => (
                 shaders,
                 A::SHADER_SAMPLED_READ | A::SHADER_STORAGE_READ,
-                L::READ_ONLY_OPTIMAL,
+                L::GENERAL,
             ),
-            State::CopyDest => (S::ALL_TRANSFER, A::TRANSFER_WRITE, L::TRANSFER_DST_OPTIMAL),
-            State::CopySource => (S::ALL_TRANSFER, A::TRANSFER_READ, L::TRANSFER_SRC_OPTIMAL),
-            State::ResolveDest => (S::RESOLVE, A::TRANSFER_WRITE, L::TRANSFER_DST_OPTIMAL),
-            State::ResolveSource => (S::RESOLVE, A::TRANSFER_READ, L::TRANSFER_SRC_OPTIMAL),
+            State::CopyDest => (S::ALL_TRANSFER, A::TRANSFER_WRITE, L::GENERAL),
+            State::CopySource => (S::ALL_TRANSFER, A::TRANSFER_READ, L::GENERAL),
+            State::ResolveDest => (S::RESOLVE, A::TRANSFER_WRITE, L::GENERAL),
+            State::ResolveSource => (S::RESOLVE, A::TRANSFER_READ, L::GENERAL),
             State::IndirectArgument => (S::DRAW_INDIRECT, A::INDIRECT_COMMAND_READ, L::GENERAL),
             State::AccelerationStructure => (
                 shaders | S::ACCELERATION_STRUCTURE_BUILD_KHR,
@@ -530,6 +534,17 @@ impl List {
 
     /// `SetPipelineState` with `SetDescriptorHeaps`: binds the pipeline and the heaps it reads.
     pub fn bind(&mut self, pipeline: &Pipeline, heaps: &DescriptorHeaps) {
+        self.bind_sets(pipeline, heaps.view_set, heaps.sampler_set);
+    }
+
+    /// [`List::bind`] with the view set of one heap and the sampler set of another (every
+    /// heap's layouts are alike: [`DescriptorHeaps::new`]).
+    pub fn bind_sets(
+        &mut self,
+        pipeline: &Pipeline,
+        view_set: vk::DescriptorSet,
+        sampler_set: vk::DescriptorSet,
+    ) {
         let d = &self.device.raw;
         unsafe {
             d.cmd_bind_pipeline(self.raw, pipeline.bind_point, pipeline.raw);
@@ -538,7 +553,7 @@ impl List {
                 pipeline.bind_point,
                 pipeline.root.layout,
                 2,
-                &[heaps.view_set, heaps.sampler_set],
+                &[view_set, sampler_set],
                 &[],
             );
         }
@@ -807,17 +822,12 @@ impl List {
             .colors
             .iter()
             .map(|c| match c {
-                Some(a) => load(a, vk::ImageLayout::ATTACHMENT_OPTIMAL),
+                Some(a) => load(a, vk::ImageLayout::GENERAL),
                 None => vk::RenderingAttachmentInfo::default(),
             })
             .collect();
         let depth = self.depth.map(|(a, read_only)| {
-            let layout = if read_only {
-                vk::ImageLayout::READ_ONLY_OPTIMAL
-            } else {
-                vk::ImageLayout::ATTACHMENT_OPTIMAL
-            };
-            let info = load(&a, layout);
+            let info = load(&a, vk::ImageLayout::GENERAL);
             let store = if read_only {
                 vk::AttachmentStoreOp::NONE
             } else {
@@ -877,7 +887,7 @@ impl List {
         let attachment = |aspect| {
             vk::RenderingAttachmentInfo::default()
                 .image_view(a.view)
-                .image_layout(vk::ImageLayout::ATTACHMENT_OPTIMAL)
+                .image_layout(vk::ImageLayout::GENERAL)
                 .load_op(op(aspect))
                 .store_op(vk::AttachmentStoreOp::STORE)
                 .clear_value(value)
@@ -1235,7 +1245,7 @@ impl List {
             self.device.raw.cmd_copy_image_to_buffer(
                 self.raw,
                 from.image(),
-                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                vk::ImageLayout::GENERAL,
                 to.raw,
                 &[region],
             )
@@ -1261,7 +1271,7 @@ impl List {
                 self.raw,
                 from.raw,
                 to.image(),
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                vk::ImageLayout::GENERAL,
                 &[region],
             )
         };

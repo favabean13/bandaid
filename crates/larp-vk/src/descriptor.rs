@@ -75,13 +75,15 @@ impl DescriptorHeaps {
     /// A view heap of `views` slots and a sampler heap of `samplers` (each at most what the
     /// device allows in one set updated after binding).
     pub fn new(device: &Arc<Device>, views: u32, samplers: u32) -> Result<Self> {
-        let views = views.min(Self::most_views(device)).max(1);
-        let samplers = samplers.min(Self::most_samplers(device)).max(1);
+        let (most_views, most_samplers) = (Self::most_views(device), Self::most_samplers(device));
+        let views = views.min(most_views).max(1);
+        let samplers = samplers.min(most_samplers).max(1);
         let lists =
             [vk::MutableDescriptorTypeListEXT::default().descriptor_types(view_types(device))];
         let flags = [vk::DescriptorBindingFlags::UPDATE_AFTER_BIND
             | vk::DescriptorBindingFlags::PARTIALLY_BOUND
-            | vk::DescriptorBindingFlags::UPDATE_UNUSED_WHILE_PENDING];
+            | vk::DescriptorBindingFlags::UPDATE_UNUSED_WHILE_PENDING
+            | vk::DescriptorBindingFlags::VARIABLE_DESCRIPTOR_COUNT];
         let layout = |ty: vk::DescriptorType,
                       count: u32,
                       mutable: bool|
@@ -105,8 +107,12 @@ impl DescriptorHeaps {
             unsafe { device.raw.create_descriptor_set_layout(&info, None) }
                 .map_err(vk_err("vkCreateDescriptorSetLayout"))
         };
-        let view_layout = layout(vk::DescriptorType::MUTABLE_EXT, views, true)?;
-        let sampler_layout = layout(vk::DescriptorType::SAMPLER, samplers, false)?;
+        // (every heap's layouts the same, the most the device has, and each set as long as it
+        // asks: so that one heap's view set and another's sampler set bind together, as
+        // `SetDescriptorHeaps` binds two heaps, and a pipeline made with any heap's layouts binds
+        // every heap's sets)
+        let view_layout = layout(vk::DescriptorType::MUTABLE_EXT, most_views, true)?;
+        let sampler_layout = layout(vk::DescriptorType::SAMPLER, most_samplers, false)?;
         let sizes = [
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::MUTABLE_EXT,
@@ -129,9 +135,13 @@ impl DescriptorHeaps {
         let pool = unsafe { device.raw.create_descriptor_pool(&info, None) }
             .map_err(vk_err("vkCreateDescriptorPool"))?;
         let layouts = [view_layout, sampler_layout];
+        let counts = [views, samplers];
+        let mut variable = vk::DescriptorSetVariableDescriptorCountAllocateInfo::default()
+            .descriptor_counts(&counts);
         let info = vk::DescriptorSetAllocateInfo::default()
             .descriptor_pool(pool)
-            .set_layouts(&layouts);
+            .set_layouts(&layouts)
+            .push_next(&mut variable);
         let sets = unsafe { device.raw.allocate_descriptor_sets(&info) }
             .map_err(vk_err("vkAllocateDescriptorSets"))?;
         let heaps = Self {
@@ -221,7 +231,7 @@ impl DescriptorHeaps {
                 .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
                 .image_info(&images),
             View::Sampled(v) => {
-                images = image(v, vk::ImageLayout::READ_ONLY_OPTIMAL);
+                images = image(v, vk::ImageLayout::GENERAL);
                 write
                     .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
                     .image_info(&images)

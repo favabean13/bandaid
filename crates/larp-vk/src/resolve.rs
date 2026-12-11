@@ -74,9 +74,9 @@ impl List {
                 self.device.raw.cmd_resolve_image(
                     self.raw,
                     from.image(),
-                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    vk::ImageLayout::GENERAL,
                     to.image(),
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    vk::ImageLayout::GENERAL,
                     &[resolve],
                 )
             };
@@ -102,7 +102,7 @@ impl List {
         let attachment = (
             vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
             vk::AccessFlags2::COLOR_ATTACHMENT_READ | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            vk::ImageLayout::GENERAL,
         );
         let range = |mip, layer| vk::ImageSubresourceRange {
             aspect_mask: vk::ImageAspectFlags::COLOR,
@@ -145,10 +145,10 @@ impl List {
         };
         let color = [vk::RenderingAttachmentInfo::default()
             .image_view(source.raw)
-            .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+            .image_layout(vk::ImageLayout::GENERAL)
             .resolve_mode(mode)
             .resolve_image_view(target.raw)
-            .resolve_image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+            .resolve_image_layout(vk::ImageLayout::GENERAL)
             .load_op(vk::AttachmentLoadOp::LOAD)
             .store_op(vk::AttachmentStoreOp::STORE)];
         let info = vk::RenderingInfo::default()

@@ -7,6 +7,7 @@
 //!   768 + n, static sampler n;
 //! - set 1, push descriptors: root CBV n at binding n, root SRV (or ray-tracing structure) n at
 //!   256 + n, root UAV n at 512 + n, as D3D12's root views are set per draw;
+//! - in both sets the pixel stage's registers (but its user data) [`PIXEL_SHIFT`] further on;
 //! - set 2, the view heap; set 3, the sampler heap ([`crate::DescriptorHeaps`]).
 
 use std::collections::HashMap;
@@ -23,6 +24,10 @@ pub const SHIFT_CBV: u32 = 0;
 pub const SHIFT_SRV: u32 = 256;
 pub const SHIFT_UAV: u32 = 512;
 pub const SHIFT_SAMPLER: u32 = 768;
+/// What the pixel stage adds to the binding of each of its registers in sets 0 and 1 but its
+/// user data's: D3D12 gives each stage root parameters of its own, on the same registers, and
+/// Vulkan's bindings are seen by every stage.
+pub const PIXEL_SHIFT: u32 = 1024;
 
 /// What a root signature holds, as the translation of a program reports it
 /// (`larp_shader::emit::HostShader`).
@@ -43,6 +48,9 @@ pub struct RootShape {
     /// Further bindings of set 1, pushed per draw ([`crate::List::set_root_pushed`]): the
     /// layer's own programs' tables and root views by register, of any descriptor type.
     pub pushed: Vec<(u32, vk::DescriptorType)>,
+    /// Further static samplers of set 0, by binding (the pixel stage's at
+    /// `PIXEL_SHIFT + SHIFT_SAMPLER + n`).
+    pub samplers_at: Vec<(u32, vk::Sampler)>,
 }
 
 /// A descriptor pushed to set 1 ([`crate::List::set_root_pushed`]).
@@ -64,16 +72,29 @@ pub struct RootLayout {
     pub set0_layout: vk::DescriptorSetLayout,
     pub set1_layout: vk::DescriptorSetLayout,
     pub layout: vk::PipelineLayout,
-    pool: vk::DescriptorPool,
-    /// Set 0 for each ring buffer the user data is read from.
-    user_sets: Mutex<HashMap<vk::Buffer, vk::DescriptorSet>>,
+    /// Set 0 for each ring buffer the user data is read from, and the pools they are from (each
+    /// twice the last's sets).
+    user_sets: Mutex<(
+        HashMap<vk::Buffer, vk::DescriptorSet>,
+        Vec<vk::DescriptorPool>,
+    )>,
 }
 
-/// The most ring buffers one root layout binds its user data from.
-const MOST_RINGS: u32 = 64;
+/// The sets of a root layout's first pool of user data sets.
+const FIRST_RINGS: u32 = 4;
 
 impl RootLayout {
     pub fn new(device: &Arc<Device>, heaps: &DescriptorHeaps, shape: RootShape) -> Result<Self> {
+        Self::with_layouts(device, heaps.view_layout, heaps.sampler_layout, shape)
+    }
+
+    /// [`RootLayout::new`] with the heaps' set layouts (any heap's: they are alike).
+    pub fn with_layouts(
+        device: &Arc<Device>,
+        view_layout: vk::DescriptorSetLayout,
+        sampler_layout: vk::DescriptorSetLayout,
+        shape: RootShape,
+    ) -> Result<Self> {
         let all = vk::ShaderStageFlags::ALL;
         let mut set0: Vec<_> = (0..2)
             .map(|binding| {
@@ -93,6 +114,18 @@ impl RootLayout {
                     .stage_flags(all)
                     .immutable_samplers(std::slice::from_ref(s)),
             );
+        }
+        for (binding, s) in &shape.samplers_at {
+            if !set0.iter().any(|b| b.binding == *binding) {
+                set0.push(
+                    vk::DescriptorSetLayoutBinding::default()
+                        .binding(*binding)
+                        .descriptor_type(vk::DescriptorType::SAMPLER)
+                        .descriptor_count(1)
+                        .stage_flags(all)
+                        .immutable_samplers(std::slice::from_ref(s)),
+                );
+            }
         }
         let one = |binding: u32, ty| {
             vk::DescriptorSetLayoutBinding::default()
@@ -147,39 +180,16 @@ impl RootLayout {
                 return Err(e);
             }
         };
-        let sets = [
-            set0_layout,
-            set1_layout,
-            heaps.view_layout,
-            heaps.sampler_layout,
-        ];
+        let sets = [set0_layout, set1_layout, view_layout, sampler_layout];
         let info = vk::PipelineLayoutCreateInfo::default().set_layouts(&sets);
-        let layout = unsafe { device.raw.create_pipeline_layout(&info, None) }
-            .map_err(vk_err("vkCreatePipelineLayout"));
-        let sizes = [vk::DescriptorPoolSize {
-            ty: vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC,
-            descriptor_count: 2 * MOST_RINGS,
-        }];
-        let pool = layout.and_then(|layout| {
-            let info = vk::DescriptorPoolCreateInfo::default()
-                .max_sets(MOST_RINGS)
-                .pool_sizes(&sizes);
-            match unsafe { device.raw.create_descriptor_pool(&info, None) } {
-                Ok(pool) => Ok((layout, pool)),
-                Err(e) => {
-                    unsafe { device.raw.destroy_pipeline_layout(layout, None) };
-                    Err(vk_err("vkCreateDescriptorPool")(e))
-                }
-            }
-        });
-        let (layout, pool) = match pool {
+        let layout = match unsafe { device.raw.create_pipeline_layout(&info, None) } {
             Ok(x) => x,
             Err(e) => {
                 unsafe {
                     device.raw.destroy_descriptor_set_layout(set0_layout, None);
                     device.raw.destroy_descriptor_set_layout(set1_layout, None);
                 }
-                return Err(e);
+                return Err(vk_err("vkCreatePipelineLayout")(e));
             }
         };
         Ok(Self {
@@ -188,24 +198,44 @@ impl RootLayout {
             set0_layout,
             set1_layout,
             layout,
-            pool,
-            user_sets: Mutex::new(HashMap::new()),
+            user_sets: Mutex::new((HashMap::new(), Vec::new())),
         })
     }
 
     /// Set 0 with the user data read from `ring` (made once per ring buffer); each draw binds
     /// it at the offset of its user data.
     pub fn user_set(&self, ring: vk::Buffer) -> Result<vk::DescriptorSet> {
-        let mut sets = self.user_sets.lock().unwrap_or_else(|e| e.into_inner());
+        let mut held = self.user_sets.lock().unwrap_or_else(|e| e.into_inner());
+        let (sets, pools) = &mut *held;
         if let Some(&s) = sets.get(&ring) {
             return Ok(s);
         }
         let layouts = [self.set0_layout];
-        let info = vk::DescriptorSetAllocateInfo::default()
-            .descriptor_pool(self.pool)
-            .set_layouts(&layouts);
-        let set = unsafe { self.device.raw.allocate_descriptor_sets(&info) }
-            .map_err(vk_err("vkAllocateDescriptorSets"))?[0];
+        let allocate = |pool| {
+            let info = vk::DescriptorSetAllocateInfo::default()
+                .descriptor_pool(pool)
+                .set_layouts(&layouts);
+            unsafe { self.device.raw.allocate_descriptor_sets(&info) }.map(|s| s[0])
+        };
+        let set = match pools.last().map(|&p| allocate(p)) {
+            Some(Ok(set)) => set,
+            Some(Err(vk::Result::ERROR_OUT_OF_POOL_MEMORY | vk::Result::ERROR_FRAGMENTED_POOL))
+            | None => {
+                let n = FIRST_RINGS << pools.len().min(16);
+                let sizes = [vk::DescriptorPoolSize {
+                    ty: vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC,
+                    descriptor_count: 2 * n,
+                }];
+                let info = vk::DescriptorPoolCreateInfo::default()
+                    .max_sets(n)
+                    .pool_sizes(&sizes);
+                let pool = unsafe { self.device.raw.create_descriptor_pool(&info, None) }
+                    .map_err(vk_err("vkCreateDescriptorPool"))?;
+                pools.push(pool);
+                allocate(pool).map_err(vk_err("vkAllocateDescriptorSets"))?
+            }
+            Some(Err(e)) => return Err(vk_err("vkAllocateDescriptorSets")(e)),
+        };
         let range = |bytes: u32| u64::from(bytes.max(16));
         let others = range(self.shape.user_data_bytes);
         let pixel = if self.shape.pixel_user_data_bytes == 0 {
@@ -239,7 +269,10 @@ impl RootLayout {
 impl Drop for RootLayout {
     fn drop(&mut self) {
         unsafe {
-            self.device.raw.destroy_descriptor_pool(self.pool, None);
+            let held = self.user_sets.get_mut().unwrap_or_else(|e| e.into_inner());
+            for &pool in &held.1 {
+                self.device.raw.destroy_descriptor_pool(pool, None);
+            }
             self.device.raw.destroy_pipeline_layout(self.layout, None);
             self.device
                 .raw

@@ -101,9 +101,9 @@ impl List {
             self.device.raw.cmd_copy_image(
                 self.raw,
                 from.image(),
-                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                vk::ImageLayout::GENERAL,
                 to.image(),
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                vk::ImageLayout::GENERAL,
                 &[copy],
             )
         };
