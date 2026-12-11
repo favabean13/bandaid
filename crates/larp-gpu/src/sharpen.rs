@@ -15,10 +15,9 @@
 //!
 //! NVIDIA's sources (Image Scaling SDK 1.0.3, MIT: `nis/LICENSE.txt`),
 //! unchanged, `NVSharpen` with the options NVIDIA's `NISOptimizer` gives
-//! sharpening alone on its own cards (DLSS runs on no other), compiled by
-//! `D3DCompile` at the first pass (`crate::host::compile`, cs_5_1; NIS's
-//! HLSL 5 path takes both compilers it may be, Microsoft's and Wine's
-//! vkd3d-shader). NIS reads one texture and writes another; DLSS wrote the
+//! sharpening alone on its own cards (DLSS runs on no other), compiled to
+//! SPIR-V at build time (`larp_spirv`'s `nis.sdr` and `nis.hdr`) and made
+//! into pipelines at the first pass. NIS reads one texture and writes another; DLSS wrote the
 //! title's output, so the output's first subresource is copied into a
 //! texture of ours (made for its size and format, again when they change)
 //! and NIS writes from that back into the output. The output stands in the
@@ -51,9 +50,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
-use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::*;
-use windows::core::Interface;
+use larp_d3d::*;
 
 use crate::barriers::{ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, LAYOUT_COMMON, LAYOUT_UNORDERED_ACCESS};
 use crate::host::HostList;
@@ -72,13 +69,9 @@ pub fn strength() -> f32 {
     f32::from_bits(ASKED.load(Relaxed))
 }
 
-const NIS_MAIN: &str = include_str!("nis/NIS_Main.hlsl");
-const NIS_SCALER: &str = include_str!("nis/NIS_Scaler.h");
-
 /// `NISOptimizer` (`NIS_Config.h`) for sharpening alone on NVIDIA's cards:
 /// 32 by 32 pixels to a group of 128 threads.
 const BLOCK: u32 = 32;
-const THREADS: u32 = 128;
 
 /// Views in our heap, used as a ring: a pass writes two (our texture's
 /// shader view, the output's unordered access view), which last until its
@@ -182,17 +175,8 @@ fn config(sharpness: f32, width: u32, height: u32, hdr: bool) -> Config {
     }
 }
 
-/// The shader's source: NIS's options ahead of its main file, its header
-/// in the place the main file includes it.
-fn source(hdr: bool) -> String {
-    let options = format!(
-        "#define NIS_SCALER 0\n#define NIS_HDR_MODE {}\n#define NIS_CLAMP_OUTPUT {}\n#define NIS_BLOCK_WIDTH {BLOCK}\n\
-         #define NIS_BLOCK_HEIGHT {BLOCK}\n#define NIS_THREAD_GROUP_SIZE {THREADS}\n",
-        u8::from(hdr),
-        u8::from(!hdr)
-    );
-    options + &NIS_MAIN.replacen("#include \"NIS_Scaler.h\"", NIS_SCALER, 1)
-}
+// The shader's source: NIS's options ahead of its main file, its header
+// in the place the main file includes it.
 
 /// What the pass records with: the heap of its views, the root signature,
 /// a pipeline for each mode (SDR, linear HDR; made at its first pass, None
@@ -268,7 +252,7 @@ impl Pass {
         // sampler; the blob's bytes are used before it is dropped; plain
         // heap creation and queries.
         unsafe {
-            let mut blob: Option<windows::Win32::Graphics::Direct3D::ID3DBlob> = None;
+            let mut blob: Option<larp_d3d::ID3DBlob> = None;
             D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None)?;
             let blob = blob.ok_or_else(windows::core::Error::empty)?;
             let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
@@ -303,8 +287,7 @@ impl Pass {
     }
 
     fn make(&self, device: &ID3D12Device, hdr: bool) -> windows::core::Result<ID3D12PipelineState> {
-        use windows::core::s;
-        let code = crate::host::compile(&source(hdr), s!("main"), s!("cs_5_1"))?;
+        let code = crate::host::program(if hdr { "nis.hdr" } else { "nis.sdr" })?;
         // SAFETY: the description points at the live code and root
         // signature through the call.
         unsafe {
@@ -406,6 +389,7 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
     // SAFETY: the host texture of the title's output, alive while the
     // title's resource is, through this call.
     let Some(output) = (unsafe { ID3D12Resource::from_raw_borrowed(&output) }) else { return };
+    let output: &ID3D12Resource = &output;
     let Some(host) = crate::host::host() else { return };
     let Some(pass) = pass(&host.device) else { return };
     let Some(pipeline) = pass.pipeline(&host.device, hdr) else { return };

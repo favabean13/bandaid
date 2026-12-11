@@ -46,7 +46,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 #[cfg(feature = "diagnostics")]
 use std::sync::Mutex;
 
-use windows::Win32::Graphics::Direct3D12::*;
+use larp_d3d::*;
 
 use crate::host::{Host, HostList};
 use crate::resource::HostTexture;

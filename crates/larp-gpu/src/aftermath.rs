@@ -38,8 +38,8 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Graphics::Direct3D12::ID3D12Device;
-use windows::core::Interface;
+use larp_d3d::ID3D12Device;
+use larp_d3d::Interface;
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
 /// `GFSDK_Aftermath_Version_API`: the library refuses another.

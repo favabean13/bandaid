@@ -14,11 +14,11 @@ use larp_shader::{ResourceType, RootType, UsedResource};
 
 use crate::askwhy::{Ask, Who};
 use crate::descriptor::View;
-use windows::Win32::Foundation::RECT;
-use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY;
-use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
-use windows::core::Interface;
+use larp_d3d::RECT;
+use larp_d3d::D3D_PRIMITIVE_TOPOLOGY;
+use larp_d3d::*;
+use larp_d3d::DXGI_FORMAT;
+use larp_d3d::Interface;
 
 use crate::host::HostList;
 use crate::object::This;

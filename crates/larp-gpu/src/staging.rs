@@ -24,7 +24,7 @@
 //! in one section of the user's lock, the cut included, so that a later
 //! copy holds later bytes whichever threads make them.
 
-use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+use larp_d3d::ID3D12Resource;
 
 use crate::host::host;
 

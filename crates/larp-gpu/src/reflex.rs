@@ -65,7 +65,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Instant;
 
-use windows::core::Interface;
+use larp_d3d::Interface;
 
 /// NVAPI's functions, by their numbers for `nvapi_QueryInterface`.
 const INITIALIZE: u32 = 0x0150_E828;

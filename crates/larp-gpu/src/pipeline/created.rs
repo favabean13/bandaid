@@ -44,9 +44,9 @@ use std::io::{Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
-use windows::core::PCSTR;
+use larp_d3d::*;
+use larp_d3d::DXGI_FORMAT;
+use larp_d3d::PCSTR;
 
 use super::Shader;
 use super::host::GraphicsState;

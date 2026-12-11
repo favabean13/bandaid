@@ -10,8 +10,7 @@
 
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
-use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::*;
+use larp_d3d::*;
 
 pub const NVIDIA: u32 = 0x10DE;
 pub const AMD: u32 = 0x1002;

@@ -9,9 +9,8 @@
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::*;
-use windows::core::Interface;
+use larp_d3d::*;
+use larp_d3d::Interface;
 
 pub use larp_imgui::{Kind, MenuRow, MenuView, Tone};
 

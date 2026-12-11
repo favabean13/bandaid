@@ -12,6 +12,7 @@
 
 #![allow(non_snake_case)]
 
+use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
 
 use larp_vk::vk;
@@ -850,6 +851,36 @@ fn footprint_at(
 }
 
 impl ID3D12GraphicsCommandList {
+    /// `SetMarker`: a debug label (`metadata` 1: UTF-16 text, 0: 8-bit text; PIX's encoded
+    /// events are not read).
+    pub unsafe fn SetMarker(&self, metadata: u32, data: Option<*const c_void>, size: u32) {
+        // SAFETY: the caller's text of `size` bytes.
+        let Some(text) = (unsafe { marker_text(metadata, data, size) }) else {
+            return;
+        };
+        self.0.record("SetMarker", |rec, _| {
+            rec.vk()?.marker(&text);
+            Ok(())
+        });
+    }
+
+    /// `BeginEvent`: a labelled region, to `EndEvent`.
+    pub unsafe fn BeginEvent(&self, metadata: u32, data: Option<*const c_void>, size: u32) {
+        // SAFETY: as above.
+        let text = unsafe { marker_text(metadata, data, size) }.unwrap_or_default();
+        self.0.record("BeginEvent", |rec, _| {
+            rec.vk()?.begin_event(&text);
+            Ok(())
+        });
+    }
+
+    pub unsafe fn EndEvent(&self) {
+        self.0.record("EndEvent", |rec, _| {
+            rec.vk()?.end_event();
+            Ok(())
+        });
+    }
+
     pub unsafe fn Close(&self) -> Result<()> {
         let mut rec = self.0.rec();
         if !rec.open {
@@ -1892,5 +1923,28 @@ fn rect(r: &RECT) -> vk::Rect2D {
             width: (r.right - x).max(0) as u32,
             height: (r.bottom - y).max(0) as u32,
         },
+    }
+}
+
+/// A marker's text: UTF-16 (`metadata` 1) or 8-bit (0), up to its NUL.
+///
+/// # Safety
+/// `data` holds `size` bytes.
+unsafe fn marker_text(metadata: u32, data: Option<*const c_void>, size: u32) -> Option<String> {
+    let data = data.filter(|d| !d.is_null())?;
+    match metadata {
+        1 => {
+            // SAFETY: the caller's.
+            let w = unsafe { std::slice::from_raw_parts(data.cast::<u16>(), size as usize / 2) };
+            let end = w.iter().position(|&c| c == 0).unwrap_or(w.len());
+            Some(String::from_utf16_lossy(&w[..end]))
+        }
+        0 => {
+            // SAFETY: the caller's.
+            let b = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), size as usize) };
+            let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+            Some(String::from_utf8_lossy(&b[..end]).into_owned())
+        }
+        _ => None,
     }
 }

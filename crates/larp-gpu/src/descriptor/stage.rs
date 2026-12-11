@@ -130,7 +130,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use larp_tracy::locks::Counted as _;
 
-use windows::Win32::Graphics::Direct3D12::*;
+use larp_d3d::*;
 
 use super::{KIND_SHIFT, MIP, PLACED, Record, View, view_at};
 use crate::object::This;
@@ -230,7 +230,7 @@ pub(crate) fn use_region(
 
 /// Whether `heap` is the view heap that holds the staged views.
 pub(crate) fn region_in(heap: &ID3D12DescriptorHeap) -> bool {
-    REGION.get().is_some_and(|r| windows::core::Interface::as_raw(&r._heap) == windows::core::Interface::as_raw(heap))
+    REGION.get().is_some_and(|r| larp_d3d::Interface::as_raw(&r._heap) == larp_d3d::Interface::as_raw(heap))
 }
 
 fn heap() -> Option<&'static Heap> {
@@ -333,7 +333,7 @@ impl FrameSet {
     /// the view is found there ([`Heap::framed`], stored first: a bind
     /// that finds the owner finds the view).
     fn add(&self, heap: &Heap, framed: Framed, resource: Option<ID3D12Resource>) -> (Arc<Framed>, u32) {
-        use windows::core::Interface;
+        use larp_d3d::Interface;
         let slot = framed.slot;
         // Before it is among the set's views: a change that does not find
         // it there, or that found its memory outside all the sets' views,
@@ -1792,11 +1792,11 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
     // would find it now (after `stamp`, and after its host view made its
     // host copy): kept if it holds no host resource but the one the view's
     // own holds.
-    let shows = resource.as_ref().map(windows::core::Interface::as_raw);
+    let shows = resource.as_ref().map(larp_d3d::Interface::as_raw);
     let texture = if buffer || null { None } else { super::host::texture_use(&view) };
     let texture = texture.filter(|t| {
         t.side.twin.is_none()
-            && t.side.copy.as_ref().is_none_or(|c| Some(windows::core::Interface::as_raw(&c.texture)) == shows)
+            && t.side.copy.as_ref().is_none_or(|c| Some(larp_d3d::Interface::as_raw(&c.texture)) == shows)
     });
     let staged = Staged {
         slot,

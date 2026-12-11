@@ -186,7 +186,7 @@ pub(crate) fn tables_done(lists: &[This]) {
 /// host knows them by: its earlier parts, then the one it records in.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn host_parts(this: This) -> Vec<usize> {
-    use windows::core::Interface;
+    use larp_d3d::Interface;
     if this.is_null() {
         return Vec::new();
     }
@@ -1447,7 +1447,7 @@ pub(crate) struct Barrier {
 /// recorded here as the texture barrier it stands for
 /// (`crate::barriers::title_transition`).
 fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
-    use windows::core::Interface;
+    use larp_d3d::Interface;
     // A title texture's host texture is named by enhanced barriers alone
     // (`crate::barriers`): a legacy barrier that names one names no
     // resource on the host, which is every resource. A texture of the
@@ -1536,7 +1536,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         if !host.is_empty() {
             #[cfg(feature = "diagnostics")]
             crate::barriers::other_barrier(list);
-            use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
+            use larp_d3d::D3D12_RESOURCE_BARRIER;
             const _: () = assert!(size_of::<Barrier>() == size_of::<D3D12_RESOURCE_BARRIER>());
             // SAFETY: the same layout; borrowed resource pointers, never
             // released through this slice.
@@ -1650,7 +1650,7 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
     unsafe {
         if std::sync::Arc::ptr_eq(&from, &to) {
             // One buffer: through one of the list's own.
-            use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE};
+            use larp_d3d::{D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE};
             let Some(through) = host.uav_buffer(crate::hostmem::Pool::Bind, len) else {
                 crate::regions::refused(crate::regions::Refused::Copy, dst as usize, n);
                 return true;
@@ -1780,8 +1780,8 @@ extern "system" fn copy_texture_region(
     settle(this, "copy_texture_region");
     let _probe = crate::noteprobe::timed(this as usize, 112, false);
     let _zone = larp_tracy::zone_fine!("list: copy texture region");
-    use windows::Win32::Graphics::Direct3D12::{D3D12_BOX, D3D12_TEXTURE_COPY_LOCATION};
-    use windows::core::Interface;
+    use larp_d3d::{D3D12_BOX, D3D12_TEXTURE_COPY_LOCATION};
+    use larp_d3d::Interface;
     const FOOTPRINT: u32 = 1;
     // SAFETY: the title passes both locations (null is tolerated).
     let (Some(list), Some(&dst), Some(&src)) = (host_list(this), unsafe { dst.as_ref() }, unsafe {
@@ -1922,10 +1922,8 @@ fn owned_footprint_source(
     host: &crate::host::Host,
     data: u64,
     bytes: u64,
-) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, u64)> {
-    use windows::Win32::Graphics::Direct3D12::{
-        D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT,
-    };
+) -> Option<(larp_d3d::ID3D12Resource, u64)> {
+    use larp_d3d::{D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT};
     let Some(shadow) = crate::shadow::find(data, bytes).filter(|s| s.left(data) >= bytes) else {
         crate::regions::refused(crate::regions::Refused::Copy, data as usize, bytes as usize);
         return None;
@@ -1968,8 +1966,8 @@ fn read_back(
     src: CopyLocation,
     source_box: *const [u32; 6],
 ) -> Result<(), &'static str> {
-    use windows::Win32::Graphics::Direct3D12::D3D12_BOX;
-    use windows::core::Interface;
+    use larp_d3d::D3D12_BOX;
+    use larp_d3d::Interface;
     const FOOTPRINT: u32 = 1;
     if dst.kind != FOOTPRINT || src.kind == FOOTPRINT {
         return Err("not a texture subresource into a placed footprint");
@@ -1990,7 +1988,7 @@ fn read_back(
     // the title's rows are pitched as the host's and the offset suits a
     // placed footprint; else not made (said once).
     let owned = if crate::regions::owned(data as usize, bytes as usize) {
-        use windows::Win32::Graphics::Direct3D12::D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT;
+        use larp_d3d::D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT;
         let mut title = dst.footprint;
         title.offset = 0;
         let copy = crate::shadow::find(data as u64, bytes).filter(|s| s.left(data as u64) >= bytes);
@@ -2073,10 +2071,10 @@ pub(crate) fn copy_into_block(
     this: This,
     resource: This,
     subresource: u32,
-    buffer: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
-    footprint: windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    buffer: &larp_d3d::ID3D12Resource,
+    footprint: larp_d3d::D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
 ) -> bool {
-    use windows::Win32::Graphics::Direct3D12::*;
+    use larp_d3d::*;
     let (Some(list), Some(texture)) = (host_list(this), crate::resource::host_resource(resource)) else {
         return false;
     };
@@ -2137,12 +2135,10 @@ extern "system" fn resolve(
             crate::resource::host_resource(src),
         )
     {
-        use windows::Win32::Foundation::RECT;
-        use windows::Win32::Graphics::Direct3D12::{
-            D3D12_RESOLVE_MODE_AVERAGE, ID3D12GraphicsCommandList1,
-        };
-        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
-        use windows::core::Interface;
+        use larp_d3d::RECT;
+        use larp_d3d::{D3D12_RESOLVE_MODE_AVERAGE, ID3D12GraphicsCommandList1};
+        use larp_d3d::DXGI_FORMAT;
+        use larp_d3d::Interface;
         const RESOLVE_DEST: u32 = 0x1000;
         const RESOLVE_SOURCE: u32 = 0x2000;
         if unlike(dst, src) {
@@ -2285,7 +2281,7 @@ fn clear_dsv_now(
     count: u32,
     rects: *const Rect,
 ) {
-    use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
+    use larp_d3d::D3D12_CLEAR_FLAGS;
     let (Some(list), Some(record)) = (host_list(this), record) else {
         return;
     };
@@ -2596,8 +2592,8 @@ extern "system" fn ignored_state(_: This) {}
 mod state {
     use super::{This, with_state};
     use crate::draw::{IndexView, VertexView};
-    use windows::Win32::Foundation::RECT;
-    use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
+    use larp_d3d::RECT;
+    use larp_d3d::D3D12_VIEWPORT;
 
     /// `count` items at `items`, or none.
     fn items<'a, T>(items: *const T, count: u32) -> &'a [T] {

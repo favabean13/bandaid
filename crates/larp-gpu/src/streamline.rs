@@ -42,9 +42,9 @@ use std::ffi::{CStr, c_char, c_void};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
-use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12GraphicsCommandList, ID3D12Resource};
-use windows::Win32::Graphics::Dxgi::IDXGIFactory2;
-use windows::core::Interface;
+use larp_d3d::{ID3D12Device, ID3D12GraphicsCommandList, ID3D12Resource};
+use larp_d3d::IDXGIFactory2;
+use larp_d3d::Interface;
 
 /// Streamline 2.14.16, the SDK these structures are from.
 const SDK_VERSION: u64 = (2 << 48) | (14 << 32) | (16 << 16) | 0xfedc;

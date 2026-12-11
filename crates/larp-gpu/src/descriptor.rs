@@ -290,7 +290,7 @@ pub(crate) fn structure_address(view: &View) -> Option<u64> {
 /// texture whose memory the title released, at the end of the slot's
 /// linger (`crate::texevents::lingered`), and the linger is still over
 /// (`host::HostHeap::unmake_shown`). True if it did.
-pub(crate) fn unmake_shown(handle: u64, texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) -> bool {
+pub(crate) fn unmake_shown(handle: u64, texture: &larp_d3d::ID3D12Resource) -> bool {
     let Some((heap, index)) = shader_slot(handle) else {
         return false;
     };
@@ -357,7 +357,7 @@ impl RtvRecord {
     /// The view description in the host's type (the same layout).
     pub(crate) fn desc(
         &self,
-    ) -> Option<windows::Win32::Graphics::Direct3D12::D3D12_RENDER_TARGET_VIEW_DESC> {
+    ) -> Option<larp_d3d::D3D12_RENDER_TARGET_VIEW_DESC> {
         const TEXTURE_2D: u32 = 4;
         self.host_desc(TEXTURE_2D)
     }
@@ -365,7 +365,7 @@ impl RtvRecord {
     /// The depth view description in the host's type (the same layout).
     pub(crate) fn depth_desc(
         &self,
-    ) -> Option<windows::Win32::Graphics::Direct3D12::D3D12_DEPTH_STENCIL_VIEW_DESC> {
+    ) -> Option<larp_d3d::D3D12_DEPTH_STENCIL_VIEW_DESC> {
         const TEXTURE_2D: u32 = 3;
         self.host_desc(TEXTURE_2D)
     }

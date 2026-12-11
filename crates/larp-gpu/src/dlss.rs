@@ -49,8 +49,8 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
-use windows::core::Interface;
+use larp_d3d::ID3D12Resource;
+use larp_d3d::Interface;
 
 use crate::object::This;
 

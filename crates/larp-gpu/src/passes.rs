@@ -35,10 +35,11 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, RwLock};
 
-use windows::Win32::Foundation::RECT;
-use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
-use windows::core::{BOOL, HRESULT, Interface};
+use larp_d3d::RECT;
+use larp_d3d::*;
+use larp_d3d::DXGI_FORMAT;
+use windows::core::{BOOL, HRESULT};
+use larp_d3d::Interface;
 use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
 
 use crate::barriers::stats as sites;

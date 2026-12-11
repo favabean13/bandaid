@@ -87,8 +87,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+use larp_d3d::*;
+use larp_d3d::DXGI_SAMPLE_DESC;
 
 const STEP: u64 = 64 << 10;
 /// Classes 1..=15 (64 KiB to 960 KiB), index class - 1.

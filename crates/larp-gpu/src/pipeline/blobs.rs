@@ -45,7 +45,7 @@ use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Graphics::Direct3D12::*;
+use larp_d3d::*;
 
 /// The cache's folder for pipelines: the entries in `blobs/` under it, the
 /// lists of the title's creations (`super::created`) beside them.

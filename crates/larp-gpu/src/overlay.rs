@@ -81,7 +81,7 @@ fn drawer() {
             continue;
         }
         let (width, height, format) = ((v & 0xFFFF) as u32, (v >> 16 & 0xFFFF) as u32, (v >> 32) as i32);
-        let format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(format);
+        let format = larp_d3d::DXGI_FORMAT(format);
         for place in [Place::Corner, Place::Top] {
             if place == Place::Corner && menu::takes_corner(format) {
                 continue;
@@ -631,8 +631,7 @@ pub(crate) use copy::record;
 mod copy {
     use std::sync::Mutex;
 
-    use windows::Win32::Graphics::Direct3D12::*;
-    use windows::Win32::Graphics::Dxgi::Common::*;
+    use larp_d3d::*;
 
     use super::{Look, PLACES, Panel, Place, SLOTS, Texel, encode, picture, scale, size};
 

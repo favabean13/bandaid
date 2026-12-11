@@ -37,11 +37,9 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-use windows::Win32::Graphics::Direct3D12::{ID3D12GraphicsCommandList, ID3D12Resource};
-use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
-};
-use windows::core::Interface;
+use larp_d3d::{ID3D12GraphicsCommandList, ID3D12Resource};
+use larp_d3d::{DXGI_FORMAT, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT};
+use larp_d3d::Interface;
 
 use crate::ffx::{self, Header, OK, Resource};
 
@@ -397,7 +395,7 @@ impl Context {
 
 #[cfg(test)]
 mod tests {
-    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
+    use larp_d3d::DXGI_FORMAT_R8G8B8A8_UNORM;
 
     use super::*;
 

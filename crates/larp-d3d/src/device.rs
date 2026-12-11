@@ -31,6 +31,9 @@ pub struct Device {
     pub(crate) luid: LUID,
     /// Fence events waiting (`SetEventOnCompletion`).
     pub(crate) waiter: crate::queue::Waiter,
+    /// The pooled heaps of textures placed by the thousand ([`ID3D12Device::CreatePooledTexture`]),
+    /// made at the first.
+    textures: std::sync::OnceLock<larp_vk::TextureHeaps>,
 }
 
 impl HasCommon for Device {
@@ -49,7 +52,15 @@ impl Drop for Device {
     }
 }
 
+/// The bytes of each heap of the texture pools.
+pub const POOL_BLOCK: u64 = 64 << 20;
+
 impl Device {
+    pub(crate) fn textures(&self) -> &larp_vk::TextureHeaps {
+        self.textures
+            .get_or_init(|| larp_vk::TextureHeaps::new(&self.vk, POOL_BLOCK))
+    }
+
     /// `Ok` unless the device was removed.
     pub(crate) fn alive(&self) -> Result<()> {
         match &*self.removed.lock().unwrap_or_else(|e| e.into_inner()) {
@@ -253,6 +264,7 @@ pub fn make_device(vk: Arc<larp_vk::Device>) -> Result<ID3D12Device> {
         removed: Mutex::new(None),
         luid,
         waiter: Default::default(),
+        textures: std::sync::OnceLock::new(),
         vk,
     })))
 }
@@ -308,6 +320,31 @@ impl ID3D12Device {
         self.0
             .buffer_at(address)
             .map(|(r, o)| (ID3D12Resource(r), o))
+    }
+
+    /// Not D3D12's: a texture of `desc` in `COMMON` placed in a piece of a heap of the device's
+    /// pools (`larp_vk::TextureHeaps`, which D3D12 Memory Allocator's pools were on D3D12),
+    /// given back when the texture goes; with `grow`, a pool may make a heap for it. Also
+    /// what was done.
+    pub unsafe fn CreatePooledTexture(
+        &self,
+        desc: *const D3D12_RESOURCE_DESC,
+        grow: bool,
+    ) -> Result<(ID3D12Resource, larp_vk::Placement)> {
+        // SAFETY: the caller's description.
+        let desc = desc1(unsafe { desc.as_ref() }.ok_or_else(|| invalid("no description"))?);
+        let done = std::cell::Cell::new(None);
+        let r = resource::make(&self.0, &desc, Place::Pooled(grow, &done))?;
+        let how = done
+            .get()
+            .ok_or_else(|| invalid("a pooled resource that is no texture"))?;
+        Ok((ID3D12Resource(r), how))
+    }
+
+    /// Not D3D12's: the bytes of the texture pools' heaps and of their pieces taken; `None`
+    /// before the first pooled texture.
+    pub fn pooled_bytes(&self) -> Option<larp_vk::HeapBytes> {
+        self.0.textures.get().map(larp_vk::TextureHeaps::bytes)
     }
 
     pub unsafe fn GetAdapterLuid(&self) -> LUID {

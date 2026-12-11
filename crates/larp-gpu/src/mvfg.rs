@@ -14,8 +14,8 @@
 //! is made, or after a reset, has no frame before: the generated frames are the title's picture.
 //!
 //! The passes are recorded on [`crate::dlssfg`]'s list, with a root signature, pipelines and a shader-visible heap of
-//! their own; the shaders are compiled by `D3DCompile` when the first context is made (`crate::host::compile`,
-//! cs_5_1). A failure there makes no context, and [`crate::dlssfg`] says why.
+//! their own; the shaders are the SPIR-V modules `mvfg.pass<n>` (`larp_spirv`), made into pipelines when the first
+//! context is made. A failure there makes no context, and [`crate::dlssfg`] says why.
 //!
 //! [`interface`] is a pass of the same shader for any generator given the title's picture without its interface
 //! ([`crate::hudless`]): it puts the interface back, unmoved, over the frames generated from such pictures.
@@ -23,12 +23,9 @@
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
-use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::*;
+use larp_d3d::*;
 
 use crate::host::transition;
-
-const SOURCE: &str = include_str!("mvfg.hlsl");
 
 /// The most frames generated to one of the title's.
 pub(crate) const MOST: u32 = 3;
@@ -74,7 +71,7 @@ fn pq(format: DXGI_FORMAT) -> bool {
 
 #[cfg(test)]
 mod hdr_tests {
-    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
+    use larp_d3d::DXGI_FORMAT_R8G8B8A8_UNORM;
 
     use super::*;
 
@@ -86,8 +83,7 @@ mod hdr_tests {
         assert!(!pq_with(DXGI_FORMAT_R8G8B8A8_UNORM, true));
 
         for pass in 0..PASSES {
-            let source = format!("#define PASS {pass}\n{SOURCE}");
-            crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
+            crate::host::program(&format!("mvfg.pass{pass}"))
                 .unwrap_or_else(|e| panic!("mvfg PASS={pass} failed to compile: {e}"));
         }
     }
@@ -227,7 +223,7 @@ impl Shared {
         // SAFETY: the description points at the live parameters, ranges and sampler; the blob's bytes are used
         // before it is dropped; plain heap creation and queries.
         let (root, views) = unsafe {
-            let mut blob: Option<windows::Win32::Graphics::Direct3D::ID3DBlob> = None;
+            let mut blob: Option<larp_d3d::ID3DBlob> = None;
             D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None)
                 .map_err(|e| format!("its root signature ({e})"))?;
             let blob = blob.ok_or("its root signature (no blob)")?;
@@ -247,8 +243,7 @@ impl Shared {
         let started = std::time::Instant::now();
         let mut pipelines = Vec::with_capacity(PASSES);
         for pass in 0..PASSES {
-            let source = format!("#define PASS {pass}\n{SOURCE}");
-            let code = crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
+            let code = crate::host::program(&format!("mvfg.pass{pass}"))
                 .map_err(|e| format!("its pass {pass} did not compile ({e})"))?;
             // SAFETY: the description points at the live code and root signature through the call.
             let pso = unsafe {

@@ -157,7 +157,8 @@ unsafe fn elements(layout: &D3D12_INPUT_LAYOUT_DESC) -> Vec<(String, D3D12_INPUT
         .iter()
         .map(|e| {
             // SAFETY: the caller's NUL-terminated name.
-            let name = unsafe { e.SemanticName.to_str() }.to_ascii_uppercase();
+            let name =
+                String::from_utf8_lossy(unsafe { e.SemanticName.as_bytes() }).to_ascii_uppercase();
             (name, *e)
         })
         .collect()

@@ -16,9 +16,7 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::*;
-use windows::core::s;
+use larp_d3d::*;
 
 /// A side of the square of pixels a thread group decodes.
 const GROUP: u32 = 8;
@@ -32,14 +30,6 @@ const VIEWS: u32 = 6;
 const READ: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATES(
     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0,
 );
-
-const ROOT: &str = "RootConstants(num32BitConstants=2, b0), DescriptorTable(SRV(t0, numDescriptors=3), UAV(u0, numDescriptors=3))";
-
-const SOURCE: &str = include_str!("../shaders/rr_decode.hlsl");
-
-fn source() -> String {
-    format!("#define LARP_RR_ROOT \"{ROOT}\"\n{SOURCE}")
-}
 
 /// The compiled pass.
 struct Pass {
@@ -85,7 +75,7 @@ pub(crate) fn ready() -> bool {
 
 fn make() -> Option<Pass> {
     let host = crate::host::host()?;
-    let code = match crate::host::compile(&source(), s!("larp_rr_decode"), s!("cs_5_1")) {
+    let code = match crate::host::program("rr_decode") {
         Ok(code) => code,
         Err(e) => {
             tracing::warn!(error = %e, "DLSS Ray Reconstruction: the guide decode shader did not compile");

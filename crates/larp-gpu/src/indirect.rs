@@ -34,18 +34,9 @@
 //! one-dimensional mesh dispatches, the budget) cut legitimate work beyond them; raise them if
 //! the title needs more.
 
-use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
-use windows::Win32::Graphics::Direct3D::ID3DBlob;
-use windows::Win32::Graphics::Direct3D12::*;
-use windows::core::s;
+use larp_d3d::*;
 
 use crate::host::{HostList, host};
-
-// Written for both compilers `D3DCompile` may be: Microsoft's and, under
-// Wine, vkd3d-shader's, which lacks `ByteAddressBuffer`/`RWByteAddressBuffer`
-// methods, `[allow_uav_condition]`, and embedded `[RootSignature(...)]`.
-// Root SRVs/UAVs take structured word buffers identically.
-const SOURCE: &str = include_str!("../shaders/indirect_clamp.hlsl");
 
 struct Clamp {
     root: ID3D12RootSignature,
@@ -82,44 +73,9 @@ fn make() -> windows::core::Result<Clamp> {
     make_for(device)
 }
 
+/// The clamp: `shaders/indirect_clamp.hlsl`, compiled to SPIR-V with the crate (`larp_spirv`).
 fn make_for(device: &ID3D12Device) -> windows::core::Result<Clamp> {
-    make_from(device, SOURCE)
-}
-
-/// The clamp compiled from `source`.
-fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
-    let mut code: Option<ID3DBlob> = None;
-    let mut errors: Option<ID3DBlob> = None;
-    // SAFETY: the source and names live through the call; out pointers ours.
-    let compiled = unsafe {
-        D3DCompile(
-            source.as_ptr().cast(),
-            source.len(),
-            s!("clamp"),
-            None,
-            None,
-            s!("main"),
-            s!("cs_5_1"),
-            0,
-            0,
-            &mut code,
-            Some(&mut errors),
-        )
-    };
-    if let Err(e) = compiled {
-        if let Some(errors) = errors {
-            // SAFETY: the blob's own bytes.
-            let text = unsafe {
-                std::slice::from_raw_parts(
-                    errors.GetBufferPointer().cast::<u8>(),
-                    errors.GetBufferSize(),
-                )
-            };
-            tracing::warn!("argument clamp: its shader did not compile: {}", String::from_utf8_lossy(text));
-        }
-        return Err(e);
-    }
-    let code = code.ok_or_else(windows::core::Error::empty)?;
+    let code = larp_d3d::program("indirect_clamp")?;
     let root = root_signature(device)?;
     // SAFETY: the blob's own bytes.
     unsafe {

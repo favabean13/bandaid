@@ -54,7 +54,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+use larp_d3d::ID3D12Resource;
 
 use crate::host::{CopyClass, CopyUp};
 use crate::shadow::Shadow;
@@ -208,7 +208,7 @@ struct Queued {
 /// submissions running now) has finished, one by one as before; the buffers placed in title memory
 /// ([`Queued::inplace`]) named by them, each once, in one retirement.
 fn retire_copies(queued: impl IntoIterator<Item = Queued>, sent: Option<u64>) {
-    use windows::core::Interface;
+    use larp_d3d::Interface;
     let mut in_place: Vec<ID3D12Resource> = Vec::new();
     for q in queued {
         if q.inplace {

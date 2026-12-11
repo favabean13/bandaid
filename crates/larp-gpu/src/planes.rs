@@ -28,11 +28,8 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use windows::Win32::Foundation::RECT;
-use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::*;
-
-const SOURCE: &str = include_str!("../shaders/planes.hlsl");
+use larp_d3d::RECT;
+use larp_d3d::*;
 
 /// Live exposure offset in EV (`LARP_EXPOSURE`, -2.0 to +2.0, 0.0 = off), stored as f32 bits.
 static EXPOSURE_EV: AtomicU32 = AtomicU32::new(0);
@@ -185,7 +182,7 @@ impl Pass {
         // SAFETY: the description points at the live parameter, range and
         // sampler; the blob's bytes are used before it is dropped.
         unsafe {
-            let mut blob: Option<windows::Win32::Graphics::Direct3D::ID3DBlob> = None;
+            let mut blob: Option<larp_d3d::ID3DBlob> = None;
             D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None)?;
             let blob = blob.ok_or_else(windows::core::Error::empty)?;
             let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
@@ -228,10 +225,8 @@ impl Pass {
     }
 
     fn make(device: &ID3D12Device, format: DXGI_FORMAT, paint: Paint, root: &ID3D12RootSignature) -> windows::core::Result<ID3D12PipelineState> {
-        use windows::core::s;
-        let vs = crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1"))?;
-        let entry = if paint == Paint::Composite { s!("composite") } else { s!("texel") };
-        let ps = crate::host::compile(SOURCE, entry, s!("ps_5_1"))?;
+        let vs = crate::host::program("planes.corner")?;
+        let ps = crate::host::program(if paint == Paint::Composite { "planes.composite" } else { "planes.texel" })?;
         let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() };
         let mut blending = D3D12_BLEND_DESC::default();
         blending.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC {
@@ -456,7 +451,7 @@ fn record_draw(
         list.OMSetRenderTargets(1, Some(&target), false, None);
         list.RSSetViewports(&[vp]);
         list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: size[0] as i32, bottom: size[1] as i32 }]);
-        list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
+        list.IASetPrimitiveTopology(larp_d3d::D3D_PRIMITIVE_TOPOLOGY(4));
         list.DrawInstanced(3, 1, 0, 0);
     }
     true
@@ -483,10 +478,9 @@ mod tests {
 
     #[test]
     fn pq_and_scrgb_plane_shader_compiles_with_fxc() {
-        use windows::core::s;
-        assert!(crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1")).is_ok());
-        assert!(crate::host::compile(SOURCE, s!("texel"), s!("ps_5_1")).is_ok());
-        assert!(crate::host::compile(SOURCE, s!("composite"), s!("ps_5_1")).is_ok());
+        for name in ["planes.corner", "planes.texel", "planes.composite"] {
+            assert!(crate::host::program(name).is_ok());
+        }
     }
 }
 

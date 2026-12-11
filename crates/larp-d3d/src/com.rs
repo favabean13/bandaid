@@ -31,6 +31,67 @@ pub trait Interface: Clone + Sized {
     fn as_raw(&self) -> *mut c_void;
 }
 
+/// The objects made from their addresses and given as them (`as_raw`'s address with its
+/// count): every interface of this crate's but `ID3D12Object`.
+pub trait Raw: Interface {
+    /// # Safety
+    /// `raw` is an `into_raw` of this interface, or its `as_raw` with a count given up.
+    unsafe fn from_raw(raw: *mut c_void) -> Self;
+    fn into_raw(self) -> *mut c_void;
+}
+
+/// An interface lent without a count (`windows::core::InterfaceRef`): for references a holder
+/// keeps alive, read where a count's atomic changes would cost (every draw's).
+pub struct InterfaceRef<'a, T>(std::mem::ManuallyDrop<T>, std::marker::PhantomData<&'a T>);
+
+impl<'a, T: Raw> InterfaceRef<'a, T> {
+    /// The object at `raw` (an `as_raw` of one alive), lent.
+    ///
+    /// # Safety
+    /// The object outlives `'a`.
+    pub unsafe fn from_raw(raw: std::ptr::NonNull<c_void>) -> Self {
+        // SAFETY: the caller's; the reference made is never dropped, so no count is given up.
+        Self(
+            std::mem::ManuallyDrop::new(unsafe { T::from_raw(raw.as_ptr()) }),
+            std::marker::PhantomData,
+        )
+    }
+
+    /// `interface` lent for as long as it is borrowed.
+    pub fn from_interface(interface: &'a T) -> Self {
+        // SAFETY: a copy of the reference that is never dropped, alive while `interface` is.
+        Self(
+            std::mem::ManuallyDrop::new(unsafe { std::ptr::read(interface) }),
+            std::marker::PhantomData,
+        )
+    }
+
+    /// A reference with a count of its own.
+    pub fn to_owned(&self) -> T {
+        (*self.0).clone()
+    }
+}
+
+impl<T> Clone for InterfaceRef<'_, T> {
+    fn clone(&self) -> Self {
+        // SAFETY: another uncounted copy, never dropped.
+        Self(unsafe { std::ptr::read(&self.0) }, std::marker::PhantomData)
+    }
+}
+
+impl<T> std::ops::Deref for InterfaceRef<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T: fmt::Debug> fmt::Debug for InterfaceRef<'_, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
 /// What a parameter of an interface's type takes: a reference, an `Option` of one, or none
 /// (`windows::core::Param`).
 pub trait Param<T> {
@@ -52,6 +113,18 @@ impl<T: Interface> Param<T> for Option<&T> {
 impl<T: Interface> Param<T> for &Option<T> {
     fn param(&self) -> Option<&T> {
         self.as_ref()
+    }
+}
+
+impl<T: Interface> Param<T> for InterfaceRef<'_, T> {
+    fn param(&self) -> Option<&T> {
+        Some(self)
+    }
+}
+
+impl<T: Interface> Param<T> for &InterfaceRef<'_, T> {
+    fn param(&self) -> Option<&T> {
+        Some(self)
     }
 }
 
@@ -82,6 +155,9 @@ unsafe impl Send for IUnknown {}
 unsafe impl Sync for IUnknown {}
 
 impl IUnknown {
+    /// `IUnknown`'s id, which every COM object answers to.
+    pub const IID: GUID = GUID::from_u128(0x00000000_0000_0000_c000_000000000046);
+
     /// Takes the reference `raw` holds.
     ///
     /// # Safety
@@ -255,7 +331,40 @@ macro_rules! objects {
                 }
             }
 
+            impl Raw for $name {
+                unsafe fn from_raw(raw: *mut c_void) -> Self {
+                    // SAFETY: the caller's: an `into_raw` (or `as_raw` with a count given up).
+                    Self(unsafe { Arc::from_raw(raw.cast::<$inner>()) })
+                }
+                fn into_raw(self) -> *mut c_void {
+                    Arc::into_raw(self.0) as *mut c_void
+                }
+            }
+
             impl $name {
+                /// The reference `raw` holds (`windows::core::Interface::from_raw`).
+                ///
+                /// # Safety
+                /// `raw` is an `into_raw` of a `$name`, or its `as_raw` with a count given up.
+                pub unsafe fn from_raw(raw: *mut c_void) -> Self {
+                    unsafe { <Self as Raw>::from_raw(raw) }
+                }
+
+                /// The object's address, its count given to the caller (`from_raw` takes it
+                /// back).
+                pub fn into_raw(self) -> *mut c_void {
+                    <Self as Raw>::into_raw(self)
+                }
+
+                /// The object at `*raw` (an `as_raw` of one alive), lent without a count; `None`
+                /// for null.
+                ///
+                /// # Safety
+                /// The object outlives the reference given.
+                pub unsafe fn from_raw_borrowed(raw: &*mut c_void) -> Option<InterfaceRef<'_, Self>> {
+                    std::ptr::NonNull::new(*raw).map(|p| unsafe { InterfaceRef::from_raw(p) })
+                }
+
                 /// Another reference to the object at `raw` (an `as_raw` of one alive).
                 ///
                 /// # Safety

@@ -461,8 +461,8 @@ fn blackwell_name(description: &str) -> bool {
 /// The run's card (`crate::host::host_adapter_luid`), if it is NVIDIA's: whether it is an RTX 50, and its
 /// driver's version (61664 for 616.64), read from DXGI without making a device.
 fn nvidia_card() -> Option<(bool, Option<u32>)> {
-    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIDevice, IDXGIFactory4};
-    use windows::core::Interface;
+    use larp_d3d::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIDevice, IDXGIFactory4};
+    use larp_d3d::Interface;
     if crate::host::on_wine() {
         return None;
     }

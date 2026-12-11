@@ -114,7 +114,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 
-use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+use larp_d3d::ID3D12Resource;
 
 use crate::shadow::Shadow;
 
@@ -533,7 +533,7 @@ impl State {
             let sparse = crate::sparse::Sparse::new(
                 size,
                 CHUNK,
-                windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON,
+                larp_d3d::D3D12_RESOURCE_STATE_COMMON,
                 crate::sparse::Class::Geometry,
             );
             if sparse.is_none() {

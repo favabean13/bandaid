@@ -10,8 +10,7 @@
 
 use std::sync::Mutex;
 
-use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::*;
+use larp_d3d::*;
 
 use super::{VIEW_TAG, View, view_at};
 use crate::host::host;
@@ -1154,7 +1153,7 @@ impl HostHeap {
     /// (`crate::texevents::linger_over`), and the slot is made null only
     /// then: the decision and the null are one step to every making.
     pub(crate) fn unmake_shown(&self, index: u32, handle: u64, texture: &ID3D12Resource) -> bool {
-        use windows::core::Interface;
+        use larp_d3d::Interface;
         // bandaid: counted by taker and holder (`larp_tracy::locks::made_lock`; off: the plain lock).
         let (made, _hold) = larp_tracy::locks::made_lock(self.made.stripe(index));
         let mut made = self.made.guard(made);
@@ -1466,7 +1465,7 @@ impl HostHeap {
     /// retired for each is a count all recording threads write, and with a
     /// submission running a lock they share and an allocation.
     fn keep_shown(&self, index: u32, resource: &ID3D12Resource) {
-        use windows::core::Interface;
+        use larp_d3d::Interface;
         #[cfg(feature = "diagnostics")]
         crate::host::shown_after_let_go(resource, index, "kept by the slot");
         if let Some(slot) = self.kept.get(index as usize) {
@@ -1770,7 +1769,7 @@ impl HostHeap {
                         .and_then(|k| k.lock().unwrap_or_else(|e| e.into_inner()).clone());
                     if let (Some(showed), Some(texture)) = (showed, kept) {
                         crate::host::let_go_at_null(&texture, index, handle, &showed, || {
-                            use windows::core::Interface;
+                            use larp_d3d::Interface;
                             let mut first = Vec::new();
                             let mut n = 0;
                             for (i, k) in self.kept.iter().enumerate() {
@@ -1987,7 +1986,7 @@ impl HostHeap {
     pub(crate) fn shows(&self, index: u32, buffer: &ID3D12Resource) -> Option<bool> {
         let kept = self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner());
         let shown = kept.as_ref()?;
-        Some(windows::core::Interface::as_raw(shown) == windows::core::Interface::as_raw(buffer))
+        Some(larp_d3d::Interface::as_raw(shown) == larp_d3d::Interface::as_raw(buffer))
     }
 
     /// The view host slot `index` was made from, in a few words, with the
@@ -2035,7 +2034,7 @@ impl HostHeap {
         let kept = self
             .kept
             .get(index as usize)
-            .and_then(|k| k.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|r| windows::core::Interface::as_raw(r) as usize))
+            .and_then(|k| k.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|r| larp_d3d::Interface::as_raw(r) as usize))
             .unwrap_or(0);
         let title = handle.filter(|&h| h != 0).map_or(0, |h| {
             let [tag, i, generation] = super::read_record::<3>(h);

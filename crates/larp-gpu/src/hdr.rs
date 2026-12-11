@@ -8,15 +8,9 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
-    DXGI_FORMAT, DXGI_FORMAT_R10G10B10A2_UNORM,
-};
-use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, DXGI_HDR_METADATA_HDR10, DXGI_HDR_METADATA_TYPE_HDR10, DXGI_OUTPUT_DESC1,
-    IDXGIFactory1, IDXGIOutput6, IDXGISwapChain3, IDXGISwapChain4,
-};
-use windows::core::Interface;
+use larp_d3d::{DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_FORMAT, DXGI_FORMAT_R10G10B10A2_UNORM};
+use larp_d3d::{CreateDXGIFactory1, DXGI_HDR_METADATA_HDR10, DXGI_HDR_METADATA_TYPE_HDR10, DXGI_OUTPUT_DESC1, IDXGIFactory1, IDXGIOutput6, IDXGISwapChain3, IDXGISwapChain4};
+use larp_d3d::Interface;
 
 static HDR_ACTIVE: AtomicBool = AtomicBool::new(false);
 

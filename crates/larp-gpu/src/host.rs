@@ -9,15 +9,16 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
-use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::*;
-use windows::Win32::Graphics::Dxgi::*;
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, WPARAM};
+
+use larp_d3d::RECT;
+use larp_d3d::D3D_FEATURE_LEVEL_12_0;
+use larp_d3d::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{Interface, PCWSTR, w};
+use larp_d3d::Interface;
+use windows::core::{PCWSTR, w};
 
 use crate::askwhy::{Ask, Who};
 use crate::hostmem::Pool;
@@ -1011,13 +1012,13 @@ struct Gone {
 
 #[repr(C)]
 struct GoneMethods {
-    query: unsafe extern "system" fn(*mut std::ffi::c_void, *const windows::core::GUID, *mut *mut std::ffi::c_void) -> windows::core::HRESULT,
+    query: unsafe extern "system" fn(*mut std::ffi::c_void, *const larp_d3d::GUID, *mut *mut std::ffi::c_void) -> windows::core::HRESULT,
     add_ref: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32,
     release: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32,
 }
 
 /// The key of [`Gone`] in an object's private data.
-const GONE_KEY: windows::core::GUID = windows::core::GUID::from_u128(0x5d1c_7a3e_9b42_4f0e_8c61_2a7d_e3b9_0f14);
+const GONE_KEY: larp_d3d::GUID = larp_d3d::GUID::from_u128(0x5d1c_7a3e_9b42_4f0e_8c61_2a7d_e3b9_0f14);
 
 static GONE_METHODS: GoneMethods = GoneMethods { query: Gone::query, add_ref: Gone::add_ref, release: Gone::release };
 
@@ -1029,7 +1030,7 @@ impl Gone {
     }
 
     /// [`Gone::attach`] under `key`: an object has one `Gone` for each key.
-    fn attach_as(object: &ID3D12Resource, key: &windows::core::GUID, what: &'static str, shape: String) {
+    fn attach_as(object: &ID3D12Resource, key: &larp_d3d::GUID, what: &'static str, shape: String) {
         let gone = Box::into_raw(Box::new(Gone {
             methods: &GONE_METHODS,
             refs: AtomicU32::new(1),
@@ -1040,7 +1041,7 @@ impl Gone {
         }));
         // SAFETY: a COM object of ours, its first field its method table;
         // the `IUnknown` made here owns the reference it was made with.
-        let unknown = unsafe { windows::core::IUnknown::from_raw(gone.cast()) };
+        let unknown = unsafe { larp_d3d::IUnknown::from_raw(gone.cast()) };
         // SAFETY: a plain call on a live object; the host takes a reference
         // of its own.
         if let Err(e) = unsafe { object.SetPrivateDataInterface(key, &unknown) } {
@@ -1050,7 +1051,7 @@ impl Gone {
 
     unsafe extern "system" fn query(
         this: *mut std::ffi::c_void,
-        iid: *const windows::core::GUID,
+        iid: *const larp_d3d::GUID,
         out: *mut *mut std::ffi::c_void,
     ) -> windows::core::HRESULT {
         if out.is_null() {
@@ -1058,7 +1059,7 @@ impl Gone {
         }
         // SAFETY: the caller passes an interface id and a place for the answer.
         unsafe {
-            if !iid.is_null() && *iid == windows::core::IUnknown::IID {
+            if !iid.is_null() && *iid == larp_d3d::IUnknown::IID {
                 Gone::add_ref(this);
                 *out = this;
                 return windows::Win32::Foundation::S_OK;
@@ -1100,7 +1101,7 @@ impl Gone {
 
 /// The key of `crate::shows`'s [`Gone`] in an object's private data.
 #[cfg(feature = "diagnostics")]
-const SHOWN_KEY: windows::core::GUID = windows::core::GUID::from_u128(0x5d1c_7a3e_9b42_4f0e_8c61_2a7d_e3b9_0f16);
+const SHOWN_KEY: larp_d3d::GUID = larp_d3d::GUID::from_u128(0x5d1c_7a3e_9b42_4f0e_8c61_2a7d_e3b9_0f16);
 
 /// Diagnostics (`crate::shows`): `object`, written into a descriptor for
 /// the first time, tells that record its end, with `shape`.
@@ -1128,7 +1129,7 @@ static LET_GO_N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize
 const LET_GO_WHAT: &str = "a texture let go at a held slot's null";
 /// The key of [`LET_GO`]'s [`Gone`] in a texture's private data.
 #[cfg(feature = "diagnostics")]
-const LET_GO_KEY: windows::core::GUID = windows::core::GUID::from_u128(0x5d1c_7a3e_9b42_4f0e_8c61_2a7d_e3b9_0f15);
+const LET_GO_KEY: larp_d3d::GUID = larp_d3d::GUID::from_u128(0x5d1c_7a3e_9b42_4f0e_8c61_2a7d_e3b9_0f15);
 
 /// Diagnostics ([`LET_GO`]): the host slot `slot` of the title slot at
 /// `handle` is made null while the title's pool has not the slot back, and
@@ -2251,7 +2252,7 @@ fn host_device() -> windows::core::Result<ID3D12Device> {
 
 /// The LUID of the card the host device is made on ([`host_device`]), for
 /// what asks before the device exists (Skodar's feature checks).
-pub(crate) fn host_adapter_luid() -> Option<windows::Win32::Foundation::LUID> {
+pub(crate) fn host_adapter_luid() -> Option<larp_d3d::LUID> {
     let luid = *CHOSEN.get_or_init(choose_adapter);
     luid.or_else(|| {
         // The default card: DXGI's first.
@@ -2264,7 +2265,7 @@ pub(crate) fn host_adapter_luid() -> Option<windows::Win32::Foundation::LUID> {
 }
 
 /// The card chosen in place of the default one, by its LUID (`None`: the default), once a run.
-static CHOSEN: std::sync::OnceLock<Option<windows::Win32::Foundation::LUID>> = std::sync::OnceLock::new();
+static CHOSEN: std::sync::OnceLock<Option<larp_d3d::LUID>> = std::sync::OnceLock::new();
 
 /// The chosen card's adapter, or `None` for the default one.
 fn chosen_adapter() -> Option<IDXGIAdapter1> {
@@ -2278,7 +2279,7 @@ fn chosen_adapter() -> Option<IDXGIAdapter1> {
 /// integrated, then the first discrete card with shader model 6.6 in the
 /// system's high-performance order. `None`: the default one. Trial devices
 /// made here are let go before the host device is made.
-fn choose_adapter() -> Option<windows::Win32::Foundation::LUID> {
+fn choose_adapter() -> Option<larp_d3d::LUID> {
     let make = |adapter: Option<&IDXGIAdapter1>| -> Option<ID3D12Device> {
         let mut device: Option<ID3D12Device> = None;
         // SAFETY: plain device creation.
@@ -2312,7 +2313,7 @@ fn choose_adapter() -> Option<windows::Win32::Foundation::LUID> {
     let default = make(None)?;
     // SAFETY: a plain query of a live device.
     let taken = unsafe { default.GetAdapterLuid() };
-    let named = |luid: windows::Win32::Foundation::LUID| -> String {
+    let named = |luid: larp_d3d::LUID| -> String {
         // SAFETY: plain adapter queries.
         unsafe { factory.EnumAdapterByLuid::<IDXGIAdapter1>(luid).and_then(|a| a.GetDesc1()) }
             .map(|d| name_of(&d))
@@ -2620,23 +2621,20 @@ impl Named {
 /// none of them only reads it.
 const WRITE_STATES: u32 = 0x4 | 0x8 | 0x10 | 0x100 | 0x400 | 0x1000 | 0x2_0000 | 0x8_0000 | 0x40_0000 | 0x80_0000;
 
-/// The pass that draws the twin of a depth plane into the plane: one
-/// triangle over each mip of each slice, its pixel shader writing the
-/// twin's texel as the depth, with the depth test "always" and no stencil
-/// (the stencil plane is copied through a buffer and not touched here).
-///
-/// A 16-bit twin holds whole steps of 1/65535, and the depth written is
-/// the step times the float nearest 1/65535 (0x37800080). That is how
-/// The title's tiled lighting computes the depth of the
-/// rectangles it then draws with the test "equal", one class of materials
-/// a draw (all six of its vertex shaders multiply the class number by that
-/// constant), so the pass and the draw give the host the same float, and
-/// the host turns the same float into the same 24 bits. The step divided
-/// by 65535 is another float for 512 of the 65,536 steps (none under 257),
-/// and lands in another 24-bit step for 127 of them (none under 385).
-pub(crate) const PLANE_CORNERS: &str = include_str!("../shaders/plane_corners.hlsl");
-pub(crate) const PLANE_STEPS: &str = include_str!("../shaders/plane_steps.hlsl");
-pub(crate) const PLANE_FLOATS: &str = include_str!("../shaders/plane_floats.hlsl");
+// The pass that draws the twin of a depth plane into the plane: one
+// triangle over each mip of each slice, its pixel shader writing the
+// twin's texel as the depth, with the depth test "always" and no stencil
+// (the stencil plane is copied through a buffer and not touched here).
+//
+// A 16-bit twin holds whole steps of 1/65535, and the depth written is
+// the step times the float nearest 1/65535 (0x37800080). That is how
+// The title's tiled lighting computes the depth of the
+// rectangles it then draws with the test "equal", one class of materials
+// a draw (all six of its vertex shaders multiply the class number by that
+// constant), so the pass and the draw give the host the same float, and
+// the host turns the same float into the same 24 bits. The step divided
+// by 65535 is another float for 512 of the 65,536 steps (none under 257),
+// and lands in another 24-bit step for 127 of them (none under 385).
 
 /// Views of twins the pass reads, in a heap of ours used as a ring.
 /// shortcut: a view must last until its list has run; with a pass for
@@ -2694,52 +2692,13 @@ fn plane_pass() -> Option<&'static PlanePass> {
     .as_ref()
 }
 
-/// Compiles function `entry` of `source` for `target` with the system's
-/// compiler, as the indirect-argument clamp is (`crate::indirect`).
-pub(crate) fn compile(
-    source: &str,
-    entry: windows::core::PCSTR,
-    target: windows::core::PCSTR,
-) -> windows::core::Result<Vec<u8>> {
-    use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
-    use windows::Win32::Graphics::Direct3D::ID3DBlob;
-    let mut code: Option<ID3DBlob> = None;
-    let mut errors: Option<ID3DBlob> = None;
-    // SAFETY: the source and names live through the call; out pointers ours.
-    let compiled = unsafe {
-        D3DCompile(
-            source.as_ptr().cast(),
-            source.len(),
-            windows::core::s!("larp"),
-            None,
-            None,
-            entry,
-            target,
-            0,
-            0,
-            &mut code,
-            Some(&mut errors),
-        )
-    };
-    if let Err(e) = compiled {
-        if let Some(errors) = errors {
-            // SAFETY: the blob's own bytes.
-            let text = unsafe {
-                std::slice::from_raw_parts(
-                    errors.GetBufferPointer().cast::<u8>(),
-                    errors.GetBufferSize(),
-                )
-            };
-            tracing::warn!("shaders of ours: one did not compile: {}", String::from_utf8_lossy(text));
-        }
-        return Err(e);
-    }
-    let code = code.ok_or_else(windows::core::Error::empty)?;
-    // SAFETY: the blob's own bytes.
-    let bytes = unsafe {
-        std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize())
-    };
-    Ok(bytes.to_vec())
+/// The layer's program `name` (a `larp_spirv` module: the HLSL of `shaders/`, compiled to SPIR-V
+/// when the crate is built), as the bytes a pipeline's description takes.
+pub(crate) fn program(name: &str) -> windows::core::Result<&'static [u8]> {
+    let words = larp_spirv::module(name)
+        .ok_or_else(|| windows::core::Error::new(windows::core::HRESULT(0x8007_0057_u32 as i32), format!("no program {name}")))?;
+    // SAFETY: the words' own bytes, static.
+    Ok(unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), words.len() * 4) })
 }
 
 impl PlanePass {
@@ -2767,11 +2726,9 @@ impl PlanePass {
     }
 
     fn make(steps: bool, format: DXGI_FORMAT) -> windows::core::Result<PlanePipeline> {
-        use windows::core::s;
         let device = &host().ok_or_else(windows::core::Error::empty)?.device;
-        let vs = compile(PLANE_CORNERS, s!("corner"), s!("vs_5_1"))?;
-        let source = if steps { PLANE_STEPS } else { PLANE_FLOATS };
-        let ps = compile(source, s!("plane"), s!("ps_5_1"))?;
+        let vs = program("plane_corners")?;
+        let ps = program(if steps { "plane_steps" } else { "plane_floats" })?;
         let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE {
             pShaderBytecode: bytes.as_ptr().cast(),
             BytecodeLength: bytes.len(),
@@ -2921,7 +2878,7 @@ fn record_plane_pass(
                     bottom: height as i32,
                 }]);
                 list.IASetPrimitiveTopology(
-                    windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4),
+                    larp_d3d::D3D_PRIMITIVE_TOPOLOGY(4),
                 );
                 list.DrawInstanced(3, 1, 0, 0);
             }
@@ -3422,7 +3379,7 @@ struct CardWork {
     inflight: Option<CardInflight>,
 }
 
-/// What the fetch inside flights needs ([`inflight_fetch`], [`CARD_FETCH`]).
+/// What the fetch inside flights needs ([`inflight_fetch`], `card_fetch`).
 struct CardInflight {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
@@ -3502,7 +3459,7 @@ pub(crate) fn root_signature_from_params(
     // SAFETY: `desc` points at the live `params` slice and the serialized
     // blob bytes are consumed completely before `blob` is dropped.
     unsafe {
-        let mut blob: Option<windows::Win32::Graphics::Direct3D::ID3DBlob> = None;
+        let mut blob: Option<larp_d3d::ID3DBlob> = None;
         D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None)?;
         let blob = blob.ok_or_else(windows::core::Error::empty)?;
         let bytes =
@@ -3525,7 +3482,7 @@ pub(crate) fn card_compare_root_signature(
     )
 }
 
-/// [`CARD_FETCH`]'s root signature: 8 constants, the copy, the tickets'
+/// `card_fetch`'s root signature: 8 constants, the copy, the tickets'
 /// table, the slots and the compare's results.
 pub(crate) fn card_fetch_root_signature(device: &ID3D12Device) -> windows::core::Result<ID3D12RootSignature> {
     root_signature_from_params(
@@ -3561,16 +3518,11 @@ pub(crate) fn card_fetch_root_signature(device: &ID3D12Device) -> windows::core:
 /// in several threads from cancelling out in the sum.
 /// Written with structured buffers of dwords, the root signature
 /// [`card_compare_root_signature`]'s, a group's hashes summed by its first
-/// thread from shared memory, no atomics there: the author's
-/// `ByteAddressBuffer`/`Load4` form and embedded root signature are not
-/// taken by Wine's own compiler (vkd3d-shader, `D3DCOMPILER_DLL=`); under Wine
-/// Microsoft's is loaded. Whether Wine's takes the shared memory and
-/// the group barrier is not checked. A compile failure turns copies in the
-/// card's memory off (`make_card_work`).
-/// shortcut: the final mixing is not one-to-one, so a change in one thread's
-/// steps changes its hash before that mixing, not certainly after it.
-
-pub(crate) const CARD_COMPARE_WIDE: &str = include_str!("../shaders/card_compare.hlsl");
+/// thread from shared memory, no atomics there; the SPIR-V module
+/// `card_compare` (`larp_spirv`). A pipeline that fails to make turns copies
+/// in the card's memory off (`make_card_work`). A shortcut: the final mixing
+/// is not one-to-one, so a change in one thread's steps changes its hash
+/// before that mixing, not certainly after it.
 
 /// Whether the pieces a flight's compare flags come down to the PC inside
 /// the flight itself: with [`late`].
@@ -3584,7 +3536,7 @@ pub(crate) const CARD_COMPARE_WIDE: &str = include_str!("../shaders/card_compare
 /// waited 81.7 ms a frame in "title memory read" settles for that thread.
 ///
 /// So the compare's list does the fetch: right behind the
-/// compare, [`CARD_FETCH`] copies each piece it flagged into a slot of a
+/// compare, `card_fetch` copies each piece it flagged into a slot of a
 /// buffer in the PC's memory ([`CardInflight`]), so when the flight's fence
 /// is reached its bytes are there, and the landing merges them
 /// (`Shadow::card_merge_relay`) with no list, signal or wait of its own.
@@ -3608,7 +3560,7 @@ fn inflight_fetch() -> bool {
 /// flight whose flagged pieces find no free slot lands the old way.
 const INFLIGHT_FETCH_BYTES: u64 = 64 << 20;
 
-/// A slot of [`CARD_FETCH`]: a 64 KiB piece as the compare cuts it, widened
+/// A slot of `card_fetch`: a 64 KiB piece as the compare cuts it, widened
 /// to 16 bytes at both ends (one more 16-byte step where the copy does not
 /// start at a multiple of 16 in its piece).
 pub(crate) const INFLIGHT_SLOT: u64 = (64 << 10) + 16;
@@ -3625,12 +3577,12 @@ pub(crate) fn inflight_slots(bytes: u64) -> u32 {
     1u32 << (63 - wanted.leading_zeros())
 }
 
-/// [`CARD_FETCH`]'s table entry for a piece the compare did not flag.
+/// `card_fetch`'s table entry for a piece the compare did not flag.
 pub(crate) const INFLIGHT_NONE: u32 = 0xffff_ffff;
 
-/// Where piece `i` of `span` starts in its [`CARD_FETCH`] slot, as an
+/// Where piece `i` of `span` starts in its `card_fetch` slot, as an
 /// offset of the copy: the compare's lower bound of the piece, widened down
-/// to 16 bytes ([`CARD_COMPARE_WIDE`], before clamping to the declared range).
+/// to 16 bytes (`card_compare`, before clamping to the declared range).
 /// What `Shadow::card_piece` gives for the piece lies at or above it, and
 /// within [`INFLIGHT_SLOT`] of it.
 pub(crate) fn inflight_piece_from(span: &crate::shadow::CardSpan, i: u32) -> usize {
@@ -3639,7 +3591,7 @@ pub(crate) fn inflight_piece_from(span: &crate::shadow::CardSpan, i: u32) -> usi
     lo & !15
 }
 
-/// Whether the ticket `k` of [`CARD_FETCH`]'s counter gets a slot, with
+/// Whether the ticket `k` of `card_fetch`'s counter gets a slot, with
 /// every ticket below `floor` landed and `slots` slots: the slot is
 /// `k % slots`. The tickets of flights still in the air are at or above
 /// `floor` (they are taken in the order the compares run, which is the
@@ -3651,21 +3603,18 @@ pub(crate) fn inflight_gets_slot(k: u32, floor: u32, slots: u32) -> bool {
     k.wrapping_sub(floor) < slots
 }
 
-/// The fetch inside a flight ([`inflight_fetch`]), run in the compare's list
-/// right behind the compare of a declared range (a UAV barrier between):
-/// one group per piece (looping where a range has more than 65,535); where
-/// `differs` flags the piece, its first thread takes a ticket of the
-/// counter (`table`'s dword 0) and, if [`inflight_gets_slot`], the group
-/// copies the piece, cut and widened as the compare hashes it, into slot
-/// `ticket % slots` of `fetched`. Every piece's entry in `table` (dword 1 +
-/// its dword in `differs`) is written: the ticket, also one that got no
-/// slot (the landing repeats the test with the plan's `landed`), or
-/// [`INFLIGHT_NONE`].
-/// Written as [`CARD_COMPARE_WIDE`] is (structured buffers of dwords, the root
-/// signature [`card_fetch_root_signature`]'s), not as the author's
-/// `ByteAddressBuffer` form with an embedded root signature, which Wine's
-/// own compiler does not take.
-pub(crate) const CARD_FETCH: &str = include_str!("../shaders/card_fetch.hlsl");
+// The fetch inside a flight ([`inflight_fetch`]), run in the compare's list
+// right behind the compare of a declared range (a UAV barrier between):
+// one group per piece (looping where a range has more than 65,535); where
+// `differs` flags the piece, its first thread takes a ticket of the
+// counter (`table`'s dword 0) and, if [`inflight_gets_slot`], the group
+// copies the piece, cut and widened as the compare hashes it, into slot
+// `ticket % slots` of `fetched`. Every piece's entry in `table` (dword 1 +
+// its dword in `differs`) is written: the ticket, also one that got no
+// slot (the landing repeats the test with the plan's `landed`), or
+// [`INFLIGHT_NONE`].
+// Written as `card_compare` is (structured buffers of dwords, the root
+// signature [`card_fetch_root_signature`]'s).
 
 /// Since the last frame-rate line, of our own passes over copies in the
 /// card's memory: hash passes after ranges were sent up, the pieces they
@@ -3699,9 +3648,9 @@ struct CardPlan {
     /// (`QUEUE_ORDER`); else 0.
     sent_as: u64,
     /// Whether the compare's list fetches the flagged pieces itself
-    /// ([`inflight_fetch`]): every compared range has its [`CARD_FETCH`].
+    /// ([`inflight_fetch`]): every compared range has its `card_fetch`.
     inflight: bool,
-    /// The `CardInflight::landed` its [`CARD_FETCH`] was told: which of its
+    /// The `CardInflight::landed` its `card_fetch` was told: which of its
     /// tickets got a slot ([`inflight_gets_slot`]).
     inflight_landed: u32,
 }
@@ -3788,7 +3737,7 @@ struct Deferred {
     /// Host objects the list's commands name (pipelines, root signatures,
     /// descriptor heaps): the title may release its objects before it
     /// submits the list.
-    kept: Vec<windows::core::IUnknown>,
+    kept: Vec<larp_d3d::ID3D12Object>,
     /// The objects of `kept`, by interface pointer: each is kept once
     /// however often the list's commands name it.
     kept_ids: FastSet<usize>,
@@ -4179,7 +4128,7 @@ pub(crate) fn fallback_fetched_mark(inflight: bool, after: u64, landed: Option<u
     }
 }
 
-/// The landed mark of [`CARD_FETCH`]'s tickets after ticket `k` landed: one
+/// The landed mark of `card_fetch`'s tickets after ticket `k` landed: one
 /// past `k` if that is ahead of `landed`, in wrapping order (tickets in the
 /// air are always within 2^31 of the mark), else `landed`.
 pub(crate) fn inflight_raise(landed: u32, k: u32) -> u32 {
@@ -7851,41 +7800,7 @@ impl Host {
     }
 
     fn make_card_work(&self) -> windows::core::Result<CardWork> {
-        use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
-        use windows::Win32::Graphics::Direct3D::ID3DBlob;
-        let mut code: Option<ID3DBlob> = None;
-        let mut errors: Option<ID3DBlob> = None;
-        let source = CARD_COMPARE_WIDE;
-        // SAFETY: the source and names live through the call; the out
-        // pointer is ours.
-        let compiled = unsafe {
-            D3DCompile(
-                source.as_ptr().cast(),
-                source.len(),
-                windows::core::s!("card compare"),
-                None,
-                None,
-                windows::core::s!("main"),
-                windows::core::s!("cs_5_1"),
-                0,
-                0,
-                &mut code,
-                Some(&mut errors),
-            )
-        };
-        if let Err(e) = compiled {
-            if let Some(errors) = errors {
-                let text = unsafe {
-                    std::slice::from_raw_parts(
-                        errors.GetBufferPointer().cast::<u8>(),
-                        errors.GetBufferSize(),
-                    )
-                };
-                tracing::warn!("card compare: its shader did not compile: {}", String::from_utf8_lossy(text));
-            }
-            return Err(e);
-        }
-        let code = code.ok_or_else(windows::core::Error::empty)?;
+        let code = larp_d3d::program("card_compare")?;
         let list = || self.own_pair().ok_or_else(windows::core::Error::empty);
         // A megabyte of results: 262,144 pieces, 16 GB of declared ranges
         // in one submission.
@@ -7922,28 +7837,8 @@ impl Host {
     /// [`CardInflight`] for `results` bytes of the compare's results; `None`
     /// (and the old fetch) if the shader or the memory cannot be had.
     fn make_card_inflight(&self, results: u64) -> Option<CardInflight> {
-        use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
-        use windows::Win32::Graphics::Direct3D::ID3DBlob;
         let made = (|| -> windows::core::Result<CardInflight> {
-            let mut code: Option<ID3DBlob> = None;
-            // SAFETY: the source and names live through the call; the out
-            // pointer is ours.
-            unsafe {
-                D3DCompile(
-                    CARD_FETCH.as_ptr().cast(),
-                    CARD_FETCH.len(),
-                    windows::core::s!("card fetch in flight"),
-                    None,
-                    None,
-                    windows::core::s!("main"),
-                    windows::core::s!("cs_5_1"),
-                    0,
-                    0,
-                    &mut code,
-                    None,
-                )?;
-            }
-            let code = code.ok_or_else(windows::core::Error::empty)?;
+            let code = larp_d3d::program("card_fetch")?;
             let slots = inflight_slots(INFLIGHT_FETCH_BYTES);
             let (table, table_data) =
                 self.shared_buffer(Pool::ReadBack, 4 + results).ok_or_else(windows::core::Error::empty)?;
@@ -8696,7 +8591,7 @@ impl Host {
 
     /// [`Host::relay_card_back`] with [`inflight_fetch`]: the pieces these
     /// plans' compares flagged are taken from the slots their own compare
-    /// lists copied them to ([`CARD_FETCH`]) and merged, plan by plan in the
+    /// lists copied them to (`card_fetch`) and merged, plan by plan in the
     /// line's order, with no list or wait of ours. `false` (nothing merged)
     /// if any plan cannot land so; the caller then lands them all the old
     /// way, as without the switch.
@@ -11626,7 +11521,7 @@ impl HostList {
     /// recording call the buffer lives. A caller that keeps it past that
     /// takes a count of its own (`InterfaceRef::to_owned`).
     #[allow(clippy::type_complexity)]
-    pub(crate) fn scratch_view(&self, len: u64) -> Option<(windows::core::InterfaceRef<'_, ID3D12Resource>, u64, u64, *mut u8)> {
+    pub(crate) fn scratch_view(&self, len: u64) -> Option<(larp_d3d::InterfaceRef<'_, ID3D12Resource>, u64, u64, *mut u8)> {
         let (place, gpu, data) = self.scratch_at(len, true)?;
         let (buffer, offset) = place?;
         Some((buffer, offset, gpu, data))
@@ -11635,12 +11530,12 @@ impl HostList {
     /// [`Self::scratch`]; with `place`, also the buffer, lent as
     /// [`Self::scratch_view`] says, and the offset in it.
     #[allow(clippy::type_complexity)]
-    fn scratch_at(&self, len: u64, place: bool) -> Option<(Option<(windows::core::InterfaceRef<'_, ID3D12Resource>, u64)>, u64, *mut u8)> {
+    fn scratch_at(&self, len: u64, place: bool) -> Option<(Option<(larp_d3d::InterfaceRef<'_, ID3D12Resource>, u64)>, u64, *mut u8)> {
         // SAFETY: a buffer the list holds until its reset or release, which
         // a recording call that borrows the list does not see happen
         // ([`Self::scratch_view`]).
         let lent = |buffer: &ID3D12Resource| unsafe {
-            windows::core::InterfaceRef::from_raw(std::ptr::NonNull::new_unchecked(buffer.as_raw()))
+            larp_d3d::InterfaceRef::from_raw(std::ptr::NonNull::new_unchecked(buffer.as_raw()))
         };
         let host = host()?;
         let mut s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
@@ -11953,7 +11848,7 @@ impl HostList {
         // Once per list: a pipeline and its root signature are named at
         // every change of pipeline, and one hold keeps them.
         if deferred.kept_ids.insert(object.as_raw() as usize)
-            && let Ok(object) = object.cast::<windows::core::IUnknown>()
+            && let Ok(object) = object.cast::<larp_d3d::ID3D12Object>()
         {
             deferred.kept.push(object);
         }
@@ -14056,7 +13951,7 @@ pub(crate) fn shown_client_size() -> Option<[u32; 2]> {
 /// knows each monitor's DPI, whatever the process declared of itself (one
 /// that declared nothing is told 96 and a client area scaled to match).
 pub(crate) fn shown_dpi() -> Option<(u32, u32)> {
-    use windows::Win32::Foundation::RECT;
+    use larp_d3d::RECT;
     use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
     use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
     #[link(name = "user32")]
@@ -14442,8 +14337,8 @@ impl Host {
                 let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
                 if let Some(heap) = &placed_heap {
                     // Keep the NVAPI CVV heap alive at least as long as its placed buffer.
-                    const CVV_HEAP_KEY: windows::core::GUID =
-                        windows::core::GUID::from_u128(0x4f78_1c83_9b0a_4d62_a3f1_28e9_6c0d_5a11);
+                    const CVV_HEAP_KEY: larp_d3d::GUID =
+                        larp_d3d::GUID::from_u128(0x4f78_1c83_9b0a_4d62_a3f1_28e9_6c0d_5a11);
                     b.SetPrivateDataInterface(&CVV_HEAP_KEY, heap)?;
                 }
                 b.Map(0, None, Some(&mut data))
@@ -14910,7 +14805,7 @@ fn chosen_monitor() -> Option<windows::Win32::Graphics::Gdi::MONITORINFO> {
 }
 
 fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
-    use windows::Win32::Foundation::POINT;
+    use larp_d3d::POINT;
     use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint};
     const CLASS: PCWSTR = w!("larp");
     // SAFETY: registers our class once and creates a window of it.

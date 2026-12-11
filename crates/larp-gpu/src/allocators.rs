@@ -24,7 +24,7 @@ use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
-use windows::Win32::Graphics::Direct3D12::*;
+use larp_d3d::*;
 
 /// The kinds of allocator: for direct lists (both host queues run them,
 /// `crate::queues::COMPUTE_TYPE`) and for the copy queue's.
@@ -241,7 +241,7 @@ pub(crate) fn create(kind: usize, device: &ID3D12Device) -> windows::core::Resul
 
 /// A new list of `kind`, closed, on no allocator ([`open`] opens it).
 pub(crate) fn closed_list(kind: usize, device: &ID3D12Device) -> windows::core::Result<ID3D12GraphicsCommandList> {
-    use windows::core::Interface;
+    use larp_d3d::Interface;
     // SAFETY: plain object creation.
     unsafe { device.cast::<ID3D12Device4>()?.par_made(0).CreateCommandList1(0, KINDS[kind], D3D12_COMMAND_LIST_FLAG_NONE) }
 }

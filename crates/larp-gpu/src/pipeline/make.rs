@@ -1477,7 +1477,7 @@ thread_local! {
     /// This is a pipeline worker.
     static WORKER_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The worker's list for [`warm_mesh`] and its allocator's lease.
-    static WARM_LIST: std::cell::RefCell<Option<(crate::allocators::Lease, windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList)>> =
+    static WARM_LIST: std::cell::RefCell<Option<(crate::allocators::Lease, larp_d3d::ID3D12GraphicsCommandList)>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -1486,7 +1486,7 @@ static WARMED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Records a mesh dispatch with `p` into this worker's own list, which is closed and never run (`LARP_MESH_WARM`).
 fn warm_mesh(p: &HostPipeline) {
-    use windows::core::Interface;
+    use larp_d3d::Interface;
     let Some(host) = crate::host::host() else { return };
     let began = Instant::now();
     WARM_LIST.with_borrow_mut(|slot| {
@@ -1502,7 +1502,7 @@ fn warm_mesh(p: &HostPipeline) {
         unsafe {
             list.SetGraphicsRootSignature(&p.root);
             list.SetPipelineState(&p.pso);
-            if let Ok(l6) = list.cast::<windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList6>() {
+            if let Ok(l6) = list.cast::<larp_d3d::ID3D12GraphicsCommandList6>() {
                 l6.DispatchMesh(1, 1, 1);
             }
             let _ = list.Close();

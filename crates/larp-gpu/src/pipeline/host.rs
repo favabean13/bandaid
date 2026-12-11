@@ -9,10 +9,9 @@ use std::ffi::{CStr, CString};
 use std::sync::Arc;
 
 use larp_shader::emit::{ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE};
-use windows::Win32::Graphics::Direct3D::ID3DBlob;
-use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::*;
-use windows::core::PCSTR;
+use larp_d3d::ID3DBlob;
+use larp_d3d::*;
+use larp_d3d::PCSTR;
 
 use super::{Shader, Translated};
 use crate::host::host;
@@ -1143,7 +1142,7 @@ fn stream_pipeline<S>(
     name: &str,
     kind: &str,
 ) -> windows::core::Result<ID3D12PipelineState> {
-    use windows::core::Interface;
+    use larp_d3d::Interface;
     /// The stream with a cached pipeline after its subobjects
     /// (`pipeline::blobs`).
     #[repr(C)]
@@ -1190,7 +1189,7 @@ fn graphics_depth_bounds_pipeline(
     depth: D3D12_DEPTH_STENCIL_DESC1,
     name: &str,
 ) -> windows::core::Result<ID3D12PipelineState> {
-    use windows::core::Interface;
+    use larp_d3d::Interface;
     #[repr(C)]
     struct Stream {
         root: Sub<*mut std::ffi::c_void>,
@@ -1260,7 +1259,7 @@ fn mesh_pipeline(
     depth_bounds: bool,
     name: &str,
 ) -> windows::core::Result<ID3D12PipelineState> {
-    use windows::core::Interface;
+    use larp_d3d::Interface;
     #[repr(C)]
     struct Stream<D> {
         root: Sub<*mut std::ffi::c_void>,
@@ -1347,7 +1346,7 @@ fn root_signature(
         D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT
     };
     let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
-        Version: windows::Win32::Graphics::Direct3D12::D3D_ROOT_SIGNATURE_VERSION_1_1,
+        Version: larp_d3d::D3D_ROOT_SIGNATURE_VERSION_1_1,
         Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
             Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
                 NumParameters: params.len() as u32,

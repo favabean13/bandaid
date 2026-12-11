@@ -99,11 +99,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
-use windows::Win32::Graphics::Direct3D::ID3DBlob;
-use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::*;
-use windows::core::{Interface, PCSTR, s};
+use larp_d3d::*;
+use larp_d3d::Interface;
 
 use crate::askwhy::{Ask, Who};
 use crate::host::{HostList, host, transition};
@@ -960,7 +957,7 @@ static BOTTOMS: AtomicU64 = AtomicU64::new(1);
 /// level built over it holds of its memory); `None` for a top level.
 #[allow(clippy::type_complexity)]
 fn bottom(s: &Structure) -> Option<(u64, usize, usize, Option<(u64, u32, u32)>)> {
-    use windows::core::Interface;
+    use larp_d3d::Interface;
     (!s.top).then(|| {
         (
             s.gpu,
@@ -3778,35 +3775,15 @@ const TRIANGLES_ROOT: RootShape = RootShape { constants: 16, srvs: 3, uavs: 1 };
 const COPY_ROOT: RootShape = RootShape { constants: 4, srvs: 0, uavs: 1 };
 
 /// One of our passes, `source` compiled for a root signature of `shape`.
-fn pass(device: &ID3D12Device, what: &str, source: &str, shape: &RootShape) -> Option<Pass> {
-    let mut code: Option<ID3DBlob> = None;
-    let mut errors: Option<ID3DBlob> = None;
-    // SAFETY: the source and names live through the call; out pointers ours.
-    let compiled = unsafe {
-        D3DCompile(
-            source.as_ptr().cast(),
-            source.len(),
-            PCSTR::null(),
-            None,
-            None,
-            s!("main"),
-            s!("cs_5_1"),
-            0,
-            0,
-            &mut code,
-            Some(&mut errors),
-        )
+/// (`module`: the pass's `larp_spirv` module, `shaders/<module>.hlsl` compiled with the crate.)
+fn pass(device: &ID3D12Device, what: &str, module: &str, shape: &RootShape) -> Option<Pass> {
+    let code = match larp_d3d::program(module) {
+        Ok(code) => code,
+        Err(e) => {
+            tracing::warn!(what, error = %e, "host ray tracing: a pass of ours has no program");
+            return None;
+        }
     };
-    if compiled.is_err() {
-        let text = errors.map(|e| {
-            // SAFETY: the blob's own bytes.
-            let b = unsafe { std::slice::from_raw_parts(e.GetBufferPointer().cast::<u8>(), e.GetBufferSize()) };
-            String::from_utf8_lossy(b).into_owned()
-        });
-        tracing::warn!(what, errors = text.unwrap_or_default(), "host ray tracing: a pass of ours does not compile");
-        return None;
-    }
-    let code = code?;
     let mut params = vec![crate::host::root_param_constants(0, shape.constants)];
     params.extend((0..shape.srvs).map(|r| crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, r)));
     params.extend((0..shape.uavs).map(|r| crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, r)));
@@ -3845,7 +3822,7 @@ fn decoded_indices(triangles: u32) -> u64 {
 /// block's base in indices is its record's dword 0 bit 14 << 16 | dword 1 bits 15:0. A triangle
 /// past the triangle dwords is 0 0 0. `swap`: corners 0 and 2 change places (the geometry's
 /// stride bit 15).
-const DECODE: &str = include_str!("../shaders/rt_decode.hlsl");
+const DECODE: &str = "rt_decode";
 
 /// Bytes of vertex format 16's header before the vertex buffer ([`POSITIONS`]).
 const HEADER: u64 = 32;
@@ -3872,7 +3849,7 @@ fn quantised(header: &[u32; 8], d0: u32, d1: u32) -> [f64; 3] {
 /// bits 15:0 << 8 | d0 bits 7:0, c = d1 bits 31:16, as unsigned integers;
 /// p = (a, b, c) * scale + offset per component. The mode orders p's components as x, y, z:
 /// 0 (p2, p1, p0), 1 (p1, p2, p0), any other (p0, p1, p2).
-const POSITIONS: &str = include_str!("../shaders/rt_positions.hlsl");
+const POSITIONS: &str = "rt_positions";
 
 /// The title's instance descriptions (64 bytes, the bottom level's title address at +56) with
 /// that address replaced by its host structure's, found in the table of (title, host) pairs
@@ -3883,7 +3860,7 @@ const POSITIONS: &str = include_str!("../shaders/rt_positions.hlsl");
 /// Beside the table, a dword an entry (t2), the pool
 /// offset of the entry's copy or [`NONE`]; instance i's goes to dword i of the instance array
 /// (u2), [`NONE`] for an instance that names no bottom level or one with no host structure.
-const INSTANCES: &str = include_str!("../shaders/rt_instances.hlsl");
+const INSTANCES: &str = "rt_instances";
 
 /// A bottom level's copy of its triangles' positions ([`Range`]), one geometry a dispatch,
 /// from the inputs its build reads: vertices at `vbias` bytes into t0 (stride, count, the DXGI
@@ -3894,11 +3871,11 @@ const INSTANCES: &str = include_str!("../shaders/rt_instances.hlsl");
 /// fourth component not read. An index past the vertices reads the last vertex (a root view
 /// has no bounds). Thread 0 writes the geometry's dword of the header (and the first
 /// geometry's the count, the last's the total); the threads step by `threads`.
-const TRIANGLES: &str = include_str!("../shaders/rt_triangles.hlsl");
+const TRIANGLES: &str = "rt_triangles";
 
 /// A range of the pool copied to another: `quads` 16-byte units from byte `source` to byte
 /// `dest` of u0, the threads stepping by `threads`.
-const COPY: &str = include_str!("../shaders/rt_copy.hlsl");
+const COPY: &str = "rt_copy";
 
 // ---- what the report says of the structures the committed hits' samples name ----
 

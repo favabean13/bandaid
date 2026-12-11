@@ -47,7 +47,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
-use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+use larp_d3d::ID3D12Resource;
 
 use crate::host::{HostList, host};
 use crate::watch::PAGE;
@@ -57,7 +57,7 @@ pub(crate) struct Shadow {
     pub(crate) buffer: ID3D12Resource,
     /// `buffer`'s bytes and creation flags, asked of the host once
     /// ([`Shadow::host_shape`]).
-    host_shape: std::sync::OnceLock<(u64, windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAGS)>,
+    host_shape: std::sync::OnceLock<(u64, larp_d3d::D3D12_RESOURCE_FLAGS)>,
     data: *mut u8,
     gpu: u64,
     /// Where the title buffer starts and how long it is.
@@ -148,7 +148,7 @@ pub(crate) struct Shadow {
 /// and the buffers placed in it from another 64 KiB line on
 /// ([`Shadow::on_element`]).
 struct Lines {
-    heap: windows::Win32::Graphics::Direct3D12::ID3D12Heap,
+    heap: larp_d3d::ID3D12Heap,
     /// The copy's buffer's bytes; the heap has [`LEAD`] more below them.
     bytes: u64,
     /// By the heap byte it starts at: the buffer from there to the heap's
@@ -1859,7 +1859,7 @@ impl Shadow {
     /// The host buffer's bytes and its creation flags: what every buffer
     /// view made on it is bounded and typed by. Asked of the host once, a
     /// call into it otherwise at every view.
-    pub(crate) fn host_shape(&self) -> (u64, windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAGS) {
+    pub(crate) fn host_shape(&self) -> (u64, larp_d3d::D3D12_RESOURCE_FLAGS) {
         *self.host_shape.get_or_init(|| {
             // SAFETY: a live buffer.
             let d = unsafe { self.buffer.GetDesc() };

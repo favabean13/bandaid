@@ -52,9 +52,10 @@ use std::ffi::c_void;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
-use windows::core::{GUID, HRESULT, IUnknown, Interface};
+use larp_d3d::*;
+use larp_d3d::DXGI_SAMPLE_DESC;
+use larp_d3d::{GUID, IUnknown};
+use windows::core::HRESULT;
 
 /// A heap's size, and the largest buffer cut from one (larger ones are
 /// committed, as before).

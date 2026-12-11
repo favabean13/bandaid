@@ -38,11 +38,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
 use std::sync::{Mutex, OnceLock};
 
-use windows::Win32::Graphics::Direct3D12::{
-    D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC, ID3D12CommandQueue, ID3D12Device, ID3D12Resource,
-};
-use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1, IDXGIFactory2};
-use windows::core::Interface;
+use larp_d3d::{D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC, ID3D12CommandQueue, ID3D12Device, ID3D12Resource};
+use larp_d3d::{CreateDXGIFactory1, IDXGIFactory1, IDXGIFactory2};
+use larp_d3d::Interface;
 
 const INTERPOSER: &str = "sl.interposer.dll";
 /// NGX's project id: the one [`crate::dlss`] gives NGX, so that both of the
@@ -308,7 +306,7 @@ fn requirements(sl: &Sl, feature: u32) -> String {
 
 /// The adapter the host device is made on (`crate::host` chooses it: the
 /// default one, or a discrete card beside an integrated default), by its LUID.
-fn default_adapter_luid() -> Option<windows::Win32::Foundation::LUID> {
+fn default_adapter_luid() -> Option<larp_d3d::LUID> {
     crate::host::host_adapter_luid()
 }
 

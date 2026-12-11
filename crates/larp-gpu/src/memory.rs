@@ -40,7 +40,7 @@
 use std::sync::{Arc, Mutex};
 
 use larp_shader::emit::{MEMORY_FAULTS, MEMORY_PAGES};
-use windows::Win32::Graphics::Direct3D12::*;
+use larp_d3d::*;
 
 use crate::askwhy::{Ask, Who};
 use crate::descriptor::host::HostHeap;

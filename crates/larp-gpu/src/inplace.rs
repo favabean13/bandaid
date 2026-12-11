@@ -33,9 +33,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::HANDLE;
-use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
-use windows::core::Interface;
+use larp_d3d::*;
+use larp_d3d::DXGI_SAMPLE_DESC;
+use larp_d3d::Interface;
 
 /// What `LARP_INPLACE` asks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -436,7 +436,7 @@ mod tests {
     #[test]
     #[ignore = "driver test: needs the card"]
     fn driver_copies_from_a_section_in_place() {
-        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use larp_d3d::D3D_FEATURE_LEVEL_12_0;
         use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
         use windows_sys::Win32::System::Memory::{
             CreateFileMappingW, FILE_MAP_ALL_ACCESS, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, PAGE_READWRITE, SEC_COMMIT,
@@ -464,7 +464,7 @@ mod tests {
             }
 
             let mut device: Option<ID3D12Device> = None;
-            windows::Win32::Graphics::Direct3D12::D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).unwrap();
+            larp_d3d::D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).unwrap();
             let device = device.unwrap();
             let opened = std::time::Instant::now();
             let heap = open(&device, handle as usize).expect("OpenExistingHeapFromFileMapping");

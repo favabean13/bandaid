@@ -121,6 +121,20 @@ impl IDXGIFactory {
         unsafe { self.EnumAdapters(index) }
     }
 
+    /// The cards in the order Vulkan's are listed here (discrete first), as the high
+    /// performance preference orders them.
+    pub unsafe fn EnumAdapterByGpuPreference<T: Interface>(
+        &self,
+        index: u32,
+        _preference: DXGI_GPU_PREFERENCE,
+    ) -> Result<T> {
+        self.0
+            .adapters
+            .get(index as usize)
+            .ok_or_else(not_found)?
+            .cast()
+    }
+
     pub unsafe fn EnumAdapterByLuid<T: Interface>(&self, luid: LUID) -> Result<T> {
         let found = self
             .0

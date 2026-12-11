@@ -56,9 +56,8 @@
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
-use windows::Win32::Foundation::RECT;
-use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::*;
+use larp_d3d::RECT;
+use larp_d3d::*;
 
 use crate::barriers::{ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, LAYOUT_COMMON, LAYOUT_RENDER_TARGET};
 use crate::host::HostList;
@@ -175,8 +174,6 @@ pub(crate) fn on() -> bool {
     settings().on() && GIVEN_UP.get().is_none()
 }
 
-const SOURCE: &str = include_str!("../shaders/postfx.hlsl");
-
 /// The shader's constants: strength, clamp, vibrance, (pad), balance,
 /// (pad), the last pixel.
 const CONSTANTS: u32 = 10;
@@ -271,7 +268,7 @@ impl Pass {
         // the blob's bytes are used before it is dropped; plain heap
         // creation and queries.
         unsafe {
-            let mut blob: Option<windows::Win32::Graphics::Direct3D::ID3DBlob> = None;
+            let mut blob: Option<larp_d3d::ID3DBlob> = None;
             D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None)?;
             let blob = blob.ok_or_else(windows::core::Error::empty)?;
             let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
@@ -307,9 +304,8 @@ impl Pass {
     }
 
     fn make(&self, device: &ID3D12Device, format: DXGI_FORMAT) -> windows::core::Result<ID3D12PipelineState> {
-        use windows::core::s;
-        let vs = crate::host::compile(SOURCE, s!("vs"), s!("vs_5_1"))?;
-        let ps = crate::host::compile(SOURCE, s!("ps"), s!("ps_5_1"))?;
+        let vs = crate::host::program("postfx.vs")?;
+        let ps = crate::host::program("postfx.ps")?;
         let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() };
         let mut blending = D3D12_BLEND_DESC::default();
         blending.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
@@ -482,7 +478,7 @@ pub(crate) fn record(list: &HostList, target: &ID3D12Resource, view: Option<D3D1
             MaxDepth: 1.0,
         }]);
         l.RSSetScissorRects(&[RECT { left: 0, top: 0, right: width as i32, bottom: height as i32 }]);
-        l.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        l.IASetPrimitiveTopology(larp_d3d::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         l.DrawInstanced(3, 1, 0, 0);
     }
     list.keep(&copy);
@@ -627,8 +623,7 @@ mod tests {
 
     #[test]
     fn shader_compiles() {
-        use windows::core::s;
-        crate::host::compile(SOURCE, s!("vs"), s!("vs_5_1")).expect("vertex shader compiles");
-        crate::host::compile(SOURCE, s!("ps"), s!("ps_5_1")).expect("pixel shader compiles");
+        crate::host::program("postfx.vs").expect("vertex shader compiles");
+        crate::host::program("postfx.ps").expect("pixel shader compiles");
     }
 }

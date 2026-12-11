@@ -284,7 +284,7 @@ pub(crate) fn target_format(format: u32) -> u32 {
     let Some(i) = STAND_INS.iter().position(|&(f, _)| f == format) else {
         return format;
     };
-    use windows::Win32::Graphics::Direct3D12::*;
+    use larp_d3d::*;
     static REFUSED: std::sync::OnceLock<[bool; 3]> = std::sync::OnceLock::new();
     let refused = REFUSED.get_or_init(|| {
         STAND_INS.map(|(f, stand_in)| {
@@ -292,7 +292,7 @@ pub(crate) fn target_format(format: u32) -> u32 {
                 return false;
             };
             let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
-                Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(f as i32),
+                Format: larp_d3d::DXGI_FORMAT(f as i32),
                 ..Default::default()
             };
             // SAFETY: a plain query into our own structure.
@@ -371,7 +371,7 @@ pub(crate) struct Twin {
     /// that plane (8 bits a texel) and this the buffer the two are copied
     /// through: no colour format shares a family with a depth-stencil
     /// format, but the host copies between a buffer and one plane.
-    pub(crate) through: Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource>,
+    pub(crate) through: Option<larp_d3d::ID3D12Resource>,
     /// For a depth texture with a stencil plane: the twin of its depth
     /// plane, 16 bits a texel for the console's 16-bit depth-stencil
     /// formats and a 32-bit float otherwise. No host colour format holds
@@ -408,7 +408,7 @@ pub(crate) static PLANES: [std::sync::atomic::AtomicU64; 2] =
 /// The twin's texture, for the unordered access views of `this`.
 pub(crate) fn twin_resource<'a>(
     this: This,
-) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+) -> Option<&'a larp_d3d::ID3D12Resource> {
     if this.is_null() {
         return None;
     }
@@ -426,7 +426,7 @@ pub(crate) fn twin_resource<'a>(
 /// with a stencil plane, for the unordered access views of that plane.
 pub(crate) fn twin_plane_resource<'a>(
     this: This,
-) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+) -> Option<&'a larp_d3d::ID3D12Resource> {
     if this.is_null() {
         return None;
     }
@@ -452,10 +452,10 @@ pub(crate) fn twin_plane_resource<'a>(
 /// otherwise. Without a twin such views stay null.
 fn twin_texture(
     desc: &ResourceDesc,
-    depth: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    depth: &larp_d3d::ID3D12Resource,
 ) -> Option<std::sync::Arc<Twin>> {
     use std::sync::atomic::Ordering::Relaxed;
-    use windows::Win32::Graphics::Direct3D12::*;
+    use larp_d3d::*;
     const DEPTH_AND_UNORDERED: u32 = 6;
     const UNORDERED: u32 = 4;
     const UNORDERED_ACCESS: u32 = 0x8;
@@ -1117,7 +1117,7 @@ struct Resource {
 /// (console memory outlives the object; a host texture must outlive the
 /// lists that name it).
 pub(crate) struct HostTexture {
-    pub(crate) texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    pub(crate) texture: larp_d3d::ID3D12Resource,
     /// For a title texture's host copy: the layout the title's barriers in
     /// the lists submitted so far left each subresource in, as the host
     /// has it (`crate::barriers`; applied as each list is submitted,
@@ -1629,7 +1629,7 @@ pub(crate) fn host_copy_stated(resource: This) -> bool {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn host_made<'a>(
     this: This,
-) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+) -> Option<&'a larp_d3d::ID3D12Resource> {
     if this.is_null() {
         return None;
     }
@@ -1856,7 +1856,7 @@ pub(crate) static HOST_TEXTURES: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// The bytes the host allocates for a texture described by `desc`.
-fn host_bytes(desc: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC) -> u64 {
+fn host_bytes(desc: larp_d3d::D3D12_RESOURCE_DESC) -> u64 {
     let Some(host) = crate::host::host() else {
         return 0;
     };
@@ -1866,7 +1866,7 @@ fn host_bytes(desc: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC) -
 
 impl HostTexture {
     /// The host copy of a title texture, made in host layout `layout`.
-    fn new(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, layout: u32) -> HostTexture {
+    fn new(texture: larp_d3d::ID3D12Resource, layout: u32) -> HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
         // SAFETY: a plain query on a live resource.
         let desc = unsafe { texture.GetDesc() };
@@ -1891,7 +1891,7 @@ impl HostTexture {
 
     /// A texture of the layer's own that rests in legacy state `rest`
     /// ([`HostTexture::rest`]).
-    fn own(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, rest: u32) -> HostTexture {
+    fn own(texture: larp_d3d::ID3D12Resource, rest: u32) -> HostTexture {
         let mut own = HostTexture::new(texture, crate::barriers::LAYOUT_COMMON);
         own.rest = Some(rest);
         own
@@ -1901,7 +1901,7 @@ impl HostTexture {
     /// (`crate::mips`): the handle's own texture, which rests in `rest`
     /// ([`HostTexture::rest`]). Its bytes on the card are counted with the
     /// handle's texture (`crate::texevents`), not here.
-    fn at_handle(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, rest: u32) -> HostTexture {
+    fn at_handle(texture: larp_d3d::ID3D12Resource, rest: u32) -> HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
         let mut own = HostTexture::own(texture, rest);
         HOST_TEXTURES[1].fetch_sub(own.bytes, Relaxed);
@@ -2038,12 +2038,10 @@ impl Drop for HostTexture {
 /// The mips, array slices (one for a volume) and planes of host texture
 /// `texture`, of description `desc`.
 fn shape_of(
-    texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
-    desc: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
+    texture: &larp_d3d::ID3D12Resource,
+    desc: &larp_d3d::D3D12_RESOURCE_DESC,
 ) -> [u32; 3] {
-    use windows::Win32::Graphics::Direct3D12::{
-        D3D12_FEATURE_DATA_FORMAT_INFO, D3D12_FEATURE_FORMAT_INFO, D3D12_RESOURCE_DIMENSION_TEXTURE3D, ID3D12Device,
-    };
+    use larp_d3d::{D3D12_FEATURE_DATA_FORMAT_INFO, D3D12_FEATURE_FORMAT_INFO, D3D12_RESOURCE_DIMENSION_TEXTURE3D, ID3D12Device};
     let mut info = D3D12_FEATURE_DATA_FORMAT_INFO { Format: desc.Format, PlaneCount: 1 };
     let mut device: Option<ID3D12Device> = None;
     // SAFETY: plain queries: the texture's device, and a format's planes
@@ -2075,7 +2073,7 @@ pub(crate) fn placed_textures() -> u64 {
 /// not count as one asks `host_made`.
 pub(crate) fn host_resource<'a>(
     this: This,
-) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+) -> Option<&'a larp_d3d::ID3D12Resource> {
     if this.is_null() {
         return None;
     }
@@ -2193,9 +2191,9 @@ fn host_texture(
     clear: *const c_void,
     title: Option<&[u32]>,
     at: usize,
-) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Box<[u32]>)> {
+) -> Option<(larp_d3d::ID3D12Resource, Box<[u32]>)> {
     // (The description it is made with: [`host_desc`].)
-    use windows::Win32::Graphics::Direct3D12::*;
+    use larp_d3d::*;
     if desc.dimension == BUFFER {
         return None;
     }
@@ -2273,8 +2271,8 @@ fn host_texture(
     let pooled = std::cell::Cell::new(false);
     let in_pool = if at != 0 { crate::poolheap::texture(at, &plain) } else { None };
     let make = |casts: &[u32]| {
-        let formats: Vec<windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT> =
-            casts.iter().map(|&f| windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(f as i32)).collect();
+        let formats: Vec<larp_d3d::DXGI_FORMAT> =
+            casts.iter().map(|&f| larp_d3d::DXGI_FORMAT(f as i32)).collect();
         let mut texture: Option<ID3D12Resource> = None;
         if let Some((pool_heap, offset)) = &in_pool {
             let _zone = larp_tracy::zone!("host texture: CreatePlacedResource2");
@@ -2739,7 +2737,7 @@ pub(crate) extern "system" fn create_at_address(
             let d = host_desc(&desc);
             // SAFETY: the description has the host layout (as in
             // `host_texture`).
-            let plain = unsafe { std::ptr::from_ref(&d).cast::<windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC>().read() };
+            let plain = unsafe { std::ptr::from_ref(&d).cast::<larp_d3d::D3D12_RESOURCE_DESC>().read() };
             // (The title gives an object at an address no castable list.)
             let casts = if crate::formatviews::casting().is_some() {
                 crate::formatviews::casts_for(d.format, d.flags, d.sample_count, &[])
@@ -2992,7 +2990,7 @@ pub(crate) fn placed_layout(desc: &[u32; 14]) -> Option<texture::Layout> {
 /// The description [`placed_host_texture`] makes the host texture of
 /// `desc` (words) with; `None` for a buffer's. The host texture's
 /// subresources and their footprints follow from it alone.
-pub(crate) fn placed_host_desc(desc: &[u32; 14]) -> Option<windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC> {
+pub(crate) fn placed_host_desc(desc: &[u32; 14]) -> Option<larp_d3d::D3D12_RESOURCE_DESC> {
     // SAFETY: 56 bytes in the description's layout.
     let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
     if d.dimension == BUFFER {
@@ -3001,12 +2999,12 @@ pub(crate) fn placed_host_desc(desc: &[u32; 14]) -> Option<windows::Win32::Graph
     let d = host_desc(&d);
     // SAFETY: the description has the host layout (checked size, same
     // fields).
-    Some(unsafe { std::ptr::from_ref(&d).cast::<windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC>().read() })
+    Some(unsafe { std::ptr::from_ref(&d).cast::<larp_d3d::D3D12_RESOURCE_DESC>().read() })
 }
 
 /// A host texture for a texture the title placed in memory, with the
 /// resource description `desc` (words), made in the copy destination state.
-pub(crate) fn placed_host_texture(desc: &[u32; 14]) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+pub(crate) fn placed_host_texture(desc: &[u32; 14]) -> Option<larp_d3d::ID3D12Resource> {
     const COPY_DEST: u32 = 0x400;
     // SAFETY: 56 bytes in the description's layout.
     let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };

@@ -25,7 +25,7 @@
 use std::ffi::c_void;
 use std::sync::OnceLock;
 
-use windows::core::Interface;
+use larp_d3d::Interface;
 
 /// `ffxReturnCode_t` values (`FfxApiReturnCodes`).
 pub const OK: u32 = 0;
@@ -102,8 +102,8 @@ impl Resource {
 
 /// `ffxApiGetSurfaceFormatDX12`: a DXGI format as the runtime names it
 /// (0, unknown, for the ones it has none for).
-pub fn surface_format(format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT) -> u32 {
-    use windows::Win32::Graphics::Dxgi::Common::*;
+pub fn surface_format(format: larp_d3d::DXGI_FORMAT) -> u32 {
+    use larp_d3d::*;
     match format {
         DXGI_FORMAT_R32G32B32A32_TYPELESS => 1,
         DXGI_FORMAT_R32G32B32A32_UINT => 2,
@@ -151,12 +151,9 @@ pub fn surface_format(format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMA
 
 /// `ffxApiGetResourceDX12`: a texture of the host device in `state`, as a
 /// description names it.
-pub fn resource(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource, state: u32) -> Resource {
-    use windows::Win32::Graphics::Direct3D12::{
-        D3D12_RESOURCE_DIMENSION_TEXTURE1D, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
-        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-    };
-    use windows::Win32::Graphics::Dxgi::Common::*;
+pub fn resource(texture: &larp_d3d::ID3D12Resource, state: u32) -> Resource {
+    use larp_d3d::{D3D12_RESOURCE_DIMENSION_TEXTURE1D, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+    use larp_d3d::*;
     // SAFETY: a live resource.
     let desc = unsafe { texture.GetDesc() };
     /// `FfxApiResourceUsage`.

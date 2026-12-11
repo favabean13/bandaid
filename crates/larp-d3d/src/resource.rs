@@ -71,6 +71,9 @@ impl ID3D12Heap {
 pub enum Memory {
     Buffer(larp_vk::Buffer),
     Image(larp_vk::Image),
+    /// A texture in a piece of the device's pooled heaps, given back when it goes
+    /// ([`ID3D12Device::CreatePooledTexture`]).
+    Pooled(larp_vk::PlacedImage),
 }
 
 /// `ID3D12Resource`.
@@ -98,6 +101,7 @@ impl HasCommon for Resource {
         match &self.memory {
             Memory::Buffer(b) => self.device.vk.set_name(b.raw, name),
             Memory::Image(i) => self.device.vk.set_name(i.raw, name),
+            Memory::Pooled(p) => self.device.vk.set_name(p.image.raw, name),
         }
     }
 }
@@ -119,16 +123,14 @@ impl Resource {
     }
 
     pub fn texture(&self) -> Option<&dyn larp_vk::Texture> {
-        match &self.memory {
-            Memory::Buffer(_) => None,
-            Memory::Image(i) => Some(i),
-        }
+        self.image().map(|i| i as &dyn larp_vk::Texture)
     }
 
     pub fn image(&self) -> Option<&larp_vk::Image> {
         match &self.memory {
+            Memory::Buffer(_) => None,
             Memory::Image(i) => Some(i),
-            _ => None,
+            Memory::Pooled(p) => Some(&p.image),
         }
     }
 
@@ -306,6 +308,9 @@ pub(crate) enum Place<'a> {
     Committed(&'a D3D12_HEAP_PROPERTIES, D3D12_HEAP_FLAGS),
     Placed(&'a ID3D12Heap, u64),
     Reserved,
+    /// In the device's pooled heaps; with leave to make a heap for it; what was done is put in
+    /// the cell.
+    Pooled(bool, &'a std::cell::Cell<Option<larp_vk::Placement>>),
 }
 
 /// D3D12's heap type (and a custom heap's page property) as `larp-vk`'s.
@@ -414,7 +419,7 @@ pub(crate) fn make(
     let (heap, heap_properties, heap_flags) = match &place {
         Place::Committed(p, f) => (None, **p, *f),
         Place::Placed(h, _) => (Some((*h).clone()), h.0.desc.Properties, h.0.desc.Flags),
-        Place::Reserved => (
+        Place::Reserved | Place::Pooled(..) => (
             None,
             heap_properties(larp_vk::HeapKind::Default),
             D3D12_HEAP_FLAG_NONE,
@@ -426,6 +431,7 @@ pub(crate) fn make(
             Place::Committed(p, _) => larp_vk::Buffer::committed(vkd, heap_kind(p), size),
             Place::Placed(h, offset) => larp_vk::Buffer::placed(&h.0.vk, offset, size),
             Place::Reserved => larp_vk::Buffer::reserved(vkd, size),
+            Place::Pooled(..) => return Err(invalid("a pooled buffer (pools hold textures)")),
         }
         .map_err(vk)?;
         desc.Alignment = desc.Alignment.max(65536);
@@ -435,9 +441,15 @@ pub(crate) fn make(
         if desc.MipLevels == 0 {
             desc.MipLevels = image.mips as u16;
         }
-        let i = match place {
-            Place::Committed(..) => larp_vk::Image::committed(vkd, image),
-            Place::Placed(h, offset) => larp_vk::Image::placed(&h.0.vk, offset, image),
+        let memory = match place {
+            Place::Committed(..) => larp_vk::Image::committed(vkd, image).map(Memory::Image),
+            Place::Placed(h, offset) => {
+                larp_vk::Image::placed(&h.0.vk, offset, image).map(Memory::Image)
+            }
+            Place::Pooled(grow, done) => device.textures().texture(image, grow).map(|(p, how)| {
+                done.set(Some(how));
+                Memory::Pooled(p)
+            }),
             Place::Reserved => {
                 return Err(invalid(
                     "reserved textures are not made (only reserved buffers)",
@@ -448,7 +460,7 @@ pub(crate) fn make(
         if desc.Alignment == 0 {
             desc.Alignment = 65536;
         }
-        Memory::Image(i)
+        memory
     };
     let address = match &memory {
         Memory::Buffer(b) => b.address,

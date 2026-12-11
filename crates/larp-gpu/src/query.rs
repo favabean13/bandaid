@@ -225,8 +225,8 @@ struct Queries {
 }
 
 struct Chunk {
-    heap: windows::Win32::Graphics::Direct3D12::ID3D12QueryHeap,
-    back: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    heap: larp_d3d::ID3D12QueryHeap,
+    back: larp_d3d::ID3D12Resource,
     data: *const u64,
 }
 
@@ -287,7 +287,7 @@ impl Queries {
         // SAFETY: an open list; our heap, the slot begun on it.
         unsafe {
             list.list
-                .EndQuery(&chunk.heap, windows::Win32::Graphics::Direct3D12::D3D12_QUERY_TYPE_OCCLUSION, slot % CHUNK)
+                .EndQuery(&chunk.heap, larp_d3d::D3D12_QUERY_TYPE_OCCLUSION, slot % CHUNK)
         };
         for q in &mut self.open {
             q.segments += 1;
@@ -323,7 +323,7 @@ impl Queries {
         // is active on it.
         unsafe {
             list.list
-                .BeginQuery(&chunk.heap, windows::Win32::Graphics::Direct3D12::D3D12_QUERY_TYPE_OCCLUSION, slot % CHUNK)
+                .BeginQuery(&chunk.heap, larp_d3d::D3D12_QUERY_TYPE_OCCLUSION, slot % CHUNK)
         };
         self.segment = Some(slot);
     }
@@ -359,8 +359,8 @@ fn finish(list: &crate::host::HostList, q: &Open) {
 
 /// A chunk of host slots: an occlusion heap and a mapped read-back buffer.
 fn chunk() -> Option<Chunk> {
-    use windows::Win32::Graphics::Direct3D12::*;
-    use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+    use larp_d3d::*;
+    use larp_d3d::DXGI_SAMPLE_DESC;
     let device = &crate::host::host()?.device;
     let mut heap: Option<ID3D12QueryHeap> = None;
     let mut back: Option<ID3D12Resource> = None;
@@ -549,7 +549,7 @@ pub(crate) fn take_over(list: &crate::host::HostList, open: Vec<Open>) {
 /// Before `list` closes: its open segment ends, queries still open get the
 /// old answer, and the counts are resolved into the chunks' buffers.
 pub(crate) fn close(list: &crate::host::HostList) {
-    use windows::Win32::Graphics::Direct3D12::D3D12_QUERY_TYPE_OCCLUSION;
+    use larp_d3d::D3D12_QUERY_TYPE_OCCLUSION;
     let mut q = list.queries().state();
     if q.used == 0 && q.open.is_empty() {
         return;

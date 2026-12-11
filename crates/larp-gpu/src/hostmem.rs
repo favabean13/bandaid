@@ -48,8 +48,9 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Graphics::Direct3D12::*;
-use windows::core::{GUID, HRESULT, IUnknown, Interface};
+use larp_d3d::*;
+use larp_d3d::{GUID, IUnknown, Interface};
+use windows::core::HRESULT;
 
 /// What memory is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -223,7 +224,9 @@ pub(crate) fn piece_back(pool: Pool, place: Place, bytes: u64) {
 }
 
 /// Counts `bytes` at `place` into `pool` until the host destroys `object`.
-fn tag(object: &ID3D12Object, pool: Pool, place: Place, bytes: u64) {
+fn tag(object: &impl Interface, pool: Pool, place: Place, bytes: u64) {
+    // Every object of the facade is an `ID3D12Object`.
+    let Ok(object) = object.cast::<ID3D12Object>() else { return };
     let tag = Box::into_raw(Box::new(Tag { methods: &METHODS, refs: AtomicU32::new(1), pool, place, bytes }));
     // SAFETY: a COM object of ours, its first field its method table; the
     // `IUnknown` made here owns the reference it was made with.
