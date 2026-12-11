@@ -28,9 +28,10 @@ mod descriptor;
 mod device;
 mod error;
 mod fence;
-pub mod host;
 pub mod format;
+pub mod host;
 mod indirect;
+mod latency;
 mod link;
 mod list;
 mod marks;
@@ -58,6 +59,7 @@ pub use device::{
 pub use error::{Error, Result};
 pub use fence::Fence;
 pub use indirect::Indirect;
+pub use latency::{LatencyMarker, LowLatency};
 pub use list::{Barrier, Footprint, List, State, Viewport};
 pub use memory::{Buffer, Heap, HeapKind, Image, ImageDesc, Texture};
 pub use pipeline::{

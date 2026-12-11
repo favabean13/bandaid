@@ -70,6 +70,9 @@ pub struct Caps {
     pub color_spaces: bool,
     /// `VK_EXT_hdr_metadata`: a swap chain's HDR10 mastering metadata.
     pub hdr_metadata: bool,
+    /// `VK_NV_low_latency2` with `VK_KHR_present_id`: Reflex's sleep and markers on swap chains
+    /// (`crate::latency`).
+    pub low_latency: bool,
     /// The smallest and largest subgroups the device runs (`VK_EXT_subgroup_size_control`).
     pub subgroup_sizes: (u32, u32),
     /// The stages whose programs may ask for a subgroup size.
@@ -293,6 +296,7 @@ struct Features {
     maintenance5: vk::PhysicalDeviceMaintenance5FeaturesKHR<'static>,
     border: vk::PhysicalDeviceCustomBorderColorFeaturesEXT<'static>,
     fault: vk::PhysicalDeviceFaultFeaturesEXT<'static>,
+    present_id: vk::PhysicalDevicePresentIdFeaturesKHR<'static>,
 }
 
 /// The optional extensions, each with what else it needs.
@@ -312,6 +316,8 @@ struct Optional {
     maintenance5: bool,
     swapchain: bool,
     hdr_metadata: bool,
+    /// `VK_NV_low_latency2` and the `VK_KHR_present_id` it needs.
+    low_latency: bool,
     /// (enabled with breadcrumbs alone)
     marker: bool,
     fault: bool,
@@ -337,6 +343,7 @@ impl Optional {
             maintenance5: has(ash::khr::maintenance5::NAME),
             swapchain: has(ash::khr::swapchain::NAME),
             hdr_metadata: has(ash::ext::hdr_metadata::NAME),
+            low_latency: has(ash::nv::low_latency2::NAME) && has(ash::khr::present_id::NAME),
             marker: has(ash::amd::buffer_marker::NAME),
             fault: has(ash::ext::device_fault::NAME),
             memory_budget: has(ash::ext::memory_budget::NAME),
@@ -388,6 +395,10 @@ impl Optional {
             self.swapchain && self.hdr_metadata,
             &[ash::ext::hdr_metadata::NAME],
         );
+        add(
+            self.swapchain && self.low_latency,
+            &[ash::nv::low_latency2::NAME, ash::khr::present_id::NAME],
+        );
         v
     }
 }
@@ -411,6 +422,7 @@ fn query(instance: &ash::Instance, pd: vk::PhysicalDevice, opt: &Optional) -> Fe
     let mut maintenance5 = vk::PhysicalDeviceMaintenance5FeaturesKHR::default();
     let mut border = vk::PhysicalDeviceCustomBorderColorFeaturesEXT::default();
     let mut fault = vk::PhysicalDeviceFaultFeaturesEXT::default();
+    let mut present_id = vk::PhysicalDevicePresentIdFeaturesKHR::default();
     {
         let mut f2 = vk::PhysicalDeviceFeatures2::default()
             .push_next(&mut v11)
@@ -448,6 +460,9 @@ fn query(instance: &ash::Instance, pd: vk::PhysicalDevice, opt: &Optional) -> Fe
         if opt.fault {
             f2 = f2.push_next(&mut fault);
         }
+        if opt.swapchain && opt.low_latency {
+            f2 = f2.push_next(&mut present_id);
+        }
         unsafe { instance.get_physical_device_features2(pd, &mut f2) };
         f.core = f2.features;
     }
@@ -472,6 +487,7 @@ fn query(instance: &ash::Instance, pd: vk::PhysicalDevice, opt: &Optional) -> Fe
     f.maintenance5 = unlinked(maintenance5, |t| t.p_next = null);
     f.border = unlinked(border, |t| t.p_next = null);
     f.fault = unlinked(fault, |t| t.p_next = null);
+    f.present_id = unlinked(present_id, |t| t.p_next = null);
     f
 }
 
@@ -947,6 +963,9 @@ impl Device {
                 swapchain: opt.swapchain,
                 color_spaces: false,
                 hdr_metadata: opt.swapchain && opt.hdr_metadata,
+                low_latency: opt.swapchain
+                    && opt.low_latency
+                    && f.present_id.present_id == vk::TRUE,
                 subgroup_sizes: (size.min_subgroup_size, size.max_subgroup_size),
                 subgroup_size_stages: size.required_subgroup_size_stages,
                 vertex_subgroups: sub.supported_stages.contains(vk::ShaderStageFlags::VERTEX),
@@ -1021,6 +1040,7 @@ impl Device {
         let (mut bary, mut interlock) = (f.bary, f.interlock);
         let (mut depth_clip, mut divisor) = (f.depth_clip, f.divisor);
         let (mut maintenance5, mut border, mut fault) = (f.maintenance5, f.border, f.fault);
+        let mut present_id = f.present_id;
         // (the vendor's binary dump is for its own tools)
         fault.device_fault_vendor_binary = vk::FALSE;
         // (border colors captured for replay are for capture tools)
@@ -1070,6 +1090,9 @@ impl Device {
         }
         if opt.fault {
             f2 = f2.push_next(&mut fault);
+        }
+        if opt.swapchain && opt.low_latency {
+            f2 = f2.push_next(&mut present_id);
         }
         let info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queue_infos)

@@ -12,6 +12,8 @@
 //!   `HDR10_ST2084_EXT`'s color space, `SetHDRMetaData` [`Swapchain::set_hdr_metadata`].
 //! - The frame latency waitable object is [`Swapchain::wait_frames`]: the presents in the air
 //!   are counted on a timeline of the swap chain's own.
+//! - Reflex's low latency mode, its sleep and its markers are the swap chain's
+//!   (`crate::latency`); [`Swapchain::present_frame`] gives a present its frame's number.
 //! - Unlike DXGI's, the buffers have the window's size where the system says so (Windows,
 //!   X11): a picture of another size is drawn to [`Swapchain::extent`], scaled.
 
@@ -23,6 +25,7 @@ use ash::vk;
 use crate::device::{Device, Queue, QueueKind};
 use crate::error::{Error, Result, vk_err};
 use crate::fence::Fence;
+use crate::latency::Latency;
 use crate::list::{Barrier, List, State};
 use crate::memory::{ImageDesc, Texture};
 
@@ -114,11 +117,13 @@ impl Texture for BackBuffer {
 }
 
 pub struct Swapchain {
-    device: Arc<Device>,
+    pub(crate) device: Arc<Device>,
     surface: Arc<Surface>,
     loader: ash::khr::swapchain::Device,
     hdr: Option<ash::ext::hdr_metadata::Device>,
-    raw: vk::SwapchainKHR,
+    pub(crate) raw: vk::SwapchainKHR,
+    /// Reflex's low latency mode (`crate::latency`).
+    pub(crate) latency: Latency,
     /// What was asked, and what was made of it (format, extent, HDR as the surface has them).
     asked: SwapchainDesc,
     made: SwapchainDesc,
@@ -166,6 +171,7 @@ impl Swapchain {
                 .hdr_metadata
                 .then(|| ash::ext::hdr_metadata::Device::new(&device.instance, &device.raw)),
             raw: vk::SwapchainKHR::null(),
+            latency: Latency::new(device),
             asked: desc,
             made: desc,
             images: Vec::new(),
@@ -294,6 +300,12 @@ impl Swapchain {
             .present_mode(mode)
             .clipped(true)
             .old_swapchain(self.raw);
+        let mut latency = vk::SwapchainLatencyCreateInfoNV::default().latency_mode_enable(true);
+        let info = if self.latency.on_device() {
+            info.push_next(&mut latency)
+        } else {
+            info
+        };
         let info = if caps
             .supported_transforms
             .contains(vk::SurfaceTransformFlagsKHR::IDENTITY)
@@ -306,6 +318,7 @@ impl Swapchain {
             .map_err(vk_err("vkCreateSwapchainKHR"))?;
         self.retire();
         self.raw = raw;
+        self.latency.remade(raw)?;
         let images = unsafe { self.loader.get_swapchain_images(raw) }
             .map_err(vk_err("vkGetSwapchainImagesKHR"))?;
         let desc_of = ImageDesc {
@@ -445,6 +458,19 @@ impl Swapchain {
         lists: &[vk::CommandBuffer],
         signals: &[(&Fence, u64)],
     ) -> Result<bool> {
+        self.present_frame(lists, signals, 0)
+    }
+
+    /// [`Swapchain::present`] of frame `frame`, the number Reflex's markers name it by
+    /// ([`Swapchain::latency_marker`]): the present and its submission carry it where the
+    /// device has the low latency mode. Numbers must grow; 0, or one not past the last, is none.
+    pub fn present_frame(
+        &mut self,
+        lists: &[vk::CommandBuffer],
+        signals: &[(&Fence, u64)],
+        frame: u64,
+    ) -> Result<bool> {
+        let id = self.latency.present_id(frame);
         let Some((index, slot)) = self.current.take() else {
             return Err(Error::Other("a present without a back buffer".into()));
         };
@@ -478,10 +504,15 @@ impl Swapchain {
             .iter()
             .map(|&c| vk::CommandBufferSubmitInfo::default().command_buffer(c))
             .collect();
-        let submit = vk::SubmitInfo2::default()
+        let mut submitted_id =
+            vk::LatencySubmissionPresentIdNV::default().present_id(id.unwrap_or(0));
+        let mut submit = vk::SubmitInfo2::default()
             .wait_semaphore_infos(&waits)
             .command_buffer_infos(&list_infos)
             .signal_semaphore_infos(&signal_infos);
+        if id.is_some() {
+            submit = submit.push_next(&mut submitted_id);
+        }
         let queue = d.queue(QueueKind::Graphics);
         let _held = queue.lock.lock().unwrap_or_else(|e| e.into_inner());
         unsafe { d.raw.queue_submit2(queue.raw, &[submit], vk::Fence::null()) }
@@ -489,10 +520,15 @@ impl Swapchain {
         let swapchains = [self.raw];
         let indices = [index];
         let waits = [self.rendered[index as usize]];
-        let info = vk::PresentInfoKHR::default()
+        let ids = [id.unwrap_or(0)];
+        let mut present_id = vk::PresentIdKHR::default().present_ids(&ids);
+        let mut info = vk::PresentInfoKHR::default()
             .wait_semaphores(&waits)
             .swapchains(&swapchains)
             .image_indices(&indices);
+        if id.is_some() {
+            info = info.push_next(&mut present_id);
+        }
         match unsafe { self.loader.queue_present(queue.raw, &info) } {
             Ok(false) => Ok(true),
             // suboptimal: shown, but made again would fit better

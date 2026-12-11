@@ -7,8 +7,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use larp_vk::{
-    Barrier, Buffer, DeviceOptions, Fence, Footprint, HeapKind, ImageView, List, QueueKind, State,
-    Surface, Swapchain, SwapchainDesc, Texture, ViewUse, vk,
+    Barrier, Buffer, DeviceOptions, Fence, Footprint, HeapKind, ImageView, LatencyMarker, List,
+    LowLatency, QueueKind, State, Surface, Swapchain, SwapchainDesc, Texture, ViewUse, vk,
 };
 
 #[test]
@@ -140,5 +140,79 @@ fn frames_are_cleared_read_and_presented_across_a_resize() {
         max_frame_average_light_level: 400,
     });
     drop(hdr);
+    common::no_validation_errors(&d);
+}
+
+/// Reflex's calls on a swap chain: the sleep, the markers and presents carrying their frame's
+/// number. Where the device has no `VK_NV_low_latency2` each is nothing, and frames are shown
+/// as before.
+#[test]
+fn low_latency_frames_sleep_mark_and_present() {
+    let Some(d) = common::device_with(DeviceOptions::headless()) else {
+        return;
+    };
+    let surface = Arc::new(Surface::headless(&d).unwrap());
+    let mut chain = Swapchain::new(
+        &d,
+        &surface,
+        SwapchainDesc {
+            width: 32,
+            height: 32,
+            format: vk::Format::B8G8R8A8_UNORM,
+            buffers: 2,
+            tearing: false,
+            hdr10: false,
+        },
+    )
+    .unwrap();
+    let has = d.caps.low_latency;
+    eprintln!("low latency: {has}");
+    assert_eq!(chain.has_low_latency(), has);
+    let mode = LowLatency {
+        on: true,
+        boost: true,
+        minimum_interval_us: 0,
+    };
+    assert_eq!(chain.set_low_latency(mode).unwrap(), has);
+    assert_eq!(chain.low_latency().on, has);
+    let done = Fence::new(&d, 0).unwrap();
+    let mut lists: Vec<List> = Vec::new();
+    // (frame 2 twice: the second present carries no number)
+    for (n, frame) in [1u64, 2, 2, 5].into_iter().enumerate() {
+        let slept = chain.latency_sleep(Some(Duration::from_secs(5))).unwrap();
+        assert_eq!(slept, has);
+        chain.latency_marker(frame, LatencyMarker::SimulationStart);
+        chain.latency_marker(frame, LatencyMarker::InputSample);
+        chain.latency_marker(frame, LatencyMarker::SimulationEnd);
+        chain.latency_marker(frame, LatencyMarker::SubmitStart);
+        let (_, back) = chain.back_buffer().unwrap().expect("fits the surface");
+        let mut list = List::new(&d, QueueKind::Graphics).unwrap();
+        list.begin().unwrap();
+        list.barrier(&[Barrier::Image {
+            image: back,
+            before: State::Present,
+            after: State::Present,
+            mips: None,
+            layers: None,
+        }]);
+        list.end().unwrap();
+        chain.latency_marker(frame, LatencyMarker::SubmitEnd);
+        chain.latency_marker(frame, LatencyMarker::PresentStart);
+        let value = n as u64 + 1;
+        assert!(
+            chain
+                .present_frame(&[list.raw], &[(&done, value)], frame)
+                .unwrap()
+        );
+        chain.latency_marker(frame, LatencyMarker::PresentEnd);
+        assert!(done.wait(value, Some(Duration::from_secs(30))).unwrap());
+        lists.push(list);
+    }
+    // The mode outlives a resize.
+    chain.resize(16, 16, vk::Format::B8G8R8A8_UNORM).unwrap();
+    assert_eq!(chain.low_latency().on, has);
+    assert_eq!(chain.set_low_latency(LowLatency::default()).unwrap(), has);
+    assert!(!chain.latency_sleep(None).unwrap());
+    drop(chain);
     common::no_validation_errors(&d);
 }

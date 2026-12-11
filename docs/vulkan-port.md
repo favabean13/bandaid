@@ -58,7 +58,7 @@ lacks some of it (64-bit image atomics) and would need fallbacks.
 | `ResourceBarrier` with resource states (70 call sites) | `vkCmdPipelineBarrier2`; image layouts tracked per subresource by the layer (D3D12 states carry no layout) |
 | `OMSetRenderTargets`, clears | dynamic rendering (`vkCmdBeginRendering`), `vkCmdClearAttachments` / `vkCmdClearColorImage` |
 | graphics and mesh pipeline states | pipelines with the D3D12-shaped state dynamic (extended dynamic state 3), formats from the PSO description; `VkPipelineCache` beside the translation cache |
-| `ExecuteIndirect` with command signatures | `vkCmdDrawIndirectCount`, `vkCmdDispatchIndirect`, `vkCmdDrawMeshTasksIndirectCountEXT`; a signature that changes root constants per draw: `VK_EXT_device_generated_commands`, else a compute pass that expands it |
+| `ExecuteIndirect` with command signatures | `vkCmdDrawIndirectCount`, `vkCmdDispatchIndirect`, `vkCmdDrawMeshTasksIndirectCountEXT`. Every signature the layer makes has one argument and no root arguments (`draw.rs`'s `host_signature`), so none changes root constants per draw and nothing needs `VK_EXT_device_generated_commands` |
 | query heaps, `ResolveQueryData` | query pools, `vkCmdCopyQueryPoolResults` |
 | `WriteBufferImmediate` | `vkCmdUpdateBuffer` / `vkCmdFillBuffer` (ordered by a barrier), `VK_AMD_buffer_marker` where present |
 | `BuildRaytracingAccelerationStructure` | `vkCmdBuildAccelerationStructuresKHR` (the layer already builds the host structures from the title's: `rt.rs`, `bvh.rs`) |
@@ -245,5 +245,13 @@ GPU). From milestone 3 on, each needs Windows, a GPU and the game to check.
     images are refused. *Checked:* the card copies out what the CPU wrote and fills bytes the CPU
     then reads where they lie, with nothing copied in between. A buffer made without the import's
     handle type is caught by validation.
+  - Reflex (`reflex.rs`) through `VK_NV_low_latency2` with `VK_KHR_present_id`, which is the
+    swap chain's on Vulkan: `Swapchain::set_low_latency` (`NvAPI_D3D_SetSleepMode`, kept across
+    a resize), `latency_sleep` (`NvAPI_D3D_Sleep`: the driver signals a timeline the call waits
+    on), `latency_marker` (`NvAPI_D3D_SetLatencyMarker`), and `present_frame`, whose present and
+    submission carry the frame's number. Where the device has no such extension each does
+    nothing, as where NVAPI is missing. *Checked:* the path without the extension on lavapipe
+    (frames shown, no sleep, markers ignored, no validation errors). The path with it needs an
+    NVIDIA card.
   - Next: `larp-gpu` on it, which needs Windows and the game to check.
 - [ ] 6-8.
