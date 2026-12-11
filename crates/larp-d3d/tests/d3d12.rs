@@ -1,0 +1,543 @@
+//! The D3D12 facade end to end on the system's Vulkan (lavapipe in CI). Compute: a device, buffers on
+//! the three heap types, a root signature serialized and made again, a compute pipeline, a
+//! list that copies, binds root constants, root views and a descriptor table and dispatches,
+//! a queue and a fence.
+
+use std::ffi::c_void;
+use std::mem::ManuallyDrop;
+
+use larp_d3d::*;
+
+const N: u32 = 256;
+
+/// The device, validated; `None` where the system has no Vulkan.
+fn device() -> Option<ID3D12Device> {
+    unsafe {
+        let mut debug: Option<ID3D12Debug> = None;
+        D3D12GetDebugInterface(&mut debug).unwrap();
+        debug.unwrap().EnableDebugLayer();
+        let mut device: Option<ID3D12Device> = None;
+        match D3D12CreateDevice(None::<&IDXGIAdapter>, D3D_FEATURE_LEVEL_12_0, &mut device) {
+            Ok(()) => device,
+            Err(e) => {
+                eprintln!("skipped: {e}");
+                None
+            }
+        }
+    }
+}
+
+fn buffer(device: &ID3D12Device, heap: D3D12_HEAP_TYPE, bytes: u64, uav: bool) -> ID3D12Resource {
+    let props = D3D12_HEAP_PROPERTIES {
+        Type: heap,
+        ..Default::default()
+    };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: bytes,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: if uav {
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+        } else {
+            D3D12_RESOURCE_FLAG_NONE
+        },
+        ..Default::default()
+    };
+    let mut out: Option<ID3D12Resource> = None;
+    unsafe {
+        device
+            .CreateCommittedResource(
+                &props,
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut out,
+            )
+            .unwrap()
+    };
+    out.unwrap()
+}
+
+fn mapped(r: &ID3D12Resource) -> *mut u32 {
+    let mut p: *mut c_void = std::ptr::null_mut();
+    unsafe { r.Map(0, None, Some(&mut p)).unwrap() };
+    p.cast()
+}
+
+/// Root parameters: 0 one constant at b0, 1 a root SRV at t0, 2 a root UAV at u0, 3 a table of
+/// one UAV at u1.
+fn root_signature(device: &ID3D12Device) -> ID3D12RootSignature {
+    let range = D3D12_DESCRIPTOR_RANGE {
+        RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+        NumDescriptors: 1,
+        BaseShaderRegister: 1,
+        RegisterSpace: 0,
+        OffsetInDescriptorsFromTableStart: 0,
+    };
+    let params = [
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                Constants: D3D12_ROOT_CONSTANTS {
+                    ShaderRegister: 0,
+                    RegisterSpace: 0,
+                    Num32BitValues: 1,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                Descriptor: D3D12_ROOT_DESCRIPTOR {
+                    ShaderRegister: 0,
+                    RegisterSpace: 0,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                Descriptor: D3D12_ROOT_DESCRIPTOR {
+                    ShaderRegister: 0,
+                    RegisterSpace: 0,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
+                    NumDescriptorRanges: 1,
+                    pDescriptorRanges: &range,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+    ];
+    let desc = D3D12_ROOT_SIGNATURE_DESC {
+        NumParameters: params.len() as u32,
+        pParameters: params.as_ptr(),
+        ..Default::default()
+    };
+    let mut blob: Option<ID3DBlob> = None;
+    unsafe {
+        D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None).unwrap();
+        let blob = blob.unwrap();
+        let bytes =
+            std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+        device.CreateRootSignature(0, bytes).unwrap()
+    }
+}
+
+#[test]
+fn compute_through_d3d12() {
+    let Some(device) = device() else { return };
+    let bytes = u64::from(N) * 4;
+    let upload = buffer(&device, D3D12_HEAP_TYPE_UPLOAD, bytes, false);
+    let src = buffer(&device, D3D12_HEAP_TYPE_DEFAULT, bytes, false);
+    let dst = buffer(&device, D3D12_HEAP_TYPE_DEFAULT, bytes, true);
+    let table = buffer(&device, D3D12_HEAP_TYPE_DEFAULT, bytes, true);
+    let readback = buffer(&device, D3D12_HEAP_TYPE_READBACK, bytes * 2, false);
+    let words = unsafe { std::slice::from_raw_parts_mut(mapped(&upload), N as usize) };
+    for (i, w) in words.iter_mut().enumerate() {
+        *w = i as u32 * 3;
+    }
+
+    let root = root_signature(&device);
+    let code = include_bytes!("shaders/scale.cs.spv");
+    let pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+        pRootSignature: ManuallyDrop::new(Some(root.clone())),
+        CS: D3D12_SHADER_BYTECODE {
+            pShaderBytecode: code.as_ptr().cast(),
+            BytecodeLength: code.len(),
+        },
+        ..Default::default()
+    };
+    let pso: ID3D12PipelineState = unsafe { device.CreateComputePipelineState(&pso_desc) }.unwrap();
+    drop(ManuallyDrop::into_inner(pso_desc.pRootSignature));
+
+    // The table's UAV, in a shader-visible heap.
+    let heap: ID3D12DescriptorHeap = unsafe {
+        device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            NumDescriptors: 4,
+            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            NodeMask: 0,
+        })
+    }
+    .unwrap();
+    let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: DXGI_FORMAT_R32_TYPELESS,
+        ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+            Buffer: D3D12_BUFFER_UAV {
+                FirstElement: 0,
+                NumElements: N,
+                Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                ..Default::default()
+            },
+        },
+    };
+    let increment =
+        unsafe { device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) }
+            as usize;
+    let mut cpu = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
+    cpu.ptr += increment; // slot 1: the table starts there
+    unsafe { device.CreateUnorderedAccessView(&table, None::<&ID3D12Resource>, Some(&uav), cpu) };
+    let mut gpu = unsafe { heap.GetGPUDescriptorHandleForHeapStart() };
+    gpu.ptr += increment as u64;
+
+    let queue: ID3D12CommandQueue = unsafe {
+        device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+            Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+            ..Default::default()
+        })
+    }
+    .unwrap();
+    let allocator: ID3D12CommandAllocator =
+        unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }.unwrap();
+    let list: ID3D12GraphicsCommandList =
+        unsafe { device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, &pso) }
+            .unwrap();
+    let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+
+    let uav_barrier = |r: &ID3D12Resource| D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                pResource: ManuallyDrop::new(Some(r.clone())),
+            }),
+        },
+    };
+    let transition = |r: &ID3D12Resource, before, after| D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Transition: ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                pResource: ManuallyDrop::new(Some(r.clone())),
+                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                StateBefore: before,
+                StateAfter: after,
+            }),
+        },
+    };
+
+    unsafe {
+        list.CopyBufferRegion(&src, 0, &upload, 0, bytes);
+        list.ResourceBarrier(&[transition(
+            &src,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+        )]);
+        list.SetDescriptorHeaps(&[Some(heap.clone())]);
+        list.SetComputeRootSignature(&root);
+        list.SetComputeRoot32BitConstant(0, 7, 0);
+        list.SetComputeRootShaderResourceView(1, src.GetGPUVirtualAddress());
+        list.SetComputeRootUnorderedAccessView(2, dst.GetGPUVirtualAddress());
+        list.SetComputeRootDescriptorTable(3, gpu);
+        list.Dispatch(N / 64, 1, 1);
+        list.ResourceBarrier(&[
+            uav_barrier(&dst),
+            transition(
+                &dst,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            ),
+            transition(
+                &table,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            ),
+        ]);
+        list.CopyBufferRegion(&readback, 0, &dst, 0, bytes);
+        list.CopyBufferRegion(&readback, bytes, &table, 0, bytes);
+        list.Close().unwrap();
+        queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+        queue.Signal(&fence, 1).unwrap();
+        fence.SetEventOnCompletion(1, HANDLE::default()).unwrap();
+        assert_eq!(fence.GetCompletedValue(), 1);
+    }
+
+    let out = unsafe { std::slice::from_raw_parts(mapped(&readback), 2 * N as usize) };
+    for i in 0..N as usize {
+        assert_eq!(out[i], i as u32 * 3 * 2 + 7, "dst[{i}]");
+        assert_eq!(out[N as usize + i], i as u32 + 7, "table[{i}]");
+    }
+    assert_eq!(unsafe { device.GetDeviceRemovedReason() }, Ok(()));
+    assert_eq!(
+        device.vk().validation_errors(),
+        0,
+        "validation errors (printed above)"
+    );
+}
+
+/// A root signature of four constants at b0, for the pixel stage, with an input layout.
+fn pixel_constants(device: &ID3D12Device) -> ID3D12RootSignature {
+    let params = [D3D12_ROOT_PARAMETER {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+        Anonymous: D3D12_ROOT_PARAMETER_0 {
+            Constants: D3D12_ROOT_CONSTANTS {
+                ShaderRegister: 0,
+                RegisterSpace: 0,
+                Num32BitValues: 4,
+            },
+        },
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+    }];
+    let desc = D3D12_ROOT_SIGNATURE_DESC {
+        NumParameters: 1,
+        pParameters: params.as_ptr(),
+        Flags: D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT,
+        ..Default::default()
+    };
+    let mut blob: Option<ID3DBlob> = None;
+    unsafe {
+        D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None).unwrap();
+        let blob = blob.unwrap();
+        let bytes =
+            std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+        device.CreateRootSignature(0, bytes).unwrap()
+    }
+}
+
+/// A 16 by 16 target cleared to blue, its left half drawn orange by two triangles from a vertex
+/// buffer, read back through a placed footprint.
+#[test]
+fn draw_through_d3d12() {
+    const SIZE: u32 = 16;
+    const PITCH: u32 = 256;
+    let Some(device) = device() else { return };
+    let root = pixel_constants(&device);
+    let (vs, ps) = (
+        include_bytes!("shaders/flat.vs.spv"),
+        include_bytes!("shaders/flat.ps.spv"),
+    );
+    let elements = [D3D12_INPUT_ELEMENT_DESC {
+        SemanticName: PCSTR::from_raw(c"POSITION".as_ptr().cast()),
+        SemanticIndex: 0,
+        Format: DXGI_FORMAT_R32G32_FLOAT,
+        InputSlot: 0,
+        AlignedByteOffset: 0,
+        InputSlotClass: D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,
+        InstanceDataStepRate: 0,
+    }];
+    let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+        pRootSignature: ManuallyDrop::new(Some(root.clone())),
+        VS: D3D12_SHADER_BYTECODE {
+            pShaderBytecode: vs.as_ptr().cast(),
+            BytecodeLength: vs.len(),
+        },
+        PS: D3D12_SHADER_BYTECODE {
+            pShaderBytecode: ps.as_ptr().cast(),
+            BytecodeLength: ps.len(),
+        },
+        SampleMask: u32::MAX,
+        InputLayout: D3D12_INPUT_LAYOUT_DESC {
+            pInputElementDescs: elements.as_ptr(),
+            NumElements: 1,
+        },
+        PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+        NumRenderTargets: 1,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        ..Default::default()
+    };
+    desc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+    desc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    desc.RasterizerState.DepthClipEnable = BOOL(1);
+    let blend = &mut desc.BlendState.RenderTarget[0];
+    blend.SrcBlend = D3D12_BLEND_ONE;
+    blend.DestBlend = D3D12_BLEND_ZERO;
+    blend.BlendOp = D3D12_BLEND_OP_ADD;
+    blend.SrcBlendAlpha = D3D12_BLEND_ONE;
+    blend.DestBlendAlpha = D3D12_BLEND_ZERO;
+    blend.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+    blend.RenderTargetWriteMask = 0xf;
+    let pso: ID3D12PipelineState = unsafe { device.CreateGraphicsPipelineState(&desc) }.unwrap();
+    drop(ManuallyDrop::into_inner(desc.pRootSignature));
+
+    let target: ID3D12Resource = {
+        let props = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: u64::from(SIZE),
+            Height: SIZE,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..Default::default()
+        };
+        let mut out = None;
+        unsafe {
+            device
+                .CreateCommittedResource(
+                    &props,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    None,
+                    &mut out,
+                )
+                .unwrap()
+        };
+        out.unwrap()
+    };
+    let rtvs: ID3D12DescriptorHeap = unsafe {
+        device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+            NumDescriptors: 1,
+            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+            NodeMask: 0,
+        })
+    }
+    .unwrap();
+    let rtv = unsafe { rtvs.GetCPUDescriptorHandleForHeapStart() };
+    unsafe { device.CreateRenderTargetView(&target, None, rtv) };
+
+    // Two triangles over the left half (x from -1 to 0).
+    let quad: [[f32; 2]; 6] = [
+        [-1.0, -1.0],
+        [0.0, -1.0],
+        [-1.0, 1.0],
+        [0.0, -1.0],
+        [0.0, 1.0],
+        [-1.0, 1.0],
+    ];
+    let vertices = buffer(
+        &device,
+        D3D12_HEAP_TYPE_UPLOAD,
+        size_of_val(&quad) as u64,
+        false,
+    );
+    unsafe { std::ptr::copy_nonoverlapping(quad.as_ptr().cast::<u32>(), mapped(&vertices), 12) };
+    let readback = buffer(
+        &device,
+        D3D12_HEAP_TYPE_READBACK,
+        u64::from(PITCH * SIZE),
+        false,
+    );
+
+    let queue: ID3D12CommandQueue = unsafe {
+        device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+            Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+            ..Default::default()
+        })
+    }
+    .unwrap();
+    let allocator: ID3D12CommandAllocator =
+        unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }.unwrap();
+    let list: ID3D12GraphicsCommandList =
+        unsafe { device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, &pso) }
+            .unwrap();
+    let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+    let orange = [1.0f32, 0.5, 0.0, 1.0];
+    unsafe {
+        list.ClearRenderTargetView(rtv, &[0.0, 0.0, 1.0, 1.0], None);
+        list.OMSetRenderTargets(1, Some(&rtv), false, None);
+        list.SetGraphicsRootSignature(&root);
+        list.SetGraphicsRoot32BitConstants(0, 4, orange.as_ptr().cast(), 0);
+        list.RSSetViewports(&[D3D12_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: SIZE as f32,
+            Height: SIZE as f32,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        }]);
+        list.RSSetScissorRects(&[RECT {
+            left: 0,
+            top: 0,
+            right: SIZE as i32,
+            bottom: SIZE as i32,
+        }]);
+        list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        list.IASetVertexBuffers(
+            0,
+            Some(&[D3D12_VERTEX_BUFFER_VIEW {
+                BufferLocation: vertices.GetGPUVirtualAddress(),
+                SizeInBytes: size_of_val(&quad) as u32,
+                StrideInBytes: 8,
+            }]),
+        );
+        list.DrawInstanced(6, 1, 0, 0);
+        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                Transition: ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                    pResource: ManuallyDrop::new(Some(target.clone())),
+                    Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    StateBefore: D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    StateAfter: D3D12_RESOURCE_STATE_COPY_SOURCE,
+                }),
+            },
+        }]);
+        let to = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: ManuallyDrop::new(Some(readback.clone())),
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: 0,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                        Width: SIZE,
+                        Height: SIZE,
+                        Depth: 1,
+                        RowPitch: PITCH,
+                    },
+                },
+            },
+        };
+        let from = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: ManuallyDrop::new(Some(target.clone())),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                SubresourceIndex: 0,
+            },
+        };
+        list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+        drop(ManuallyDrop::into_inner(to.pResource));
+        drop(ManuallyDrop::into_inner(from.pResource));
+        list.Close().unwrap();
+        queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+        queue.Signal(&fence, 1).unwrap();
+        fence.SetEventOnCompletion(1, HANDLE::default()).unwrap();
+    }
+    let texels =
+        unsafe { std::slice::from_raw_parts(mapped(&readback), (PITCH * SIZE / 4) as usize) };
+    let at = |x: u32, y: u32| texels[(y * PITCH / 4 + x) as usize];
+    // RGBA bytes, little-endian: orange 255,128,0,255 and blue 0,0,255,255.
+    let (orange, blue) = (0xff00_80ffu32, 0xffff_0000u32);
+    for y in [0, SIZE / 2, SIZE - 1] {
+        assert_eq!(at(1, y), orange, "left at row {y}");
+        assert_eq!(at(SIZE - 2, y), blue, "right at row {y}");
+    }
+    assert_eq!(
+        device.vk().validation_errors(),
+        0,
+        "validation errors (printed above)"
+    );
+}

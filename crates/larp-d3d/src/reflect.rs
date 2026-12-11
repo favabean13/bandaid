@@ -139,7 +139,7 @@ pub(crate) fn bound(words: &[u32]) -> Option<Vec<Bound>> {
             OP_VARIABLE => {
                 let class = arg(2);
                 if matches!(class, SC_UNIFORM_CONSTANT | SC_UNIFORM | SC_STORAGE_BUFFER) {
-                    vars.push((arg(1), arg(0), class));
+                    vars.push((arg(0), arg(1), class));
                 }
             }
             OP_DECORATE => match arg(1) {
@@ -366,4 +366,25 @@ pub(crate) fn wave_size(words: &[u32]) -> Option<u32> {
         at += count;
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A compute program's bindings: the user data, two root views and a table's UAV.
+    #[test]
+    fn bindings_of_a_program() {
+        let w = words(include_bytes!("../tests/shaders/scale.cs.spv")).unwrap();
+        let b = bound(&w).unwrap();
+        let at: Vec<(u32, u32)> = b.iter().map(|b| (b.set, b.binding)).collect();
+        assert_eq!(at, [(0, 0), (1, 256), (1, 512), (1, 513)], "{b:?}");
+        assert!(
+            b[1..]
+                .iter()
+                .all(|b| b.ty == vk::DescriptorType::STORAGE_BUFFER)
+        );
+        assert_eq!(b[0].ty, vk::DescriptorType::UNIFORM_BUFFER);
+        assert_eq!(b[0].bytes, 4);
+    }
 }
