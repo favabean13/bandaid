@@ -20,6 +20,7 @@
 //! Nothing here is Windows-only (window surfaces come from `raw-window-handle`), so the crate builds and its tests run
 //! on any system with a Vulkan driver (a software one does: Mesa's lavapipe).
 
+mod alloc;
 mod breadcrumbs;
 pub mod d3d12;
 mod descriptor;
@@ -40,10 +41,13 @@ mod swapchain;
 mod ui;
 mod view;
 
+pub use alloc::{HeapBytes, How, PlacedImage, Placement, SMALL_MOST, TextureHeaps};
 pub use ash::vk;
 pub use breadcrumbs::Breadcrumbs;
 pub use descriptor::{DescriptorHeaps, View};
-pub use device::{Caps, Device, DeviceOptions, Handles, Queue, QueueKind, SpareQueues};
+pub use device::{
+    Caps, Device, DeviceOptions, Handles, MemoryBudget, Queue, QueueKind, SpareQueues,
+};
 pub use error::{Error, Result};
 pub use fence::Fence;
 pub use indirect::Indirect;

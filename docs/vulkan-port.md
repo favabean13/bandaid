@@ -207,5 +207,18 @@ GPU). From milestone 3 on, each needs Windows, a GPU and the game to check.
     - Streamline exists for Windows only. Elsewhere frame generation is NGX's, which is already
       the default.
     - DittoSR is dropped (no Vulkan runtime).
+  - the memory allocator: `TextureHeaps` replaces D3D12 Memory Allocator under `texheap.rs`,
+    in Rust and with the shim's rules (`d3d12ma/shim.cpp`). Heaps are of one size, in two pools
+    (textures of 128 KiB or less apart from the rest). A heap is made with the budget's leave,
+    and past it only where no heap has room, which the result says. A texture larger than a heap
+    gets one of its own. A piece goes back when its texture drops, and the counts match
+    `larp_d3d12ma_bytes` and `_blocks`. Within a pool the piece is the best fit at the alignment
+    the driver gives, and freed ranges join. An empty heap goes back while its pool keeps another
+    empty one. `Device::memory_budget` (`VK_EXT_memory_budget`) stands in for DXGI's
+    `QueryVideoMemoryInfo` in `cardmem.rs`. *Checked:* the bookkeeping by unit tests, including
+    2,000 random textures taken and given back; pools, counts and the past-target path on a
+    device; three textures in one heap keeping their own texels through copies; the budget on
+    lavapipe. The layer's buffer heaps (`heaps.rs`) are its own code over placed buffers, which
+    `larp-vk` has.
   - Next: `larp-gpu` on it, which needs Windows and the game to check.
 - [ ] 6-8.

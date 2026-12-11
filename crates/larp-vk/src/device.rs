@@ -52,6 +52,9 @@ pub struct Caps {
     pub device_fault: bool,
     /// 16-bit floats in programs.
     pub float16: bool,
+    /// `VK_EXT_memory_budget`: the system's budget of memory for the process
+    /// ([`Device::memory_budget`]).
+    pub memory_budget: bool,
     /// `VK_KHR_swapchain` (only with `VK_KHR_surface` among the surface extensions).
     pub swapchain: bool,
     /// `VK_EXT_swapchain_colorspace`: swap chains in HDR10's color space (and others than
@@ -105,6 +108,16 @@ pub struct SpareQueues {
     pub graphics: u32,
     /// Of the compute-only family, else of the graphics one.
     pub compute: u32,
+}
+
+/// The memory the system lets the process use, and what it uses ([`Device::memory_budget`]),
+/// in bytes: `(budget, usage)`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MemoryBudget {
+    /// The card's own memory (D3D12's local segment group).
+    pub local: (u64, u64),
+    /// The PC's memory the card reads (the non-local group).
+    pub shared: (u64, u64),
 }
 
 /// What a vendor's library is given of the device to work on it (NGX's, AMD's FidelityFX's
@@ -292,6 +305,7 @@ struct Optional {
     /// (enabled with breadcrumbs alone)
     marker: bool,
     fault: bool,
+    memory_budget: bool,
 }
 
 impl Optional {
@@ -315,6 +329,7 @@ impl Optional {
             hdr_metadata: has(ash::ext::hdr_metadata::NAME),
             marker: has(ash::amd::buffer_marker::NAME),
             fault: has(ash::ext::device_fault::NAME),
+            memory_budget: has(ash::ext::memory_budget::NAME),
         }
     }
 
@@ -358,6 +373,7 @@ impl Optional {
         add(self.swapchain, &[ash::khr::swapchain::NAME]);
         add(self.marker, &[ash::amd::buffer_marker::NAME]);
         add(self.fault, &[ash::ext::device_fault::NAME]);
+        add(self.memory_budget, &[ash::ext::memory_budget::NAME]);
         add(
             self.swapchain && self.hdr_metadata,
             &[ash::ext::hdr_metadata::NAME],
@@ -897,6 +913,7 @@ impl Device {
                 breadcrumbs,
                 buffer_marker: opt.marker,
                 device_fault: opt.fault && f.fault.device_fault == vk::TRUE,
+                memory_budget: opt.memory_budget,
                 float16: f.v12.shader_float16 == vk::TRUE,
                 swapchain: opt.swapchain,
                 color_spaces: false,
@@ -1084,6 +1101,37 @@ impl Device {
     /// The device's extensions, as enabled.
     pub fn device_extensions(&self) -> &[CString] {
         &self.device_extensions
+    }
+
+    /// The system's budget of memory for the process and its use now, as DXGI's
+    /// `QueryVideoMemoryInfo` gives them: for the card's own memory (the device-local heaps), and
+    /// for the PC's memory the card reads (the others). None without `VK_EXT_memory_budget`.
+    pub fn memory_budget(&self) -> Option<MemoryBudget> {
+        if !self.caps.memory_budget {
+            return None;
+        }
+        let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut p2 = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
+        unsafe {
+            self.instance
+                .get_physical_device_memory_properties2(self.physical, &mut p2)
+        };
+        let heaps = p2.memory_properties.memory_heap_count as usize;
+        let flags: Vec<_> = p2.memory_properties.memory_heaps[..heaps]
+            .iter()
+            .map(|h| h.flags)
+            .collect();
+        let mut b = MemoryBudget::default();
+        for (i, f) in flags.iter().enumerate() {
+            let group = if f.contains(vk::MemoryHeapFlags::DEVICE_LOCAL) {
+                &mut b.local
+            } else {
+                &mut b.shared
+            };
+            group.0 += budget.heap_budget[i];
+            group.1 += budget.heap_usage[i];
+        }
+        Some(b)
     }
 
     /// The handles a vendor's library is initialized with.
