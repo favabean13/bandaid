@@ -89,7 +89,6 @@ use std::time::{Duration, Instant};
 use larp_d3d::{D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_FENCE_FLAG_NONE, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATES, ID3D12CommandAllocator, ID3D12Fence, ID3D12GraphicsCommandList, ID3D12Resource};
 use larp_d3d::{DXGI_FORMAT, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC};
 use larp_d3d::IDXGISwapChain3;
-use larp_d3d::Interface;
 
 use crate::dlss::{Map, Params, succeeded};
 use crate::host::{Host, HostList, transition};
@@ -1885,7 +1884,6 @@ pub(crate) fn present(
     let mut made = None;
     // Why the generation failed, if it did.
     let mut failure: Option<String> = None;
-    let swap_chain = p.swap_chain.as_raw();
     let frame_ms = p.step.as_secs_f32() * 1000.0;
     // The colour without the interface is only wanted where the interface is no
     // plane of the present ([`crate::hudless`]).
@@ -1974,7 +1972,6 @@ pub(crate) fn present(
                         });
                         let [right, up, forward, position] = view.axes();
                         let frame = crate::fsrfg::Frame {
-                            swap_chain,
                             depth: &inputs.copies.depth,
                             vectors: &inputs.copies.vectors,
                             picture: bare.unwrap_or(&pictures.kept),

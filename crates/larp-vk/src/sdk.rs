@@ -201,6 +201,15 @@ pub mod ffx {
         pub next: *mut Header,
     }
 
+    impl Header {
+        pub const fn new(kind: u64) -> Self {
+            Self {
+                kind,
+                next: std::ptr::null_mut(),
+            }
+        }
+    }
+
     /// `ffxCreateBackendVKDesc`: chained to an effect's creation, the device it runs on.
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -248,6 +257,24 @@ pub mod ffx {
         pub state: u32,
     }
 
+    impl Resource {
+        /// None named.
+        pub const NONE: Resource = Resource {
+            resource: std::ptr::null_mut(),
+            description: ResourceDescription {
+                kind: 0,
+                format: 0,
+                width: 0,
+                height: 0,
+                depth: 0,
+                mip_count: 0,
+                flags: 0,
+                usage: 0,
+            },
+            state: 0,
+        };
+    }
+
     /// `FfxApiResourceState`.
     pub const STATE_COMMON: u32 = 1 << 0;
     pub const STATE_UNORDERED_ACCESS: u32 = 1 << 1;
@@ -266,6 +293,45 @@ pub mod ffx {
     pub const USAGE_DEPTH_TARGET: u32 = 1 << 2;
     pub const USAGE_ARRAY_VIEW: u32 = 1 << 4;
     pub const USAGE_STENCIL_TARGET: u32 = 1 << 5;
+
+    /// The layout the runtime's Vulkan backend takes an image named in `state` (one of the
+    /// runtime's) to be in, and leaves it in (`getVKImageLayoutFromResourceState`): hand the
+    /// image over in it ([`List::hand_over`]).
+    pub fn layout(state: u32) -> vk::ImageLayout {
+        use vk::ImageLayout as L;
+        if state & (STATE_COMPUTE_READ | STATE_PIXEL_READ) != 0 {
+            L::SHADER_READ_ONLY_OPTIMAL
+        } else if state & STATE_COPY_SRC != 0 {
+            L::TRANSFER_SRC_OPTIMAL
+        } else if state & STATE_COPY_DEST != 0 {
+            L::TRANSFER_DST_OPTIMAL
+        } else if state & STATE_RENDER_TARGET != 0 {
+            L::COLOR_ATTACHMENT_OPTIMAL
+        } else if state & STATE_PRESENT != 0 {
+            L::PRESENT_SRC_KHR
+        } else {
+            L::GENERAL
+        }
+    }
+
+    /// This crate's state for an image the runtime names in `state` (one of the runtime's).
+    pub fn crate_state(state: u32) -> State {
+        if state & STATE_UNORDERED_ACCESS != 0 {
+            State::UnorderedAccess
+        } else if state & (STATE_COMPUTE_READ | STATE_PIXEL_READ) != 0 {
+            State::ShaderResource
+        } else if state & STATE_COPY_SRC != 0 {
+            State::CopySource
+        } else if state & STATE_COPY_DEST != 0 {
+            State::CopyDest
+        } else if state & STATE_RENDER_TARGET != 0 {
+            State::RenderTarget
+        } else if state & STATE_INDIRECT_ARGUMENT != 0 {
+            State::IndirectArgument
+        } else {
+            State::Common
+        }
+    }
 
     /// The runtime's state for an image of this crate's in `state`: the one whose layout is the
     /// image's. None where it has none: hand the image over in [`State::Common`] then (images

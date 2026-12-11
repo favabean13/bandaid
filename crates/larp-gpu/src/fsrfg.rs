@@ -39,7 +39,6 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use larp_d3d::{ID3D12GraphicsCommandList, ID3D12Resource};
 use larp_d3d::{DXGI_FORMAT, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT};
-use larp_d3d::Interface;
 
 use crate::ffx::{self, Header, OK, Resource};
 
@@ -231,8 +230,6 @@ impl Drop for Context {
 
 /// What one generation is given.
 pub(crate) struct Frame<'a> {
-    /// The swap chain the pictures are shown on.
-    pub swap_chain: *mut c_void,
     /// Our copies of the frame's depth and motion vectors, in the state of
     /// a shader's read outside the pixel stage.
     pub depth: &'a ID3D12Resource,
@@ -317,7 +314,9 @@ impl Context {
         let mut handle = self.handle;
         let configure = Configure {
             header: Header::new(ffx::CONFIGURE_FRAMEGENERATION),
-            swap_chain: f.swap_chain,
+            // No replacement swap chain is made, and none is told of the context
+            // (`NO_SWAP_CHAIN`): none named.
+            swap_chain: std::ptr::null_mut(),
             present_callback: std::ptr::null(),
             present_callback_context: std::ptr::null_mut(),
             generation_callback: std::ptr::null(),
@@ -336,7 +335,7 @@ impl Context {
         if result != OK {
             return Err(format!("configuring returned FidelityFX {result}"));
         }
-        let prepare = Prepare {
+        let mut prepare = Prepare {
             header: Header::new(match self.library {
                 ffx::Library::Amd => ffx::DISPATCH_FRAMEGENERATION_PREPARE_V2,
                 // The first preparation's fields: the start of this one
@@ -345,7 +344,7 @@ impl Context {
             }),
             frame,
             flags: NO_SWAP_CHAIN,
-            list: list.as_raw(),
+            list: std::ptr::null_mut(),
             render: f.render,
             jitter: f.jitter,
             vectors_scale: f.vectors_scale.map(|v| if v == 0.0 { 1.0 } else { v }),
@@ -363,17 +362,21 @@ impl Context {
             right: f.right,
             forward: f.forward,
         };
-        // SAFETY: as above; an open list of ours and live textures.
-        let result = unsafe { (api.dispatch)(&mut handle, &prepare.header) };
+        let images = [(f.depth, ffx::STATE_COMPUTE_READ), (f.vectors, ffx::STATE_COMPUTE_READ)];
+        let result = ffx::record(list, "FidelityFX: frame generation prepared", &images, |commands| {
+            prepare.list = commands;
+            // SAFETY: as above; an open list of ours and live textures.
+            unsafe { (api.dispatch)(&mut handle, &prepare.header) }
+        });
         if result != OK {
             return Err(format!("the preparation returned FidelityFX {result}"));
         }
         let mut outputs = [Resource::NONE; 4];
         outputs[0] = ffx::resource(f.output, ffx::STATE_UNORDERED_ACCESS);
         let (transfer, luminance) = transfer_and_luminance(f.format, crate::hdr::hdr_active());
-        let generate = Generate {
+        let mut generate = Generate {
             header: Header::new(ffx::DISPATCH_FRAMEGENERATION),
-            list: list.as_raw(),
+            list: std::ptr::null_mut(),
             picture: ffx::resource(f.picture, ffx::STATE_COMPUTE_READ),
             outputs,
             count: 1,
@@ -384,8 +387,14 @@ impl Context {
             rect,
             frame,
         };
-        // SAFETY: as above.
-        let result = unsafe { (api.dispatch)(&mut handle, &generate.header) };
+        let mut images = vec![(f.picture, ffx::STATE_COMPUTE_READ), (f.output, ffx::STATE_UNORDERED_ACCESS)];
+        // The configuration's picture without the interface is read here.
+        images.extend(f.hudless.map(|t| (t, ffx::STATE_COMPUTE_READ)));
+        let result = ffx::record(list, "FidelityFX: a frame generated", &images, |commands| {
+            generate.list = commands;
+            // SAFETY: as above.
+            unsafe { (api.dispatch)(&mut handle, &generate.header) }
+        });
         if result != OK {
             return Err(format!("the generation returned FidelityFX {result}"));
         }

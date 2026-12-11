@@ -31,7 +31,6 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use larp_d3d::Interface;
 
 use crate::ffx::{self, Header};
 use crate::object::This;
@@ -430,11 +429,14 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         if missing.is_empty() {
             let mut d = title;
             d.header.next = std::ptr::null_mut();
-            d.command_list = list.list.as_raw();
+            let mut images = Vec::with_capacity(7);
             for (i, resource) in d.resources.iter_mut().enumerate() {
                 let stated = if moved.iter().any(|m| m.0 == i) { needs(i) } else { title.resources[i].state };
                 *resource = match host[i] {
-                    Some(h) => ffx::resource(h, stated),
+                    Some(h) => {
+                        images.push((h, stated));
+                        ffx::resource(h, stated)
+                    }
                     None => ffx::Resource::NONE,
                 };
             }
@@ -445,9 +447,12 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 d.pre_exposure = pre;
             }
             let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
-            // SAFETY: the runtime's context, an open host list and live
-            // host resources.
-            result = Some(unsafe { (api.dispatch)(&mut *context, &d.header) });
+            result = Some(ffx::record(&list.list, "FidelityFX: upscaled", &images, |commands| {
+                d.command_list = commands;
+                // SAFETY: the runtime's context, an open host list and live
+                // host resources.
+                unsafe { (api.dispatch)(&mut *context, &d.header) }
+            }));
         } else {
             SKIPPED.fetch_add(1, Relaxed);
             static SAID: AtomicBool = AtomicBool::new(false);

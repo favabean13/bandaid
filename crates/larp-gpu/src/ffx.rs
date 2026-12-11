@@ -1,31 +1,34 @@
-//! AMD's FidelityFX runtime on the host: the loader
-//! `amd_fidelityfx_loader_dx12.dll` and the effect libraries beside it
-//! (`amd_fidelityfx_upscaler_dx12.dll`, `amd_fidelityfx_framegeneration_dx12.dll`),
-//! from the folder `LARP_FSR_PATH` names. FSR upscaling ([`crate::dlss`])
+//! AMD's FidelityFX runtime on the host, its Vulkan build: `amd_fidelityfx_vk.dll` (or
+//! `amd_fidelityfx_loader_vk.dll` with the effect libraries beside it), from the folder
+//! `LARP_FSR_PATH` names. FSR upscaling ([`crate::dlss`])
 //! and FSR frame generation ([`crate::dlssfg`]) call it through [`api`].
 //!
 //! The runtime is loaded and called by function pointer, not linked:
 //! nothing of AMD's is part of this program. Its API is the public one of
-//! the SDK's headers (`ffx_api.h`, `dx12/ffx_api_dx12.h`, `ffx_upscale.h`,
+//! the SDK's headers (`ffx_api.h`, `vk/ffx_api_vk.h`, `ffx_upscale.h`,
 //! `ffx_framegeneration.h`): five calls taking chains of descriptions, each
-//! headed by its type and the next in the chain. The loader picks, for each
-//! effect, the newest version the device has (FSR 4 on the AMD cards that
-//! have it, else FSR 3.1); [`prepare`] says which versions it offers.
+//! headed by its type and the next in the chain. The runtime picks, for each
+//! effect, the newest version it has for the device; [`prepare`] says which
+//! versions it offers. Its calls record into a list's command buffer
+//! ([`record`]), with the images they name handed over in the layouts its
+//! Vulkan backend takes them in.
 //!
 //! A second runtime of the same API is DittoSR ([`Library::Ditto`]): one
-//! DLL, `amd_fidelityfx_dx12.dll` of its build, from the folder
+//! DLL, `amd_fidelityfx_vk.dll` of its build, from the folder
 //! `LARP_DITTOSR_PATH` names, else `dittosr\` beside `larp.exe`. It answers
 //! the upscaler itself and, with `frame_gen=1` in the `dittosr.ini` beside
 //! it, frame generation with a context of its own (prepare and dispatch
 //! alone, as [`crate::fsrfg`] drives it). Without AMD's DLL beside it (as
-//! `amd_fidelityfx_dx12.orig.dll`) it is DittoSR alone. Its menu and its
+//! `amd_fidelityfx_vk.orig.dll`) it is DittoSR alone. Its menu and its
 //! keys are left off in that ini (`menu_key=0`: no hook of the swap chain or
 //! the queues; `reload_key=0`, `toggle_key=0`: F9 and F10 are the layer's).
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
 
-use larp_d3d::Interface;
+use larp_d3d::{ID3D12GraphicsCommandList, ID3D12Resource};
+use larp_vk::sdk::ffx as vk_ffx;
+pub use larp_vk::sdk::ffx::{BackendVk, Header, Resource};
 
 /// `ffxReturnCode_t` values (`FfxApiReturnCodes`).
 pub const OK: u32 = 0;
@@ -33,12 +36,11 @@ pub const ERROR: u32 = 1;
 pub const UNKNOWN_DESCTYPE: u32 = 2;
 pub const PARAMETER: u32 = 6;
 
-/// Description types (`ffx_api.h`, `ffx_api_dx12.h`, `ffx_upscale.h`,
+/// Description types (`ffx_api.h`, `ffx_upscale.h`,
 /// `ffx_framegeneration.h`).
 pub const QUERY_GET_VERSIONS: u64 = 4;
 pub const OVERRIDE_VERSION: u64 = 5;
 pub const QUERY_GET_PROVIDER_VERSION: u64 = 6;
-pub const CREATE_BACKEND_DX12: u64 = 0x0000_0002;
 pub const CREATE_UPSCALE: u64 = 0x0001_0000;
 pub const DISPATCH_UPSCALE: u64 = 0x0001_0001;
 pub const QUERY_UPSCALE_JITTER_PHASE_COUNT: u64 = 0x0001_0004;
@@ -56,9 +58,7 @@ pub const CREATE_FRAMEGENERATION_VERSION: u64 = 0x0002_000E;
 
 /// `FfxApiResourceState`: the state a resource named in a description is
 /// in, and is left in, around the call that records with it.
-pub const STATE_UNORDERED_ACCESS: u32 = 1 << 1;
-pub const STATE_COMPUTE_READ: u32 = 1 << 2;
-pub const STATE_PIXEL_COMPUTE_READ: u32 = (1 << 3) | (1 << 2);
+pub use larp_vk::sdk::ffx::{STATE_COMPUTE_READ, STATE_UNORDERED_ACCESS};
 
 /// `ffxOverrideVersion`: the provider a context is made with, by its id
 /// (`QUERY_GET_VERSIONS`' answer), in place of the newest.
@@ -68,40 +68,8 @@ pub struct OverrideVersion {
     pub version_id: u64,
 }
 
-/// `FfxApiResourceDescription`.
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-pub struct ResourceDescription {
-    pub kind: u32,
-    pub format: u32,
-    pub width: u32,
-    pub height: u32,
-    pub depth: u32,
-    pub mip_count: u32,
-    pub flags: u32,
-    pub usage: u32,
-}
-
-/// `FfxApiResource`: a resource named in a description.
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-pub struct Resource {
-    pub resource: *mut c_void,
-    pub description: ResourceDescription,
-    pub state: u32,
-}
-
-impl Resource {
-    /// None named.
-    pub const NONE: Resource = Resource {
-        resource: std::ptr::null_mut(),
-        description: ResourceDescription { kind: 0, format: 0, width: 0, height: 0, depth: 0, mip_count: 0, flags: 0, usage: 0 },
-        state: 0,
-    };
-}
-
-/// `ffxApiGetSurfaceFormatDX12`: a DXGI format as the runtime names it
-/// (0, unknown, for the ones it has none for).
+/// A DXGI format as the runtime names it (`FfxApiSurfaceFormat`, whichever its backend; 0,
+/// unknown, for the ones it has none for).
 pub fn surface_format(format: larp_d3d::DXGI_FORMAT) -> u32 {
     use larp_d3d::*;
     match format {
@@ -149,71 +117,37 @@ pub fn surface_format(format: larp_d3d::DXGI_FORMAT) -> u32 {
     }
 }
 
-/// `ffxApiGetResourceDX12`: a texture of the host device in `state`, as a
-/// description names it.
-pub fn resource(texture: &larp_d3d::ID3D12Resource, state: u32) -> Resource {
-    use larp_d3d::{D3D12_RESOURCE_DIMENSION_TEXTURE1D, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
-    use larp_d3d::*;
-    // SAFETY: a live resource.
-    let desc = unsafe { texture.GetDesc() };
-    /// `FfxApiResourceUsage`.
-    const DEPTH_TARGET: u32 = 1 << 2;
-    const STENCIL_TARGET: u32 = 1 << 5;
-    const UAV: u32 = 1 << 1;
-    let mut usage = match desc.Format {
-        DXGI_FORMAT_D16_UNORM | DXGI_FORMAT_D32_FLOAT => DEPTH_TARGET,
-        DXGI_FORMAT_D24_UNORM_S8_UINT | DXGI_FORMAT_D32_FLOAT_S8X24_UINT => DEPTH_TARGET | STENCIL_TARGET,
-        _ => 0,
-    };
-    if desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) {
-        usage |= UAV;
-    }
-    // `FfxApiResourceType` (`ffxApiGetResourceDX12`): buffer 0, 1D 1, 2D 2,
-    // cube 3 (a 2D texture of six layers), 3D 4.
-    let kind = match (desc.Dimension, desc.DepthOrArraySize) {
-        (D3D12_RESOURCE_DIMENSION_TEXTURE1D, _) => 1,
-        (D3D12_RESOURCE_DIMENSION_TEXTURE2D, 6) => 3,
-        (D3D12_RESOURCE_DIMENSION_TEXTURE2D, _) => 2,
-        (D3D12_RESOURCE_DIMENSION_TEXTURE3D, _) => 4,
-        _ => 0,
-    };
-    Resource {
-        resource: texture.as_raw(),
-        description: ResourceDescription {
-            kind,
-            format: surface_format(desc.Format),
-            width: desc.Width as u32,
-            height: desc.Height,
-            depth: u32::from(desc.DepthOrArraySize),
-            mip_count: u32::from(desc.MipLevels),
-            flags: 0,
-            usage,
-        },
-        state,
-    }
+/// `ffxApiGetResourceVK`: a texture of the host device in `state`, as a description names it
+/// (none for a buffer).
+pub fn resource(texture: &ID3D12Resource, state: u32) -> Resource {
+    texture.vk_texture().map_or(Resource::NONE, |t| vk_ffx::image(t, state))
 }
 
-/// `ffxApiHeader`: every description starts with one.
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-pub struct Header {
-    pub kind: u64,
-    pub next: *mut Header,
-}
-
-impl Header {
-    pub const fn new(kind: u64) -> Self {
-        Self { kind, next: std::ptr::null_mut() }
-    }
-}
-
-/// `ffxCreateBackendDX12Desc`: chained to an effect's creation, the device
-/// it runs on.
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-pub struct BackendDx12 {
-    pub header: Header,
-    pub device: *mut c_void,
+/// Records a runtime's call on `list`: `call` gets its command buffer (for the description's
+/// list) and returns the runtime's code. Each of `images`, named in a description in the
+/// runtime's state, is handed over in the layout the runtime's Vulkan backend takes that state
+/// in, and taken back after: the runtime leaves each image in the state it was named in.
+pub fn record(
+    list: &ID3D12GraphicsCommandList,
+    what: &'static str,
+    images: &[(&ID3D12Resource, u32)],
+    call: impl FnOnce(*mut c_void) -> u32,
+) -> u32 {
+    list.with_vk(|l| {
+        let handed: Vec<_> = images
+            .iter()
+            .filter_map(|&(r, state)| Some((r.vk_texture()?, vk_ffx::crate_state(state), vk_ffx::layout(state))))
+            .collect();
+        for &(t, state, layout) in &handed {
+            l.hand_over(t, state, layout);
+        }
+        let result = l.record_external(what, |commands| call(larp_vk::vk::Handle::as_raw(commands) as *mut c_void));
+        for &(t, state, layout) in &handed {
+            l.take_back(t, layout, state);
+        }
+        result
+    })
+    .unwrap_or(ERROR)
 }
 
 /// `ffxQueryDescGetVersions`.
@@ -281,10 +215,10 @@ pub fn api(library: Library) -> Option<&'static Api> {
     API[library.index()].get()
 }
 
-/// A [`BackendDx12`] for the host device; `None` before the device is made.
-pub fn backend() -> Option<BackendDx12> {
+/// A [`BackendVk`] for the host device; `None` before the device is made.
+pub fn backend() -> Option<BackendVk> {
     let host = crate::host::host()?;
-    Some(BackendDx12 { header: Header::new(CREATE_BACKEND_DX12), device: host.device.as_raw() })
+    Some(BackendVk::new(&host.device.vk().handles()))
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -296,19 +230,20 @@ fn export(module: usize, name: &std::ffi::CStr) -> Result<usize, String> {
     // SAFETY: a loaded module and a terminated name.
     match unsafe { GetProcAddress(module as _, name.as_ptr().cast()) } {
         Some(f) => Ok(f as usize),
-        None => Err(format!("the FidelityFX loader has no {}", name.to_string_lossy())),
+        None => Err(format!("the FidelityFX runtime has no {}", name.to_string_lossy())),
     }
 }
 
 /// The versions the runtime offers on the host device for an effect,
 /// newest first as the runtime lists them: (id, name).
 pub fn versions(library: Library, create_desc_type: u64) -> Vec<(u64, String)> {
-    let (Some(api), Some(host)) = (api(library), crate::host::host()) else { return Vec::new() };
+    let Some(api) = api(library) else { return Vec::new() };
     let mut count = 0u64;
     let mut q = GetVersions {
         header: Header::new(QUERY_GET_VERSIONS),
         create_desc_type,
-        device: host.device.as_raw(),
+        // (A D3D12 device's alone: the Vulkan backend's versions are for any device.)
+        device: std::ptr::null_mut(),
         count: &mut count,
         ids: std::ptr::null_mut(),
         names: std::ptr::null_mut(),
@@ -368,8 +303,10 @@ fn library_path(library: Library) -> Result<String, String> {
     match library {
         Library::Amd => {
             let folder =
-                named("LARP_FSR_PATH").ok_or("LARP_FSR_PATH unset (the folder of amd_fidelityfx_loader_dx12.dll)")?;
-            Ok(format!(r"{}\amd_fidelityfx_loader_dx12.dll", folder.trim_end_matches(['\\', '/'])))
+                named("LARP_FSR_PATH").ok_or("LARP_FSR_PATH unset (the folder of amd_fidelityfx_vk.dll)")?;
+            let folder = folder.trim_end_matches(['\\', '/']);
+            let loader = format!(r"{folder}\amd_fidelityfx_loader_vk.dll");
+            Ok(if std::path::Path::new(&loader).is_file() { loader } else { format!(r"{folder}\amd_fidelityfx_vk.dll") })
         }
         Library::Ditto => {
             let folder = match named("LARP_DITTOSR_PATH") {
@@ -380,14 +317,14 @@ fn library_path(library: Library) -> Result<String, String> {
                     beside.display().to_string()
                 }
             };
-            Ok(format!(r"{}\amd_fidelityfx_dx12.dll", folder.trim_end_matches(['\\', '/'])))
+            Ok(format!(r"{}\amd_fidelityfx_vk.dll", folder.trim_end_matches(['\\', '/'])))
         }
     }
 }
 
 fn load(library: Library) -> Result<String, String> {
     use windows_sys::Win32::System::LibraryLoader::{LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
-    crate::host::host().ok_or("no host D3D12 device")?;
+    crate::host::host().ok_or("no host device")?;
     let path = library_path(library)?;
     if !std::path::Path::new(&path).is_file() {
         return Err(format!("no {path}"));
@@ -426,7 +363,7 @@ fn load(library: Library) -> Result<String, String> {
     match library {
         Library::Amd => {
             let framegeneration = names(CREATE_FRAMEGENERATION);
-            Ok(format!("FidelityFX loader {path}; upscaler versions {upscaler}; frame generation versions {framegeneration}"))
+            Ok(format!("FidelityFX runtime {path}; upscaler versions {upscaler}; frame generation versions {framegeneration}"))
         }
         // (DittoSR lists no frame generation versions: its own context is
         // made where its ini has `frame_gen=1`.)
