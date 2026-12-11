@@ -17,14 +17,24 @@ use ash::vk;
 use crate::device::Device;
 use crate::error::{Result, vk_err};
 
-/// The kinds of view a view heap slot may hold.
-const VIEW_TYPES: [vk::DescriptorType; 5] = [
+/// The kinds of view a view heap slot may hold (and ray-tracing structures, where the device
+/// has ray queries).
+const VIEW_TYPES: [vk::DescriptorType; 6] = [
     vk::DescriptorType::SAMPLED_IMAGE,
     vk::DescriptorType::STORAGE_IMAGE,
     vk::DescriptorType::UNIFORM_TEXEL_BUFFER,
     vk::DescriptorType::STORAGE_TEXEL_BUFFER,
     vk::DescriptorType::STORAGE_BUFFER,
+    vk::DescriptorType::ACCELERATION_STRUCTURE_KHR,
 ];
+
+fn view_types(device: &Device) -> &'static [vk::DescriptorType] {
+    if device.caps.ray_query {
+        &VIEW_TYPES
+    } else {
+        &VIEW_TYPES[..5]
+    }
+}
 
 /// What a view heap slot holds: a D3D12 SRV, UAV or a null view.
 #[derive(Debug, Clone, Copy)]
@@ -45,6 +55,8 @@ pub enum View {
         offset: u64,
         range: u64,
     },
+    /// A ray-tracing structure (an SRV of `RAYTRACING_ACCELERATION_STRUCTURE`).
+    Structure(vk::AccelerationStructureKHR),
 }
 
 pub struct DescriptorHeaps {
@@ -65,7 +77,8 @@ impl DescriptorHeaps {
     pub fn new(device: &Arc<Device>, views: u32, samplers: u32) -> Result<Self> {
         let views = views.min(Self::most_views(device)).max(1);
         let samplers = samplers.min(Self::most_samplers(device)).max(1);
-        let lists = [vk::MutableDescriptorTypeListEXT::default().descriptor_types(&VIEW_TYPES)];
+        let lists =
+            [vk::MutableDescriptorTypeListEXT::default().descriptor_types(view_types(device))];
         let flags = [vk::DescriptorBindingFlags::UPDATE_AFTER_BIND
             | vk::DescriptorBindingFlags::PARTIALLY_BOUND
             | vk::DescriptorBindingFlags::UPDATE_UNUSED_WHILE_PENDING];
@@ -142,11 +155,22 @@ impl DescriptorHeaps {
     /// limit of every kind it may hold.
     pub fn most_views(device: &Device) -> u32 {
         let mut v12 = vk::PhysicalDeviceVulkan12Properties::default();
+        let mut accel = vk::PhysicalDeviceAccelerationStructurePropertiesKHR::default();
         let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut v12);
+        if device.caps.ray_query {
+            p2 = p2.push_next(&mut accel);
+        }
         unsafe {
             device
                 .instance
                 .get_physical_device_properties2(device.physical, &mut p2)
+        };
+        let structures = if device.caps.ray_query {
+            accel
+                .max_descriptor_set_update_after_bind_acceleration_structures
+                .min(accel.max_per_stage_descriptor_update_after_bind_acceleration_structures)
+        } else {
+            u32::MAX
         };
         [
             v12.max_descriptor_set_update_after_bind_sampled_images,
@@ -156,6 +180,7 @@ impl DescriptorHeaps {
             v12.max_per_stage_descriptor_update_after_bind_storage_images,
             v12.max_per_stage_descriptor_update_after_bind_storage_buffers,
             v12.max_per_stage_update_after_bind_resources,
+            structures,
         ]
         .into_iter()
         .min()
@@ -184,6 +209,8 @@ impl DescriptorHeaps {
         let mut images = [vk::DescriptorImageInfo::default()];
         let buffers: [vk::DescriptorBufferInfo; 1];
         let texels: [vk::BufferView; 1];
+        let structures: [vk::AccelerationStructureKHR; 1];
+        let mut structure = vk::WriteDescriptorSetAccelerationStructureKHR::default();
         let write = vk::WriteDescriptorSet::default()
             .dst_set(self.view_set)
             .dst_binding(0)
@@ -229,6 +256,15 @@ impl DescriptorHeaps {
                 write
                     .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                     .buffer_info(&buffers)
+            }
+            View::Structure(s) => {
+                structures = [s];
+                structure = structure.acceleration_structures(&structures);
+                let mut write = write
+                    .descriptor_type(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR)
+                    .push_next(&mut structure);
+                write.descriptor_count = 1;
+                write
             }
         };
         let _held = self.lock.lock().unwrap_or_else(|e| e.into_inner());

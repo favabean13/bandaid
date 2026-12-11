@@ -33,6 +33,7 @@ mod pipeline;
 mod query;
 mod root;
 mod sampler;
+mod structure;
 mod swapchain;
 mod view;
 
@@ -51,5 +52,8 @@ pub use pipeline::{
 pub use query::{QueryHeap, QueryKind};
 pub use root::{RootLayout, RootShape};
 pub use sampler::SamplerDesc;
+pub use structure::{
+    Aabbs, BuildInputs, CopyMode, Geometry, Level, PrebuildInfo, Structure, Triangles,
+};
 pub use swapchain::{BackBuffer, Hdr10Metadata, Surface, Swapchain, SwapchainDesc};
 pub use view::{BufferView, ImageView, ViewDesc, ViewUse};

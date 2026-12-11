@@ -31,6 +31,9 @@ pub enum State {
     ResolveDest,
     ResolveSource,
     IndirectArgument,
+    /// `RAYTRACING_ACCELERATION_STRUCTURE`: a buffer of ray-tracing structures, built, copied and
+    /// read by ray queries (synchronized by UAV barriers, as on D3D12).
+    AccelerationStructure,
     /// `VERTEX_AND_CONSTANT_BUFFER | INDEX_BUFFER`.
     VertexIndexConstant,
     /// `GENERIC_READ` and other combinations of read states.
@@ -55,6 +58,7 @@ impl State {
         const COPY_SOURCE: u32 = 0x800;
         const RESOLVE_DEST: u32 = 0x1000;
         const RESOLVE_SOURCE: u32 = 0x2000;
+        const STRUCTURE: u32 = 0x40_0000;
         match bits {
             0 => State::Common,
             RENDER_TARGET => State::RenderTarget,
@@ -65,6 +69,7 @@ impl State {
             RESOLVE_DEST => State::ResolveDest,
             RESOLVE_SOURCE => State::ResolveSource,
             INDIRECT => State::IndirectArgument,
+            STRUCTURE => State::AccelerationStructure,
             b if b & !(NON_PIXEL | PIXEL) == 0 => State::ShaderResource,
             b if b & DEPTH_READ != 0 && b & !(DEPTH_READ | NON_PIXEL | PIXEL) == 0 => {
                 State::DepthRead
@@ -120,6 +125,11 @@ impl State {
             State::ResolveDest => (S::RESOLVE, A::TRANSFER_WRITE, L::TRANSFER_DST_OPTIMAL),
             State::ResolveSource => (S::RESOLVE, A::TRANSFER_READ, L::TRANSFER_SRC_OPTIMAL),
             State::IndirectArgument => (S::DRAW_INDIRECT, A::INDIRECT_COMMAND_READ, L::GENERAL),
+            State::AccelerationStructure => (
+                shaders | S::ACCELERATION_STRUCTURE_BUILD_KHR,
+                A::ACCELERATION_STRUCTURE_READ_KHR | A::ACCELERATION_STRUCTURE_WRITE_KHR,
+                L::GENERAL,
+            ),
             State::VertexIndexConstant => (
                 S::VERTEX_INPUT | shaders,
                 A::VERTEX_ATTRIBUTE_READ | A::INDEX_READ | A::UNIFORM_READ,
@@ -259,7 +269,7 @@ pub struct List {
     pool: vk::CommandPool,
     pub raw: vk::CommandBuffer,
     /// The layout of the last pipeline bound, for root arguments.
-    bound: Option<(vk::PipelineBindPoint, Arc<RootLayout>)>,
+    pub(crate) bound: Option<(vk::PipelineBindPoint, Arc<RootLayout>)>,
     /// The render targets (`OMSetRenderTargets`): colors, and depth with whether it is read
     /// only.
     colors: Vec<Option<Attachment>>,
@@ -270,6 +280,9 @@ pub struct List {
     /// The compute pipeline bound, put back after the list's own programs.
     pub(crate) compute_pipeline: Option<vk::Pipeline>,
     pub(crate) scratch: crate::indirect::Scratch,
+    /// Query pools of the list's own (structures' compacted sizes), destroyed when it begins
+    /// again.
+    pub(crate) pools: Vec<vk::QueryPool>,
 }
 
 impl List {
@@ -301,6 +314,7 @@ impl List {
             draw: DrawState::default(),
             compute_pipeline: None,
             scratch: Default::default(),
+            pools: Vec::new(),
         })
     }
 
@@ -324,6 +338,9 @@ impl List {
         self.draw = DrawState::default();
         self.compute_pipeline = None;
         self.scratch.reset();
+        for p in self.pools.drain(..) {
+            unsafe { self.device.raw.destroy_query_pool(p, None) };
+        }
         Ok(())
     }
 
@@ -412,7 +429,10 @@ impl List {
                     );
                 }
                 Barrier::Uav => {
+                    // (D3D12's UAV barriers order structure builds as well)
                     let (s, a, _) = State::UnorderedAccess.usage();
+                    let (ss, sa, _) = State::AccelerationStructure.usage();
+                    let (s, a) = (s | ss, a | sa);
                     memory.push(
                         vk::MemoryBarrier2::default()
                             .src_stage_mask(s)
@@ -432,20 +452,33 @@ impl List {
                 ),
             }
         }
+        // (mesh and structure stages and accesses are named only where the device has them)
+        let (mut stages, mut accesses) =
+            (vk::PipelineStageFlags2::empty(), vk::AccessFlags2::empty());
         if !self.device.caps.mesh_shader {
-            // (mesh stages are named only where the device has them)
-            let strip = |s: vk::PipelineStageFlags2| s & !vk::PipelineStageFlags2::MESH_SHADER_EXT;
+            stages |= vk::PipelineStageFlags2::MESH_SHADER_EXT;
+        }
+        if !self.device.caps.ray_query {
+            stages |= vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR;
+            accesses |= vk::AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR
+                | vk::AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR;
+        }
+        if !stages.is_empty() || !accesses.is_empty() {
+            let strip = |s: &mut vk::PipelineStageFlags2, a: &mut vk::AccessFlags2| {
+                *s &= !stages;
+                *a &= !accesses;
+            };
             for b in &mut buffers {
-                b.src_stage_mask = strip(b.src_stage_mask);
-                b.dst_stage_mask = strip(b.dst_stage_mask);
+                strip(&mut b.src_stage_mask, &mut b.src_access_mask);
+                strip(&mut b.dst_stage_mask, &mut b.dst_access_mask);
             }
             for b in &mut images {
-                b.src_stage_mask = strip(b.src_stage_mask);
-                b.dst_stage_mask = strip(b.dst_stage_mask);
+                strip(&mut b.src_stage_mask, &mut b.src_access_mask);
+                strip(&mut b.dst_stage_mask, &mut b.dst_access_mask);
             }
             for b in &mut memory {
-                b.src_stage_mask = strip(b.src_stage_mask);
-                b.dst_stage_mask = strip(b.dst_stage_mask);
+                strip(&mut b.src_stage_mask, &mut b.src_access_mask);
+                strip(&mut b.dst_stage_mask, &mut b.dst_access_mask);
             }
         }
         let info = vk::DependencyInfo::default()
@@ -1125,6 +1158,11 @@ fn copy_region(
 
 impl Drop for List {
     fn drop(&mut self) {
-        unsafe { self.device.raw.destroy_command_pool(self.pool, None) };
+        unsafe {
+            self.device.raw.destroy_command_pool(self.pool, None);
+            for &p in &self.pools {
+                self.device.raw.destroy_query_pool(p, None);
+            }
+        }
     }
 }

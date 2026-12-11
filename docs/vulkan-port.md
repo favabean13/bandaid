@@ -165,6 +165,10 @@ GPU). From milestone 3 on, each needs Windows, a GPU and the game to check.
     timestamp query heaps resolved into buffers (reset after each resolve, as D3D12's need not be),
     and `ExecuteIndirect` of draws, indexed draws, mesh and compute dispatches with or without a
     count buffer (a dispatch count, which Vulkan lacks, through `larp-spirv`'s
-    `vk.count_dispatch`).
-  - Next: ray-tracing structures; then `larp-gpu` on it, which needs Windows and the game to check.
+    `vk.count_dispatch`);
+  - ray-tracing structures from D3D12 build descriptions (indexed triangles, AABBs, instance
+    descriptions as they are), build sizes, builds and updates in place, clones and compaction,
+    compacted sizes, structures in the view heap and as root SRVs. *Checked:* ray queries find
+    the instances, distances, primitives and front faces D3D12 gives.
+  - Next: `larp-gpu` on it, which needs Windows and the game to check.
 - [ ] 6-8.

@@ -17,7 +17,8 @@ use crate::error::{Error, Result, vk_err};
 pub struct Caps {
     /// `VK_EXT_mesh_shader`: the title's mesh programs.
     pub mesh_shader: bool,
-    /// `VK_KHR_ray_query` and `VK_KHR_acceleration_structure`: the ray-query sites.
+    /// `VK_KHR_ray_query` and `VK_KHR_acceleration_structure`: the ray-query sites, and
+    /// structures in the view heap (`crate::structure`).
     pub ray_query: bool,
     /// `VK_EXT_external_memory_host`: the title's memory seen by the card in place.
     pub external_memory_host: bool,
@@ -130,6 +131,10 @@ pub struct Device {
     pub(crate) push: ash::khr::push_descriptor::Device,
     /// `vkCmdDrawMeshTasksEXT` and its kin, where the device has mesh programs.
     pub(crate) mesh: Option<ash::ext::mesh_shader::Device>,
+    /// Acceleration structures' commands, where the device has ray queries.
+    pub(crate) accel: Option<ash::khr::acceleration_structure::Device>,
+    /// `minAccelerationStructureScratchOffsetAlignment` (1 without ray queries).
+    pub(crate) scratch_align: u64,
     pub caps: Caps,
     pub props: vk::PhysicalDeviceProperties,
     pub(crate) memory: vk::PhysicalDeviceMemoryProperties,
@@ -583,6 +588,17 @@ impl Device {
                 let mesh = caps
                     .mesh_shader
                     .then(|| ash::ext::mesh_shader::Device::new(&instance, &raw));
+                let accel = caps
+                    .ray_query
+                    .then(|| ash::khr::acceleration_structure::Device::new(&instance, &raw));
+                let scratch_align = if caps.ray_query {
+                    let mut a = vk::PhysicalDeviceAccelerationStructurePropertiesKHR::default();
+                    let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut a);
+                    unsafe { instance.get_physical_device_properties2(physical, &mut p2) };
+                    u64::from(a.min_acceleration_structure_scratch_offset_alignment).max(1)
+                } else {
+                    1
+                };
                 let cache = |data: &[u8]| unsafe {
                     raw.create_pipeline_cache(
                         &vk::PipelineCacheCreateInfo::default().initial_data(data),
@@ -599,6 +615,8 @@ impl Device {
                     raw,
                     push,
                     mesh,
+                    accel,
+                    scratch_align,
                     caps,
                     props,
                     memory,
@@ -714,7 +732,10 @@ impl Device {
                 mesh_shader: opt.mesh && f.mesh.mesh_shader == vk::TRUE,
                 ray_query: opt.ray_query
                     && f.ray_query.ray_query == vk::TRUE
-                    && f.accel.acceleration_structure == vk::TRUE,
+                    && f.accel.acceleration_structure == vk::TRUE
+                    && f.accel
+                        .descriptor_binding_acceleration_structure_update_after_bind
+                        == vk::TRUE,
                 external_memory_host: opt.external_memory_host,
                 image_atomic_int64: opt.int64_image
                     && f.int64_image.shader_image_int64_atomics == vk::TRUE,
