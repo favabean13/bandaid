@@ -44,6 +44,11 @@ pub struct Caps {
     pub float16: bool,
     /// `VK_KHR_swapchain` (only with `VK_KHR_surface` among the surface extensions).
     pub swapchain: bool,
+    /// `VK_EXT_swapchain_colorspace`: swap chains in HDR10's color space (and others than
+    /// sRGB's).
+    pub color_spaces: bool,
+    /// `VK_EXT_hdr_metadata`: a swap chain's HDR10 mastering metadata.
+    pub hdr_metadata: bool,
     /// The smallest and largest subgroups the device runs (`VK_EXT_subgroup_size_control`).
     pub subgroup_sizes: (u32, u32),
     /// The stages whose programs may ask for a subgroup size.
@@ -65,6 +70,34 @@ pub struct DeviceOptions {
     /// What [`Device::pipeline_cache_data`] gave last run, for the pipelines to be made from
     /// (the driver ignores data of another device or driver version).
     pub pipeline_cache: Vec<u8>,
+}
+
+impl DeviceOptions {
+    /// Options for a device that presents to windows of `display` (the instance extensions
+    /// its surfaces need).
+    pub fn for_display(display: raw_window_handle::RawDisplayHandle) -> Result<Self> {
+        let names = ash_window::enumerate_required_extensions(display)
+            .map_err(vk_err("the surface extensions of the display"))?;
+        Ok(Self {
+            surface_extensions: names
+                .iter()
+                .map(|&n| unsafe { CStr::from_ptr(n) }.to_owned())
+                .collect(),
+            ..Default::default()
+        })
+    }
+
+    /// Options for a device that presents to surfaces of no window (`VK_EXT_headless_surface`:
+    /// tests, and runs with nothing shown).
+    pub fn headless() -> Self {
+        Self {
+            surface_extensions: vec![
+                ash::khr::surface::NAME.to_owned(),
+                ash::ext::headless_surface::NAME.to_owned(),
+            ],
+            ..Default::default()
+        }
+    }
 }
 
 /// One of the device's three queues, as `larp-gpu` has them on D3D12.
@@ -155,6 +188,7 @@ struct Optional {
     divisor: bool,
     conservative: bool,
     swapchain: bool,
+    hdr_metadata: bool,
 }
 
 impl Optional {
@@ -173,6 +207,7 @@ impl Optional {
             divisor: has(ash::ext::vertex_attribute_divisor::NAME),
             conservative: has(ash::ext::conservative_rasterization::NAME),
             swapchain: has(ash::khr::swapchain::NAME),
+            hdr_metadata: has(ash::ext::hdr_metadata::NAME),
         }
     }
 
@@ -213,6 +248,10 @@ impl Optional {
             &[ash::ext::conservative_rasterization::NAME],
         );
         add(self.swapchain, &[ash::khr::swapchain::NAME]);
+        add(
+            self.swapchain && self.hdr_metadata,
+            &[ash::ext::hdr_metadata::NAME],
+        );
         v
     }
 }
@@ -461,6 +500,15 @@ impl Device {
             layers.push(layer.as_ptr());
             instance_exts.push(ash::ext::debug_utils::NAME.as_ptr());
         }
+        // Color spaces beyond sRGB's (HDR10) for swap chains, where there are surfaces.
+        let color_spaces = !options.surface_extensions.is_empty()
+            && unsafe { entry.enumerate_instance_extension_properties(None) }
+                .unwrap_or_default()
+                .iter()
+                .any(|e| e.extension_name_as_c_str() == Ok(ash::ext::swapchain_colorspace::NAME));
+        if color_spaces {
+            instance_exts.push(ash::ext::swapchain_colorspace::NAME.as_ptr());
+        }
         let app = vk::ApplicationInfo::default()
             .application_name(c"bandaid")
             .engine_name(c"larp")
@@ -496,7 +544,8 @@ impl Device {
             None
         };
         match Self::open(&entry, &instance, options) {
-            Ok((physical, raw, caps, props, memory, queues)) => {
+            Ok((physical, raw, mut caps, props, memory, queues)) => {
+                caps.color_spaces = color_spaces && caps.swapchain;
                 let push = ash::khr::push_descriptor::Device::new(&instance, &raw);
                 let mesh = caps
                     .mesh_shader
@@ -646,6 +695,8 @@ impl Device {
                 conservative: opt.conservative,
                 float16: f.v12.shader_float16 == vk::TRUE,
                 swapchain: opt.swapchain,
+                color_spaces: false,
+                hdr_metadata: opt.swapchain && opt.hdr_metadata,
                 subgroup_sizes: (size.min_subgroup_size, size.max_subgroup_size),
                 subgroup_size_stages: size.required_subgroup_size_stages,
                 vertex_subgroups: sub.supported_stages.contains(vk::ShaderStageFlags::VERTEX),

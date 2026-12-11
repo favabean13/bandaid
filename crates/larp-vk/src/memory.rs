@@ -366,6 +366,29 @@ impl ImageDesc {
     }
 }
 
+/// What lists and views need of a texture: one of [`Image`]'s, or a swap chain's back buffer.
+pub trait Texture {
+    fn image(&self) -> vk::Image;
+    fn desc(&self) -> &ImageDesc;
+    fn device(&self) -> &Arc<Device>;
+    /// The aspects of its format.
+    fn aspects(&self) -> vk::ImageAspectFlags {
+        crate::list::aspects(self.desc().format)
+    }
+}
+
+impl Texture for Image {
+    fn image(&self) -> vk::Image {
+        self.raw
+    }
+    fn desc(&self) -> &ImageDesc {
+        &self.desc
+    }
+    fn device(&self) -> &Arc<Device> {
+        &self.heap.device
+    }
+}
+
 pub struct Image {
     pub raw: vk::Image,
     pub desc: ImageDesc,

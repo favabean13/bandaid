@@ -9,7 +9,7 @@ use ash::vk;
 use crate::device::Device;
 use crate::error::{Error, Result, vk_err};
 use crate::format::ViewFormat;
-use crate::memory::Image;
+use crate::memory::Texture;
 
 /// What a view is for: the usage its format must support.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,9 +50,9 @@ pub struct ImageView {
 }
 
 impl ImageView {
-    pub fn new(image: &Image, desc: ViewDesc, used: ViewUse) -> Result<Self> {
-        let device = &image.heap.device;
-        let d = &image.desc;
+    pub fn new(image: &dyn Texture, desc: ViewDesc, used: ViewUse) -> Result<Self> {
+        let device = image.device();
+        let d = image.desc();
         let (mip, mips) = desc.mips;
         let (base_layer, layers) = desc.layers;
         let all_layers = if d.dim == vk::ImageType::TYPE_3D {
@@ -75,7 +75,7 @@ impl ImageView {
         };
         let mut usage_info = vk::ImageViewUsageCreateInfo::default().usage(usage);
         let info = vk::ImageViewCreateInfo::default()
-            .image(image.raw)
+            .image(image.image())
             .view_type(desc.dim)
             .format(desc.format.format)
             .components(desc.format.swizzle)
@@ -92,7 +92,7 @@ impl ImageView {
         Ok(Self {
             device: device.clone(),
             raw,
-            image: image.raw,
+            image: image.image(),
             format: desc.format.format,
             aspect: desc.format.aspect,
             extent: vk::Extent2D {
@@ -108,8 +108,8 @@ impl ImageView {
 
     /// A view of one mip level of a 2D image (or of all its layers) as its own format: what a
     /// D3D12 view with a null description makes.
-    pub fn whole(image: &Image, mip: u32, used: ViewUse) -> Result<Self> {
-        let d = &image.desc;
+    pub fn whole(image: &dyn Texture, mip: u32, used: ViewUse) -> Result<Self> {
+        let d = image.desc();
         let layers = d.depth_or_layers.max(1);
         let aspect = match used {
             ViewUse::Depth => image.aspects(),

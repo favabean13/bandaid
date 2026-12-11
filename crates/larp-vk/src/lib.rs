@@ -17,7 +17,7 @@
 //! | the view heap | set 2, binding 0: one array of mutable descriptors (any view type per slot) |
 //! | the sampler heap | set 3, binding 0: an array of samplers |
 //!
-//! Nothing here is Windows-only but the window surface, so the crate builds and its tests run
+//! Nothing here is Windows-only (window surfaces come from `raw-window-handle`), so the crate builds and its tests run
 //! on any system with a Vulkan driver (a software one does: Mesa's lavapipe).
 
 pub mod d3d12;
@@ -30,6 +30,7 @@ mod list;
 mod memory;
 mod pipeline;
 mod root;
+mod swapchain;
 mod view;
 
 pub use ash::vk;
@@ -38,10 +39,11 @@ pub use device::{Caps, Device, DeviceOptions, Queue, QueueKind};
 pub use error::{Error, Result};
 pub use fence::Fence;
 pub use list::{Barrier, Footprint, List, State, Viewport};
-pub use memory::{Buffer, Heap, HeapKind, Image, ImageDesc};
+pub use memory::{Buffer, Heap, HeapKind, Image, ImageDesc, Texture};
 pub use pipeline::{
     Blend, DepthStencil, GraphicsDesc, Pipeline, Rasterizer, ShaderCode, StencilFace, TargetBlend,
     VertexInput,
 };
 pub use root::{RootLayout, RootShape};
+pub use swapchain::{BackBuffer, Hdr10Metadata, Surface, Swapchain, SwapchainDesc};
 pub use view::{ImageView, ViewDesc, ViewUse};

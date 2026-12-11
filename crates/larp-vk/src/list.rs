@@ -8,7 +8,7 @@ use ash::vk;
 use crate::descriptor::DescriptorHeaps;
 use crate::device::{Device, QueueKind};
 use crate::error::{Result, vk_err};
-use crate::memory::{Buffer, Image};
+use crate::memory::{Buffer, Texture};
 use crate::pipeline::Pipeline;
 use crate::root::{RootLayout, SHIFT_CBV, SHIFT_SRV, SHIFT_UAV};
 use crate::view::ImageView;
@@ -157,7 +157,7 @@ pub enum Barrier<'a> {
     /// Subresources of an image (mip levels and array layers) from one state to another; all
     /// of them with `None`.
     Image {
-        image: &'a Image,
+        image: &'a dyn Texture,
         before: State,
         after: State,
         mips: Option<(u32, u32)>,
@@ -377,12 +377,12 @@ impl List {
                 } => {
                     let (ss, sa, old) = before.usage();
                     let (ds, da, new) = after.usage();
-                    let all_layers = if image.desc.dim == vk::ImageType::TYPE_3D {
+                    let all_layers = if image.desc().dim == vk::ImageType::TYPE_3D {
                         1
                     } else {
-                        image.desc.depth_or_layers.max(1)
+                        image.desc().depth_or_layers.max(1)
                     };
-                    let (base_mip, mip_count) = mips.unwrap_or((0, image.desc.mips.max(1)));
+                    let (base_mip, mip_count) = mips.unwrap_or((0, image.desc().mips.max(1)));
                     let (base_layer, layer_count) = layers.unwrap_or((0, all_layers));
                     images.push(
                         vk::ImageMemoryBarrier2::default()
@@ -394,7 +394,7 @@ impl List {
                             .new_layout(new)
                             .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                             .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                            .image(image.raw)
+                            .image(image.image())
                             .subresource_range(vk::ImageSubresourceRange {
                                 aspect_mask: image.aspects(),
                                 base_mip_level: base_mip,
@@ -1016,7 +1016,7 @@ impl List {
         &mut self,
         to: &Buffer,
         footprint: Footprint,
-        from: &Image,
+        from: &dyn Texture,
         (mip, layer, aspect): (u32, u32, vk::ImageAspectFlags),
         at: vk::Offset3D,
     ) -> Result<()> {
@@ -1025,7 +1025,7 @@ impl List {
         unsafe {
             self.device.raw.cmd_copy_image_to_buffer(
                 self.raw,
-                from.raw,
+                from.image(),
                 vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                 to.raw,
                 &[region],
@@ -1038,7 +1038,7 @@ impl List {
     /// `footprint` gives (the texture in [`State::CopyDest`]).
     pub fn copy_buffer_to_image(
         &mut self,
-        to: &Image,
+        to: &dyn Texture,
         (mip, layer, aspect): (u32, u32, vk::ImageAspectFlags),
         at: vk::Offset3D,
         from: &Buffer,
@@ -1050,7 +1050,7 @@ impl List {
             self.device.raw.cmd_copy_buffer_to_image(
                 self.raw,
                 from.raw,
-                to.raw,
+                to.image(),
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                 &[region],
             )
@@ -1076,13 +1076,14 @@ fn clip(r: vk::Rect2D, extent: vk::Extent2D) -> vk::Rect2D {
 
 /// A buffer-image copy of a footprint, its row pitch in texels.
 fn copy_region(
-    image: &Image,
+    image: &dyn Texture,
     f: Footprint,
     (mip, layer, aspect): (u32, u32, vk::ImageAspectFlags),
     at: vk::Offset3D,
 ) -> Result<vk::BufferImageCopy> {
-    let (bytes, block) = crate::format::texel(image.desc.format, aspect)
-        .ok_or_else(|| crate::Error::Other(format!("a copy of {:?} texels", image.desc.format)))?;
+    let (bytes, block) = crate::format::texel(image.desc().format, aspect).ok_or_else(|| {
+        crate::Error::Other(format!("a copy of {:?} texels", image.desc().format))
+    })?;
     if !f.row_pitch.is_multiple_of(bytes) {
         return Err(crate::Error::Other(format!(
             "a row pitch of {} bytes, of texels of {bytes}",

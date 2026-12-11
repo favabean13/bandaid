@@ -8,9 +8,14 @@ use larp_vk::{Device, DeviceOptions};
 /// system has no Vulkan at all, or `LARP_VK_TESTS=skip`; a device that is there but refused
 /// fails the test.
 pub fn device() -> Option<Arc<Device>> {
+    device_with(DeviceOptions::default())
+}
+
+/// [`device`] made with `options` (and validation).
+pub fn device_with(options: DeviceOptions) -> Option<Arc<Device>> {
     match Device::new(&DeviceOptions {
         validation: true,
-        ..Default::default()
+        ..options
     }) {
         Ok(d) => {
             if !d.validating() {
