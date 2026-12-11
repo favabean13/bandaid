@@ -810,6 +810,7 @@ impl Builder {
 }
 
 /// `words` as little-endian bytes (a `.spv` file).
+#[cfg(test)]
 pub fn bytes(words: &[u32]) -> Vec<u8> {
     words.iter().flat_map(|w| w.to_le_bytes()).collect()
 }

@@ -94,16 +94,16 @@ fn build() -> &'static [u8; 32] {
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| larp_shader::emit::translate(c).map_err(|e| e.to_string());
-    translation(container, "shader.dxil", translate)
+    let translate = |c: &[u8]| larp_shader::emit::translate_spirv(c).map_err(|e| e.to_string());
+    translation(container, "shader.spv", translate)
 }
 
 /// The quad mask variant of a pixel program's translation
 /// (`larp_shader::emit::translate_quad_masked`), from the cache when there
 /// is one: an entry of its own, beside the program's translation.
 pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| larp_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
-    translation(container, "shader-quad-mask.dxil", translate)
+    let translate = |c: &[u8]| larp_shader::emit::translate_quad_masked_spirv(c).map_err(|e| e.to_string());
+    translation(container, "shader-quad-mask.spv", translate)
 }
 
 fn translation(
@@ -204,7 +204,7 @@ fn cached(
     (converter.translate)(container)
 }
 
-const MAGIC: &[u8; 4] = b"VSH1";
+const MAGIC: &[u8; 4] = b"VSH2";
 const STAGES: [HwStage; 8] = [
     HwStage::Ls,
     HwStage::Hs,
@@ -246,8 +246,11 @@ fn encode(s: &HostShader) -> Vec<u8> {
     let word = |out: &mut Vec<u8>, v: u32| out.extend(v.to_le_bytes());
     let stage = STAGES.iter().position(|&x| x == s.stage).unwrap_or(0) as u32;
     word(&mut out, stage);
-    word(&mut out, s.dxil.len() as u32);
-    out.extend(&s.dxil);
+    word(&mut out, s.spirv.len() as u32);
+    for &w in &s.spirv {
+        word(&mut out, w);
+    }
+    s.signature.encode(&mut out);
     word(&mut out, s.user_data.len() as u32);
     for u in &s.user_data {
         for v in [u.index, u32::from(u.slot), root_code(u.root), u.dword] {
@@ -339,7 +342,9 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         return None;
     }
     let stage = *STAGES.get(r.word()? as usize)?;
-    let dxil = r.list()?;
+    let n = r.word()? as usize;
+    let spirv = r.take(n.checked_mul(4)?)?.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect();
+    let signature = larp_shader::emit::Signature::decode(&mut r.0)?;
     let n = r.word()? as usize;
     let mut user_data = Vec::with_capacity(n.min(256));
     for _ in 0..n {
@@ -402,9 +407,9 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
     }
     r.0.is_empty().then_some(HostShader {
         stage,
-        dxil,
-        // The cache keeps D3D12 translations only.
-        spirv: Vec::new(),
+        dxil: Vec::new(),
+        spirv,
+        signature,
         user_data,
         samplers,
         static_samplers,

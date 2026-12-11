@@ -7,7 +7,7 @@ use larp_vk::vk;
 
 /// A resource a module binds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) struct Bound {
+pub struct Bound {
     pub set: u32,
     pub binding: u32,
     pub ty: vk::DescriptorType,
@@ -67,8 +67,29 @@ enum Type {
     Structure,
 }
 
+/// The execution model of `words`' first entry point (SPIR-V's numbers: 0 vertex, 4 fragment,
+/// 5 compute, 5364 task, 5365 mesh), or none where it is no SPIR-V or has none.
+pub fn execution_model(words: &[u32]) -> Option<u32> {
+    const OP_ENTRY_POINT: u32 = 15;
+    if words.len() < 5 || words[0] != MAGIC {
+        return None;
+    }
+    let mut at = 5;
+    while at < words.len() {
+        let (op, count) = (words[at] & 0xffff, (words[at] >> 16) as usize);
+        if count == 0 {
+            return None;
+        }
+        if op == OP_ENTRY_POINT {
+            return words.get(at + 1).copied();
+        }
+        at += count;
+    }
+    None
+}
+
 /// The resources `words` binds, or none where it is no SPIR-V.
-pub(crate) fn bound(words: &[u32]) -> Option<Vec<Bound>> {
+pub fn bound(words: &[u32]) -> Option<Vec<Bound>> {
     if words.len() < 5 || words[0] != MAGIC {
         return None;
     }

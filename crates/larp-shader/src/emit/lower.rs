@@ -81,6 +81,8 @@ pub(crate) struct Lowered {
     pub samplers: Vec<[u32; 4]>,
     /// The wave size the shader requires of the host, if any.
     pub wave_size: Option<u32>,
+    /// See [`super::HostShader::signature`].
+    pub signature: super::Signature,
 }
 
 pub(crate) struct Parts<'a> {
@@ -3605,6 +3607,7 @@ impl<'a> Lower<'a> {
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
+        let signature = super::Signature { inputs: self.s.inputs.clone(), outputs: self.s.outputs.clone() };
         let (dxil, spirv) = if SPIRV.get() {
             let _zone = larp_tracy::zone!("shader: write SPIR-V");
             (Vec::new(), Some(self.s.finish_spirv()))
@@ -3614,6 +3617,7 @@ impl<'a> Lower<'a> {
         };
         Ok(Lowered {
             wave_size,
+            signature,
             cmp_samplers,
             root_cbvs,
             root_srvs,

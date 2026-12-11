@@ -59,8 +59,6 @@ pub mod pieces;
 /// `LARP_CULL_FIRST` (on): the title's culling chain is never skipped (larp-dilih 1.2.3, from DILIH).
 pub(crate) mod cullfirst;
 pub mod mips;
-/// `LARP_CVV=1`: card memory the CPU maps through NVAPI where Windows offers no GPU upload heaps (larp-dilih 1.2.3, by feng).
-pub mod nvapi;
 mod bufobj;
 /// The title's freed view slots, held back from its pool while lists in flight can name them.
 pub mod slotfree;

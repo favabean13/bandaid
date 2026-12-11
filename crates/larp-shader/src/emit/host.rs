@@ -571,8 +571,10 @@ fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
         })
         .collect();
     s.m.terminate(b, Term::Ret);
+    let signature = super::Signature { inputs: s.inputs.clone(), outputs: s.outputs.clone() };
     let (dxil, spirv) = super::written(s).expect("a stub writes as SPIR-V");
     HostShader {
+        signature,
         stage: if pixel {
             crate::native::HwStage::Ps
         } else {

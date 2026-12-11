@@ -131,9 +131,9 @@ enum Val {
     Id(u32),
     /// A struct result: one id per field.
     Agg(Vec<u32>),
-    /// A vector result whose fields are read one by one: vector, component kind, the struct's
-    /// fields past the vector (the status of a resource read: always 0).
-    Vector(u32, Num, u32),
+    /// A vector result whose fields are read one by one: vector, component kind (a field
+    /// past the vector, the status of a resource read, is always 0).
+    Vector(u32, Num),
     Handle(Handle),
     /// A `ResBind` constant: lower register, space, class.
     Bind(u32, u32, u8),
@@ -736,7 +736,7 @@ impl Cx<'_> {
             Op::Extract(agg, k) => {
                 let r = match self.val(agg)? {
                     Val::Agg(f) => f[k as usize],
-                    Val::Vector(vec, num, _) => {
+                    Val::Vector(vec, num) => {
                         let want = self.ty(inst.ty)?;
                         let field_float = self.is_float(inst.ty);
                         if k < 4 {
@@ -1797,7 +1797,7 @@ impl Cx<'_> {
         let p = self.e(op::ACCESS_CHAIN, pu4, &[base, zero, row]);
         self.nonuniform(&h, p);
         let x = self.e(op::LOAD, u4, &[p]);
-        self.vals.insert(v, Val::Vector(x, Num::U32, 0));
+        self.vals.insert(v, Val::Vector(x, Num::U32));
         Ok(())
     }
 
@@ -1875,7 +1875,7 @@ impl Cx<'_> {
             let status = self.cu(0);
             self.vals.insert(v, Val::Agg(vec![r, zf, zf, zf, status]));
         } else {
-            self.vals.insert(v, Val::Vector(r, num, 1));
+            self.vals.insert(v, Val::Vector(r, num));
         }
         Ok(())
     }
@@ -1941,7 +1941,7 @@ impl Cx<'_> {
             self.ea(op::IMAGE_FETCH, rt, args)
         };
         self.nonuniform(&h, r);
-        self.vals.insert(v, Val::Vector(r, num, 1));
+        self.vals.insert(v, Val::Vector(r, num));
         Ok(())
     }
 
@@ -2000,7 +2000,7 @@ impl Cx<'_> {
             &[image, i],
         );
         self.nonuniform(&h, r);
-        self.vals.insert(v, Val::Vector(r, num, 1));
+        self.vals.insert(v, Val::Vector(r, num));
         Ok(())
     }
 
@@ -2195,7 +2195,7 @@ impl Cx<'_> {
             args,
         );
         self.nonuniform(&h, r);
-        self.vals.insert(v, Val::Vector(r, num, 1));
+        self.vals.insert(v, Val::Vector(r, num));
         Ok(())
     }
 
@@ -2961,7 +2961,7 @@ impl Cx<'_> {
                 let x = self.id(a[0])?;
                 let u4 = self.b.ty_vector(u, 4);
                 let b = self.e(op::GROUP_NON_UNIFORM_BALLOT, u4, &[sg, x]);
-                self.vals.insert(v, Val::Vector(b, Num::U32, 0));
+                self.vals.insert(v, Val::Vector(b, Num::U32));
                 return Ok(());
             }
             117 => {

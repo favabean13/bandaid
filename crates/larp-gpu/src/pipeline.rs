@@ -165,14 +165,14 @@ impl Shader {
                     without = true;
                 }
                 // `LARP_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
-                // translated (`.dxil`), by the hash crash reports name it with
+                // translated (`.spv`), by the hash crash reports name it with
                 if let Some(dir) = std::env::var_os("LARP_SHADER_SAVE") {
                     let dir = std::path::PathBuf::from(dir);
                     let _ = std::fs::create_dir_all(&dir);
                     let stem = format!("{}.{}", self.hash, self.stage);
                     let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
                     if let Ok(t) = &done {
-                        let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
+                        let _ = std::fs::write(dir.join(format!("{stem}.spv")), code(&t.host));
                     }
                 }
                 // Our own code for the program in place of the translation's, its bindings the
@@ -207,7 +207,7 @@ impl Shader {
                         );
                     }
                     KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    KEPT[3].fetch_add(code(&t.host).len() as u64, std::sync::atomic::Ordering::Relaxed);
                 }
                 match &done {
                     Ok(t) => tracing::trace!(
@@ -355,10 +355,10 @@ fn depth_first(container: &[u8]) -> bool {
 }
 
 /// The pixel stage of the quad mask variant of a pipeline that has none, for
-/// its first stage `first` (`larp_shader::emit::quad_mask_ps`): it reads
+/// its first stage `first` (`larp_shader::emit::quad_mask_ps_for`): it reads
 /// nothing of the title's and stores nothing.
 pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
-    let host = match larp_shader::emit::quad_mask_ps(&first.translated()?.host.dxil) {
+    let host = match larp_shader::emit::quad_mask_ps_for(&first.translated()?.host) {
         Ok(host) => host,
         Err(e) => {
             tracing::warn!(first = %first.hash, error = %e, "quad mask variant: no pixel stage made");
@@ -398,6 +398,17 @@ fn untranslated(container: &[u8], hash: &str, stage: &str) -> Option<Translated>
     let native = programs.iter().find(|p| matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs))?;
     let host = crate::shader_replace::without_translation(hash, stage, native)?;
     Some(native_half(host, programs))
+}
+
+/// A translation's SPIR-V module as the bytes a pipeline takes.
+pub(crate) fn code(host: &larp_shader::emit::HostShader) -> &[u8] {
+    bytes(&host.spirv)
+}
+
+/// A SPIR-V module's words as their bytes.
+pub(crate) fn bytes(words: &[u32]) -> &[u8] {
+    // SAFETY: the words' own bytes, borrowed with them.
+    unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), size_of_val(words)) }
 }
 
 /// The translation of `container`, or with `quad_masked` its quad mask variant

@@ -253,5 +253,25 @@ GPU). From milestone 3 on, each needs Windows, a GPU and the game to check.
     nothing, as where NVAPI is missing. *Checked:* the path without the extension on lavapipe
     (frames shown, no sleep, markers ignored, no validation errors). The path with it needs an
     NVIDIA card.
-  - Next: `larp-gpu` on it, which needs Windows and the game to check.
-- [ ] 6-8.
+- [ ] 6-8. **`larp-gpu` on Vulkan**, through `larp-d3d`: the D3D12 and DXGI interfaces `larp-gpu`
+  calls, under the `windows` crate's names, over `larp-vk`. No D3D12 runtime, no Proton or vkd3d.
+  - `larp-d3d`: devices, queues (waits held to the next batch, every batch signalling the queue's
+    timeline), allocators and lists, committed, placed, reserved and pooled resources, views and
+    heaps, root signatures read from their RTS0 bytes and fitted to each pipeline by its SPIR-V's
+    bindings, compute, graphics and mesh pipelines (descriptions and streams), queries, command
+    signatures, fences with events, debug markers; DXGI factories and adapters from the Vulkan
+    devices, outputs from the monitors (HDR from the display configuration), swap chains whose
+    back buffers are textures blitted into the acquired image at `Present`. *Checked* on
+    lavapipe under validation: a compute dispatch with root constants, root views and a table,
+    and a draw with an input layout, a clear and a copy back (`cargo test -p larp-d3d`).
+  - `larp-gpu` and the `larp` program build for Windows against it (no D3D12MA, no `D3DCompile`):
+    the layer's shaders are `larp-spirv`'s modules, textures are pooled by `larp-vk`'s
+    `TextureHeaps`, and buffer views take 64-bit offsets as they are.
+  - The title's programs go to pipelines as SPIR-V (`translate_spirv`, the shader cache's
+    `shader.spv` entries, magic `VSH2`); each translation carries its stage's signature
+    (`HostShader::signature`), from which the rectangle lists' geometry stage
+    (`rect_list_gs_for`) and the quad mask's pixel stage (`quad_mask_ps_for`) are made.
+  - Replacement shaders are SPIR-V: `apps/larp/build.rs` compiles them with the binding rule
+    (pixel stages shifted as the translator's) into `target/shader-replace/<hash>.<stage>.spv`,
+    and the layer checks their bindings from the module's own (`larp_d3d::reflect`).
+  - Next: the SDK modules on their Vulkan paths (`larp_vk::sdk`); then the game on Windows.

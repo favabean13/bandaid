@@ -10,16 +10,17 @@
 //! they looked for, when none is found or it cannot be read ([`open`]):
 //! the programs the layer runs are those with their replacements.
 //!
-//! The folder holds `<hash>.<stage>.dxil`: the 16 hex digits the layer
-//! prints for a program, and `vertex`, `pixel`, `compute` or `mesh`. Only
-//! the code is replaced: the translation still runs (or comes from the
-//! shader cache, which therefore never holds a replacement) and its
-//! [`HostShader`] is kept, its `dxil` swapped for the file's bytes. So a
-//! replacement binds a subset of what the translation binds; that is
-//! checked against the container's `PSV0` at the program's first use.
+//! The folder holds `<hash>.<stage>.spv`: the 16 hex digits the layer
+//! prints for a program, and `vertex`, `pixel`, `compute` or `mesh`; SPIR-V
+//! with the translator's binding rule (`apps/larp/build.rs`). Only the code
+//! is replaced: the translation still runs (or comes from the shader cache,
+//! which therefore never holds a replacement) and its [`HostShader`] is
+//! kept, its `spirv` swapped for the file's. So a replacement binds a
+//! subset of what the translation binds; that is checked against the
+//! module's own bindings at the program's first use.
 //!
 //! The folder is read once per process, at [`open`]; every file is checked
-//! then and a file that is not a usable container is refused with one
+//! then and a file that is not a usable module is refused with one
 //! line. A refused file, or a replacement whose bindings the host does not
 //! declare, leaves the translation in place.
 //!
@@ -49,7 +50,7 @@ use larp_shader::emit::{
     HostShader, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, StaticSampler, USER_DATA_SPACE,
     USER_GROUP_BASE, UserData,
 };
-use larp_shader::{Container, DxilProgram, FourCC, HwStage, NativeProgram, ResourceType, RootType, ShaderKind};
+use larp_shader::{HwStage, NativeProgram, ResourceType, RootType, ShaderKind};
 
 /// The stages a replacement can be for, as the layer names them.
 const STAGES: [(&str, ShaderKind); 4] = [
@@ -70,7 +71,7 @@ pub fn stage_name(stage: HwStage) -> Option<&'static str> {
     }
 }
 
-/// A resource bound by register, as `PSV0` lists it.
+/// A resource bound by register, in `PSV0`'s terms, read back from a module's set and binding.
 #[derive(Debug, Clone, Copy)]
 struct Binding {
     /// PSV resource type: 1 sampler, 2 CBV, 3 to 5 SRV (typed, raw,
@@ -79,14 +80,10 @@ struct Binding {
     space: u32,
     lower: u32,
     upper: u32,
-    /// Whether the resource is a `RaytracingAccelerationStructure` (DXIL
-    /// resource kind 16, in the records of `PSV0` version 1 and later; a raw
+    /// Whether the resource is a `RaytracingAccelerationStructure` (a raw
     /// SRV by its type).
     structure: bool,
 }
-
-/// DXIL's resource kind of a `RaytracingAccelerationStructure`.
-const KIND_STRUCTURE: u32 = 16;
 
 /// A structure view a replacement declares: the host top level bound at
 /// `t<SLOT_RTAS + k> space1` is the one the title's view names that begins
@@ -135,11 +132,8 @@ impl std::fmt::Display for Binding {
 /// A usable file of the folder.
 struct File {
     path: PathBuf,
-    /// The container, its digest set if the file's did not match.
-    bytes: Vec<u8>,
-    /// Whether the file's digest was wrong (zero: compiled without
-    /// validation) and was set.
-    digest_set: bool,
+    /// The module.
+    words: Vec<u32>,
     bindings: Vec<Binding>,
     /// The structure views its `.views` file declares (none without one).
     views: Vec<View>,
@@ -231,7 +225,8 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "views"));
     let (interfaces, paths): (Vec<PathBuf>, Vec<PathBuf>) =
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "interface"));
-    for path in paths {
+    // (other files, such as the D3D12 build's `.dxil`, are not the host's)
+    for path in paths.into_iter().filter(|p| p.extension().is_some_and(|e| e == "spv")) {
         match load(&path) {
             Ok((key, file)) => {
                 files.insert(key, file);
@@ -252,7 +247,7 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
             let key = (hash, stage);
             if !files.contains_key(&key) {
                 return Err(format!(
-                    "a declaration of structure views with no usable {}.{}.dxil beside it",
+                    "a declaration of structure views with no usable {}.{}.spv beside it",
                     key.0, key.1
                 ));
             }
@@ -283,7 +278,7 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
             .and_then(|(hash, stage, _)| {
                 let key = (hash, stage);
                 if !files.contains_key(&key) {
-                    return Err(format!("an interface with no usable {}.{}.dxil beside it", key.0, key.1));
+                    return Err(format!("an interface with no usable {}.{}.spv beside it", key.0, key.1));
                 }
                 let interface = read_interface(&path)?;
                 files.get_mut(&key).expect("checked above").interface = Some(interface);
@@ -492,7 +487,7 @@ fn nvidia_shadow(dir: &Path, files: &mut HashMap<(String, &'static str), File>) 
     if !files.contains_key(&key) {
         return;
     }
-    let od_path = dir.join("nvidia-od").join(format!("{NVIDIA_SHADOW}.compute.dxil"));
+    let od_path = dir.join("nvidia-od").join(format!("{NVIDIA_SHADOW}.compute.spv"));
     let asked = std::env::var("LARP_NVIDIA_SHADOW_REPLACE").ok();
     let (blackwell, driver) = nvidia_card().unwrap_or((false, None));
     let driver_text = driver.map_or_else(|| "unknown".to_owned(), |v| format!("{}.{:02}", v / 100, v % 100));
@@ -527,74 +522,65 @@ fn nvidia_shadow(dir: &Path, files: &mut HashMap<(String, &'static str), File>) 
 
 fn load(path: &Path) -> Result<((String, &'static str), File), String> {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-    let Some((hash, stage, kind)) = key(name, ".dxil") else {
+    let Some((hash, stage, kind)) = key(name, ".spv") else {
         return Err(
-            "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>.dxil (or .views, a declaration)".to_owned()
+            "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>.spv (or .views, a declaration)".to_owned()
         );
     };
-    let mut bytes = std::fs::read(path).map_err(|e| format!("unreadable: {e}"))?;
-    let c = Container::parse(&bytes).map_err(|e| format!("its container does not parse ({e})"))?;
-    if c.size != bytes.len() {
-        return Err(format!("{} bytes, its container {}", bytes.len(), c.size));
+    let bytes = std::fs::read(path).map_err(|e| format!("unreadable: {e}"))?;
+    if bytes.len() % 4 != 0 {
+        return Err(format!("{} bytes, not whole words", bytes.len()));
     }
-    let part = c.part(FourCC::DXIL).ok_or("a container without a DXIL part")?;
-    let program = DxilProgram::parse(part.data).map_err(|e| format!("its DXIL part does not parse: {e}"))?;
-    if program.kind != kind {
-        return Err(format!("a {:?} program, named {stage}", program.kind));
-    }
-    if c.part(FourCC::RTS0).is_some() {
-        return Err("it has a root signature of its own (RTS0); the host's is made from the translation".to_owned());
-    }
-    let bindings = bindings(&c)?;
-    let digest = larp_shader::emit::container_digest(&bytes);
-    let digest_set = bytes[4..20] != digest;
-    if digest_set {
-        bytes[4..20].copy_from_slice(&digest);
-    }
-    let file = File {
-        path: path.to_owned(),
-        bytes,
-        digest_set,
-        bindings,
-        views: Vec::new(),
-        heap: false,
-        interface: None,
+    let words: Vec<u32> = bytes.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect();
+    let model = larp_d3d::reflect::execution_model(&words).ok_or("not SPIR-V with an entry point")?;
+    let wanted = match kind {
+        ShaderKind::Vertex => 0,
+        ShaderKind::Pixel => 4,
+        ShaderKind::Compute => 5,
+        _ => 5365,
     };
+    if model != wanted {
+        return Err(format!("a program of execution model {model}, named {stage}"));
+    }
+    let bindings = bindings(&words, kind == ShaderKind::Pixel)?;
+    let file = File { path: path.to_owned(), words, bindings, views: Vec::new(), heap: false, interface: None };
     Ok(((hash, stage), file))
 }
 
-/// The resources a container binds by register (`PSV0`: the runtime
-/// info's size and the info, the resource count, the record size, the
-/// records, each starting type, space, lower and upper register, from
-/// version 1 (24-byte records) then the resource kind and flags).
-fn bindings(c: &Container) -> Result<Vec<Binding>, String> {
-    let psv = c.part(FourCC::PSV0).ok_or("no PSV0 part: its bindings cannot be checked")?.data;
-    let word = |at: usize| {
-        psv.get(at..at + 4)
-            .map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")))
-            .ok_or_else(|| "a PSV0 part cut short".to_owned())
-    };
-    let info = word(0)? as usize;
-    let count = word(4 + info)? as usize;
-    if count == 0 {
-        return Ok(Vec::new());
+/// The resources a module binds by register: its sets and bindings taken back by the binding
+/// rule (set n is register space n; binding = register + 0, 256, 512 or 768 by class, a pixel
+/// stage's 1024 further on but its `b0`, at binding 1). The view and sampler heaps (sets 2
+/// and 3, an unsized array at binding 0) are no registers.
+fn bindings(words: &[u32], pixel: bool) -> Result<Vec<Binding>, String> {
+    use larp_vk::vk::DescriptorType as T;
+    let bound = larp_d3d::reflect::bound(words).ok_or("its bindings do not read")?;
+    let mut out = Vec::with_capacity(bound.len());
+    for b in bound {
+        if matches!(b.set, 2 | 3) && b.binding == 0 && b.count == 0 {
+            continue;
+        }
+        let at = match (pixel, b.set, b.binding) {
+            (true, 0, 1) => 0,
+            (true, _, n) => n.checked_sub(1024).ok_or_else(|| format!("binding {n} of set {} below a pixel stage's", b.set))?,
+            (false, _, n) => n,
+        };
+        let structure = b.ty == T::ACCELERATION_STRUCTURE_KHR;
+        let kind = match (at / 256, b.ty) {
+            (0, _) => 2,
+            (1, T::STORAGE_BUFFER) => 4,
+            (1, _) if structure => 4,
+            (1, _) => 3,
+            (2, T::STORAGE_BUFFER) => 7,
+            (2, _) => 6,
+            (3, _) => 1,
+            _ => return Err(format!("binding {} of set {}, past every register class", b.binding, b.set)),
+        };
+        let lower = at % 256;
+        // (an unsized array: upper below lower, refused as unbounded)
+        let upper = (lower + b.count).wrapping_sub(1);
+        out.push(Binding { kind, space: b.set, lower, upper, structure });
     }
-    let stride = word(8 + info)? as usize;
-    if stride < 16 {
-        return Err(format!("PSV0 resource records of {stride} bytes"));
-    }
-    (0..count)
-        .map(|i| {
-            let at = 12 + info + i * stride;
-            Ok(Binding {
-                kind: word(at)?,
-                space: word(at + 4)?,
-                lower: word(at + 8)?,
-                upper: word(at + 12)?,
-                structure: stride >= 24 && word(at + 16)? == KIND_STRUCTURE,
-            })
-        })
-        .collect()
+    Ok(out)
 }
 
 /// Whether the host's root signature declares register `register` of
@@ -664,12 +650,6 @@ fn reads_positions(file: &File) -> bool {
     file.bindings.iter().any(|b| {
         b.kind == 7 && b.space == ROOT_CBV_SPACE && (b.lower..=b.upper).contains(&u32::from(crate::rt::SLOT_POOL))
     })
-}
-
-/// vkd3d-proton's hash of a shader (`vkd3d_shader_hash`, FNV-1 over the
-/// bytes): the name of its dumps (`VKD3D_SHADER_DUMP_PATH`).
-fn fnv1(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| h.wrapping_mul(0x0000_0100_0000_01b3) ^ u64::from(b))
 }
 
 /// `host` with the structure views `views` declared as the translation of a
@@ -744,7 +724,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         return None;
     }
     *host = with;
-    host.dxil = file.bytes.clone();
+    host.spirv = file.words.clone();
     // The replacement's own code says how it reads its views: no place is
     // shown an unsigned twin for it (`crate::halves`).
     host.half_views.clear();
@@ -773,10 +753,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         hash,
         stage,
         file = %file.path.display(),
-        size = file.bytes.len(),
-        blake3 = %&blake3::hash(&file.bytes).to_hex()[..16],
-        vkd3d_hash = format_args!("{:016x}", fnv1(&file.bytes)),
-        digest = if file.digest_set { "set (the file's did not match)" } else { "kept" },
+        words = file.words.len(),
         structure_views = %views_text(&file.views),
         heap_structures = file.heap,
         positions = if reads_positions(file) { "read" } else { "not read" },
@@ -836,6 +813,7 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
         stage: native.stage,
         dxil: Vec::new(),
         spirv: Vec::new(),
+        signature: Default::default(),
         user_data: Vec::new(),
         samplers: Vec::new(),
         static_samplers: Vec::new(),

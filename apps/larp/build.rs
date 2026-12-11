@@ -4,17 +4,19 @@
 //! The replacement shaders (`shaders/replace/`, its `README.md`) are loaded
 //! by the layer from `target/shader-replace/`, compiled. They are compiled
 //! here so that no build of the program leaves them out or behind their
-//! sources: each `<16 hex>.<stage>.hlsl` into `<16 hex>.<stage>.dxil` when
+//! sources: each `<16 hex>.<stage>.hlsl` into `<16 hex>.<stage>.spv` when
 //! that is missing or older than the source or than any include (`*.hlsli`,
 //! `*.h` under `shaders/`); and a `.views` or `.interface` file beside a
 //! source is copied beside the output. A file that fails, or is misnamed,
 //! fails the build.
 //!
-//! The compiler is dxc: the one `DXC` names, else on a Windows host the
-//! newest of the Windows Kits, else `dxc` on the path. Flags: `-O3` (dxc's
-//! default, stated); validation on, which also writes the container's hash
-//! (native D3D12 refuses a container without one outside developer mode);
-//! `-Qstrip_reflect` drops the reflection part, which no runtime reads.
+//! The compiler is a dxc that writes SPIR-V: the one `LARP_DXC_SPIRV` or
+//! `DXC` names, else the Vulkan SDK's (`VULKAN_SDK`), else `dxc` on the path
+//! (the Windows Kits' dxc writes none). Where there is none the build says
+//! so and the translation runs for those programs. The flags and binding
+//! rule are `larp-spirv`'s (`docs/vulkan-port.md`): register space n is
+//! set n, binding = register + 0/256/512/768 by class, the pixel stage's
+//! 1024 further on but its `b0` (binding 1).
 //! `191ecaed66eea3b1.compute` is also built `-Od` into `nvidia-od/`, for RTX 50 cards on drivers 616 to 620.
 //!
 //! The script runs again when anything under `shaders/` changes, and when
@@ -65,34 +67,57 @@ fn newest_include(dir: &Path, newest: &mut Option<SystemTime>) {
     }
 }
 
-fn dxc() -> PathBuf {
-    if let Some(named) = std::env::var_os("DXC").filter(|d| !d.is_empty()) {
-        return named.into();
-    }
-    #[cfg(windows)]
-    {
-        let kits = Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin");
-        let mut found: Vec<PathBuf> = std::fs::read_dir(kits)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|version| version.path().join("x64").join("dxc.exe"))
-            .filter(|exe| exe.is_file())
-            .collect();
-        found.sort();
-        if let Some(newest) = found.pop() {
-            return newest;
+/// The first dxc among the candidates that writes SPIR-V.
+fn dxc() -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    for var in ["LARP_DXC_SPIRV", "DXC"] {
+        if let Some(p) = std::env::var_os(var).filter(|p| !p.is_empty()) {
+            candidates.push(p.into());
         }
     }
-    "dxc".into()
+    if let Some(sdk) = std::env::var_os("VULKAN_SDK") {
+        let bin = Path::new(&sdk).join("bin");
+        candidates.push(bin.join("dxc.exe"));
+        candidates.push(bin.join("dxc"));
+    }
+    candidates.push("dxc".into());
+    candidates.into_iter().find(|dxc| {
+        Command::new(dxc).arg("--help").output().is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("-spirv"))
+    })
+}
+
+/// dxc's flags for a module of stage `profile`: SPIR-V for Vulkan 1.3, D3D's buffer layout, the
+/// entry `main`, and the binding rule.
+fn flags(profile: &str) -> Vec<&'static str> {
+    let (b, t, u, s) = if profile.starts_with("ps_") { ("1", "1280", "1536", "1792") } else { ("0", "256", "512", "768") };
+    let mut flags = vec![
+        "-nologo",
+        "-spirv",
+        "-fspv-target-env=vulkan1.3",
+        "-fvk-use-dx-layout",
+        "-fspv-entrypoint-name=main",
+        "-HV",
+        "2021",
+        "-fvk-bind-resource-heap",
+        "0",
+        "2",
+        "-fvk-bind-sampler-heap",
+        "0",
+        "3",
+    ];
+    for (flag, shift) in [("-fvk-b-shift", b), ("-fvk-t-shift", t), ("-fvk-u-shift", u), ("-fvk-s-shift", s)] {
+        flags.extend([flag, shift, "all"]);
+    }
+    flags
 }
 
 /// One file compiled; written beside the output and renamed, so a reader
 /// never sees half a file, and on failure the old output stays.
 fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, opt: &str) -> Result<(), String> {
-    let part = to.with_extension("dxil.part");
+    let part = to.with_extension("spv.part");
     let run = Command::new(dxc)
-        .args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", opt, "-Qstrip_reflect"])
+        .args(flags(profile))
+        .args(["-T", profile, "-E", "main", opt])
         .arg(from)
         .arg("-Fo")
         .arg(&part)
@@ -118,7 +143,9 @@ fn replacements() {
     let out = repo.join("target").join("shader-replace");
     println!("cargo:rerun-if-changed={}", shaders.display());
     println!("cargo:rerun-if-changed={}", out.display());
-    println!("cargo:rerun-if-env-changed=DXC");
+    for var in ["LARP_DXC_SPIRV", "DXC", "VULKAN_SDK"] {
+        println!("cargo:rerun-if-env-changed={var}");
+    }
     // The folder is made even with no sources: the layer starts with it empty, and runs the
     // translation for every program.
     std::fs::create_dir_all(&out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
@@ -135,7 +162,7 @@ fn replacements() {
     }
     let mut include = None;
     newest_include(&shaders, &mut include);
-    let mut compiler: Option<PathBuf> = None;
+    let mut compiler: Option<Option<PathBuf>> = None;
     let mut failed: Vec<String> = Vec::new();
     for path in &files {
         let (Some(name), Some(kind)) =
@@ -162,17 +189,24 @@ fn replacements() {
         }
         // The tiled cascade shadow program is also built -Od, into nvidia-od\: NVIDIA's compiler runs out of
         // memory on the -O3 build on RTX 50 cards with drivers 616 to 620 (larp-gpu `shader_replace`).
-        let mut builds = vec![(out.join(format!("{name}.dxil")), "-O3")];
+        let mut builds = vec![(out.join(format!("{name}.spv")), "-O3")];
         if name == "191ecaed66eea3b1.compute" {
             let od = out.join("nvidia-od");
             std::fs::create_dir_all(&od).unwrap_or_else(|e| panic!("{}: {e}", od.display()));
-            builds.push((od.join(format!("{name}.dxil")), "-Od"));
+            builds.push((od.join(format!("{name}.spv")), "-Od"));
         }
         for (to, opt) in builds {
             if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
                 continue;
             }
-            if let Err(e) = compile(compiler.get_or_insert_with(dxc), path, &to, profile, opt) {
+            let Some(dxc) = compiler.get_or_insert_with(dxc) else {
+                println!(
+                    "cargo:warning=no dxc that writes SPIR-V (LARP_DXC_SPIRV, DXC, VULKAN_SDK, PATH): the replacement \
+                     shaders are not compiled, and the translation runs for those programs"
+                );
+                return;
+            };
+            if let Err(e) = compile(dxc, path, &to, profile, opt) {
                 failed.push(e);
             }
         }

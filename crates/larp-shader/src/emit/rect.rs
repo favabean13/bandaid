@@ -63,6 +63,13 @@ pub fn rect_list_gs(vs: &[u8], ps: Option<&[u8]>) -> Result<Vec<u8>, ShaderError
     Ok(build(outputs, &wanted)?.finish())
 }
 
+/// [`rect_list_gs`] for a Vulkan host, as SPIR-V, from the vertex and pixel
+/// shaders' translations (`translate_spirv`).
+pub fn rect_list_gs_for(vs: &super::HostShader, ps: Option<&super::HostShader>) -> Result<Vec<u32>, ShaderError> {
+    let ps_inputs = ps.map_or(&[][..], |ps| &ps.signature.inputs[..]);
+    rect_list_gs_spirv(vs.signature.outputs.clone(), ps_inputs)
+}
+
 /// [`rect_list_gs`] for a Vulkan host, as SPIR-V, from the vertex shader's
 /// outputs and the pixel shader's inputs (none without a pixel shader).
 pub(crate) fn rect_list_gs_spirv(

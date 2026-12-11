@@ -120,13 +120,14 @@ mod threading;
 pub mod validator;
 mod wave;
 
+use container::SigElement;
 use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
 pub use lower::{host_uses_wave32, set_host_max_wave};
-pub use rect::rect_list_gs;
+pub use rect::{rect_list_gs, rect_list_gs_for};
 /// Where the SPIR-V translation binds the pixel stage's user data (set 0; every other stage's is at
 /// binding 0).
 pub use bitcode::to_spirv::{PIXEL_SHIFT, PIXEL_USER_DATA_BINDING};
@@ -354,6 +355,9 @@ pub struct HostShader {
     pub dxil: Vec<u8>,
     /// The SPIR-V module for a Vulkan host ([`translate_spirv`]); empty for D3D12.
     pub spirv: Vec<u32>,
+    /// The stage's interface as the host links it: what a stage made to link with this one
+    /// reads ([`rect_list_gs_for`], [`quad_mask_ps_for`]), with no container to parse.
+    pub signature: Signature,
     /// The user-data dwords the shader reads.
     pub user_data: Vec<UserData>,
     /// Immediate samplers: the four sampler words of `s<n>`.
@@ -414,6 +418,55 @@ pub struct HostShader {
 /// The entry of [`HostShader::slot_views`] that stands for every entry of
 /// its table.
 pub const EVERY_ENTRY: u32 = u32::MAX;
+
+/// A translated stage's input and output signature elements ([`HostShader::signature`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Signature {
+    pub(crate) inputs: Vec<SigElement>,
+    pub(crate) outputs: Vec<SigElement>,
+}
+
+impl Signature {
+    /// Appends the signature to `out` ([`Signature::decode`] reads it back).
+    pub fn encode(&self, out: &mut Vec<u8>) {
+        for list in [&self.inputs, &self.outputs] {
+            out.extend((list.len() as u32).to_le_bytes());
+            for e in list {
+                out.extend((e.name.len() as u32).to_le_bytes());
+                out.extend(e.name.as_bytes());
+                out.extend(e.index.to_le_bytes());
+                out.extend(e.row.unwrap_or(u32::MAX).to_le_bytes());
+                out.extend([e.kind, e.comp, e.interp, e.col, e.cols, e.usage, u8::from(e.half)]);
+            }
+        }
+    }
+
+    /// A signature [`Signature::encode`] wrote at the start of `bytes`, which is advanced past it.
+    pub fn decode(bytes: &mut &[u8]) -> Option<Self> {
+        fn take<'a>(bytes: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
+            let (head, rest) = bytes.split_at_checked(n)?;
+            *bytes = rest;
+            Some(head)
+        }
+        let word = |bytes: &mut &[u8]| Some(u32::from_le_bytes(take(bytes, 4)?.try_into().ok()?));
+        let mut list = || -> Option<Vec<SigElement>> {
+            let n = word(bytes)? as usize;
+            let mut out = Vec::with_capacity(n.min(64));
+            for _ in 0..n {
+                let len = word(bytes)? as usize;
+                let name = String::from_utf8(take(bytes, len)?.to_vec()).ok()?;
+                let index = word(bytes)?;
+                let row = Some(word(bytes)?).filter(|&r| r != u32::MAX);
+                let &[kind, comp, interp, col, cols, usage, half] = take(bytes, 7)? else { return None };
+                out.push(SigElement { name, index, kind, comp, interp, row, col, cols, usage, half: half != 0 });
+            }
+            Some(out)
+        };
+        let inputs = list()?;
+        let outputs = list()?;
+        Some(Self { inputs, outputs })
+    }
+}
 
 impl HostShader {
     /// Size of the user-data buffer the shader declares, in dwords (a
@@ -493,6 +546,7 @@ pub fn translate_native_spirv(native: &NativeProgram) -> Result<HostShader, Shad
         stage: native.stage,
         dxil: l.dxil,
         spirv: l.spirv.unwrap_or_else(|| Err("not lowered for SPIR-V".into())).map_err(ShaderError::Spirv)?,
+        signature: l.signature,
         user_data: l.user_data,
         static_samplers: l.samplers.iter().map(|&w| StaticSampler::from_words(w)).collect(),
         samplers: l.samplers,
@@ -541,6 +595,16 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
         Some(part) => signature(part.data)?,
         None => Vec::new(),
     };
+    quad_mask_ps_of(outputs)
+}
+
+/// [`quad_mask_ps`] for a Vulkan host, from the first stage's translation ([`translate_spirv`]).
+pub fn quad_mask_ps_for(first: &HostShader) -> Result<HostShader, ShaderError> {
+    lower::with_spirv(|| quad_mask_ps_of(first.signature.outputs.clone()))
+}
+
+/// [`quad_mask_ps`] from the first stage's outputs.
+fn quad_mask_ps_of(outputs: Vec<SigElement>) -> Result<HostShader, ShaderError> {
     let mut position = outputs
         .into_iter()
         .find(|e| e.kind == 3)
@@ -557,11 +621,13 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
     let mask = s.m.extract(b, r, 0);
     s.kill_by_quad_mask(b, 0, mask);
     s.m.terminate(b, bitcode::Term::Ret);
+    let signature = Signature { inputs: s.inputs.clone(), outputs: s.outputs.clone() };
     let (dxil, spirv) = written(s)?;
     Ok(HostShader {
         stage: HwStage::Ps,
         dxil,
         spirv,
+        signature,
         user_data: vec![UserData { index: 0, slot: 0, root: RootType::Other(USER_QUAD_MASK), dword: 0 }],
         samplers: Vec::new(),
         static_samplers: Vec::new(),
@@ -1196,6 +1262,7 @@ fn emit_program(
             Some(r) => r.map_err(ShaderError::Spirv)?,
             None => Vec::new(),
         },
+        signature: l.signature,
         user_data: l.user_data,
         static_samplers: l
             .samplers
@@ -1364,4 +1431,36 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
         });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod signature_tests {
+    use super::{SigElement, Signature};
+
+    #[test]
+    fn signature_round_trips() {
+        let element = |name: &str, row: Option<u32>, half: bool| SigElement {
+            name: name.into(),
+            index: 2,
+            kind: 3,
+            comp: 9,
+            interp: 4,
+            row,
+            col: 1,
+            cols: 3,
+            usage: 0b101,
+            half,
+        };
+        let s = Signature {
+            inputs: vec![element("TEXCOORD", Some(5), true)],
+            outputs: vec![element("SV_Position", None, false), element("COLOR", Some(0), false)],
+        };
+        let mut bytes = Vec::new();
+        s.encode(&mut bytes);
+        bytes.extend([0xaa, 0xbb]);
+        let mut at = &bytes[..];
+        assert_eq!(Signature::decode(&mut at), Some(s));
+        assert_eq!(at, [0xaa, 0xbb]);
+        assert_eq!(Signature::decode(&mut &bytes[..3]), None);
+    }
 }
