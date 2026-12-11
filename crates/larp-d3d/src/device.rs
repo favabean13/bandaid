@@ -194,6 +194,26 @@ impl AdapterParam for &IDXGIAdapter {
 
 /// The device options every device is made with here: surfaces where there are windows,
 /// validation and breadcrumbs where they were asked for.
+/// Instance and device extensions a vendor's library needs on the devices made from here on
+/// ([`ask_extensions`]).
+static ASKED: std::sync::Mutex<(Vec<std::ffi::CString>, Vec<std::ffi::CString>)> =
+    std::sync::Mutex::new((Vec::new(), Vec::new()));
+
+/// Asks for `instance` and `device` extensions on the devices made from here on, each where the
+/// system has it: what NGX lists for DLSS, `VK_NV_device_diagnostics_config` for Aftermath
+/// (which `larp-vk` then configures). Call before `D3D12CreateDevice`.
+pub fn ask_extensions(instance: &[&std::ffi::CStr], device: &[&std::ffi::CStr]) {
+    let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
+    let (instances, devices) = &mut *asked;
+    for (list, names) in [(instances, instance), (devices, device)] {
+        for &n in names {
+            if !list.iter().any(|e| e.as_c_str() == n) {
+                list.push(n.to_owned());
+            }
+        }
+    }
+}
+
 pub fn device_options() -> larp_vk::DeviceOptions {
     #[cfg(windows)]
     let mut o = larp_vk::DeviceOptions::for_display(raw_window_handle::RawDisplayHandle::Windows(
@@ -204,6 +224,9 @@ pub fn device_options() -> larp_vk::DeviceOptions {
     let mut o = larp_vk::DeviceOptions::headless();
     o.validation |= crate::debug::VALIDATION.load(Ordering::Relaxed);
     o.breadcrumbs |= crate::debug::BREADCRUMBS.load(Ordering::Relaxed);
+    let asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
+    o.extra_instance_extensions.extend(asked.0.iter().cloned());
+    o.extra_device_extensions.extend(asked.1.iter().cloned());
     o
 }
 

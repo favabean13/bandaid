@@ -22,15 +22,14 @@
 //!
 //! Built only with the `aftermath` feature. The library is looked for in
 //! `LARP_AFTERMATH_PATH`, else beside the program. Nothing is loaded
-//! without the switch. Not under Wine, where
-//! D3D12 is vkd3d-proton and not NVIDIA's driver: the library loads there
-//! and refuses to enable crash dumps (driver version not supported, in a
-//! bare prefix of Proton's Wine).
+//! without the switch.
 //!
-//! The driver's features asked for: resource tracking and the shaders'
-//! debug information. Not its shader error reporting, with which the card
-//! stops at reads it otherwise lets pass; not event markers, which the
-//! layer does not set; not call stacks.
+//! The dumps watched are Vulkan's. The device is made with
+//! `VK_NV_device_diagnostics_config` (asked for through
+//! `larp_d3d::ask_extensions`, configured by `larp-vk`): resource tracking,
+//! the shaders' debug information and the driver's own checkpoints. Not
+//! its shader error reporting, with which the card stops at reads it
+//! otherwise lets pass; not call stacks.
 
 use std::ffi::{c_char, c_void};
 use std::os::windows::ffi::OsStrExt;
@@ -38,24 +37,19 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use larp_d3d::ID3D12Device;
-use larp_d3d::Interface;
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
 /// `GFSDK_Aftermath_Version_API`: the library refuses another.
 const API: u32 = 0x21B;
 const DLL: &str = "GFSDK_Aftermath_Lib.x64.dll";
 
-/// `GFSDK_Aftermath_GpuCrashDumpWatchedApiFlags_DX`.
-const WATCH_DX: u32 = 0x1;
+/// `GFSDK_Aftermath_GpuCrashDumpWatchedApiFlags_Vulkan`.
+const WATCH_VULKAN: u32 = 0x2;
 /// `GFSDK_Aftermath_GpuCrashDumpFeatureFlags_DeferDebugInfoCallbacks`: the
 /// library keeps the shaders' debug information and hands over, at a dump,
 /// only that of the shaders in it (else one call for every shader the
 /// driver compiles).
 const DEFER_DEBUG_INFO: u32 = 0x1;
-/// `GFSDK_Aftermath_FeatureFlags_EnableResourceTracking` and
-/// `_GenerateShaderDebugInfo`.
-const FEATURES: u32 = 0x2 | 0x8;
 /// `GFSDK_Aftermath_GpuCrashDumpDecoderFlags_ALL_INFO` without
 /// `_SHADER_MAPPING_INFO`.
 const DECODE: u32 = 0x3FFF & !0x100;
@@ -82,8 +76,6 @@ type DescriptionCb = unsafe extern "C" fn(AddDescription, *mut c_void);
 /// The library with crash dumps enabled, and the dumps' folder.
 struct Lib {
     folder: PathBuf,
-    /// `GFSDK_Aftermath_DX12_Initialize(version, flags, device)`.
-    initialize: unsafe extern "C" fn(u32, u32, *mut c_void) -> u32,
     /// `GFSDK_Aftermath_GetCrashDumpStatus(out status)`.
     status: unsafe extern "C" fn(*mut u32) -> u32,
     /// `GFSDK_Aftermath_GetShaderDebugInfoIdentifier(version, data, size, out id)`.
@@ -209,7 +201,6 @@ pub(crate) fn enable() {
     ) -> u32 = export!("GFSDK_Aftermath_EnableGpuCrashDumps");
     let lib = Lib {
         folder: folder.clone(),
-        initialize: export!("GFSDK_Aftermath_DX12_Initialize"),
         status: export!("GFSDK_Aftermath_GetCrashDumpStatus"),
         identifier: export!("GFSDK_Aftermath_GetShaderDebugInfoIdentifier"),
         create_decoder: export!("GFSDK_Aftermath_GpuCrashDump_CreateDecoder"),
@@ -223,7 +214,7 @@ pub(crate) fn enable() {
     let result = unsafe {
         enable(
             API,
-            WATCH_DX,
+            WATCH_VULKAN,
             DEFER_DEBUG_INFO,
             Some(on_dump),
             Some(on_debug_info),
@@ -236,26 +227,12 @@ pub(crate) fn enable() {
         tracing::warn!("Aftermath: crash dumps were not enabled: {}; off", said(result));
         return;
     }
+    larp_d3d::ask_extensions(&[], &[c"VK_NV_device_diagnostics_config", c"VK_NV_device_diagnostic_checkpoints"]);
+    tracing::debug!(
+        folder = %lib.folder.display(),
+        "Aftermath: on; the driver tracks resources and keeps the shaders' debug information, and a fault's dump goes to the folder"
+    );
     let _ = LIB.set(lib);
-}
-
-/// Asks the driver for its features on the host device, just made (the
-/// driver tracks the resources made after this).
-pub(crate) fn initialize(device: &ID3D12Device) {
-    let Some(lib) = LIB.get() else { return };
-    // SAFETY: the call as the header declares it, on a live device.
-    let result = unsafe { (lib.initialize)(API, FEATURES, device.as_raw()) };
-    if ok(result) {
-        tracing::debug!(
-            folder = %lib.folder.display(),
-            "Aftermath: on; the driver tracks resources and keeps the shaders' debug information, and a fault's dump goes to the folder"
-        );
-    } else {
-        tracing::warn!(
-            "Aftermath: the device did not take it: {}; a dump, if one comes, has the fault alone",
-            said(result)
-        );
-    }
 }
 
 /// After the host device was found removed: waits until the driver has

@@ -39,71 +39,31 @@
 //! A tick that builds no frame (a change of the game's state) marks a
 //! simulation whose number no present takes.
 //!
-//! The calls are NVAPI's (`nvapi64.dll`): the driver's own on Windows, and
-//! under Proton dxvk-nvapi's, which hands them to vkd3d-proton's low latency
-//! device (`VK_NV_low_latency2`). dxvk-nvapi numbers the frames anew in the
-//! order it first sees each; vkd3d-proton takes the number 0 as none,
-//! expects the presents' numbers to rise, and gives each submission the
-//! lowest number of a simulation start above the last present's end. Numbers
-//! from one counter, first marked at their ticks and presented in the ticks'
-//! order, meet all of it; where frames of ticks and frames of none mix (into
-//! and out of the loading screen) a present can come out of order, and
-//! vkd3d-proton then leaves it without a number.
+//! The calls are `VK_NV_low_latency2`'s on the swap chain, through
+//! `larp_d3d::latency` (NVAPI's D3D calls in Vulkan's terms). A present
+//! carries the frame of the last present-start marker; the number 0 is none,
+//! and the presents' numbers must rise. Numbers from one counter, first
+//! marked at their ticks and presented in the ticks' order, meet that; where
+//! frames of ticks and frames of none mix (into and out of the loading
+//! screen) a present can come out of order and is then left without a
+//! number.
 //!
 //! The mode is asked for ([`set`]: off, on, or on with boost, which also
 //! holds the card at its highest clock whatever the load) by the layer's
 //! settings, at the start and from its menu while the title runs. What is
 //! asked for is given to the driver by the title's thread that next comes
 //! to a tick, an origin event or a present, so these calls are first made
-//! where the host device is sure to be there. Under Proton NVAPI is not
-//! loaded at all while the mode stays off; on Windows the driver profile
-//! has loaded it before the device.
+//! where the host device is sure to be there.
 
 use std::collections::VecDeque;
-use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Instant;
 
-use larp_d3d::Interface;
+use larp_d3d::latency;
+use larp_vk::{LatencyMarker, LowLatency};
 
-/// NVAPI's functions, by their numbers for `nvapi_QueryInterface`.
-const INITIALIZE: u32 = 0x0150_E828;
-const SET_SLEEP_MODE: u32 = 0xAC1C_A9E0;
-const SLEEP: u32 = 0x852C_D1D2;
-const SET_LATENCY_MARKER: u32 = 0xD998_4C05;
-
-/// `NV_SET_SLEEP_MODE_PARAMS_V1`.
-#[repr(C)]
-struct SleepMode {
-    version: u32,
-    low_latency: u8,
-    boost: u8,
-    /// The shortest frame the driver's sleep allows, 0 for no limit.
-    minimum_interval_us: u32,
-    use_markers: u8,
-    use_min_queue_time: u8,
-    reserved: [u8; 30],
-}
-
-/// `NV_LATENCY_MARKER_PARAMS_V1`.
-#[repr(C)]
-struct Marker {
-    version: u32,
-    frame: u64,
-    kind: u32,
-    reserved0: u64,
-    reserved: [u8; 56],
-}
-
-const _: () = assert!(size_of::<SleepMode>() == 44 && size_of::<Marker>() == 88);
-
-/// A structure's version word: its size, and version 1 above it.
-pub(crate) const fn version<T>() -> u32 {
-    size_of::<T>() as u32 | 1 << 16
-}
-
-/// `NV_LATENCY_MARKER_TYPE`.
+/// `NV_LATENCY_MARKER_TYPE` (Streamline's numbers).
 #[derive(Clone, Copy)]
 #[repr(u32)]
 enum Kind {
@@ -115,12 +75,17 @@ enum Kind {
     PresentEnd = 5,
 }
 
-struct Api {
-    /// The host device (it lives as long as the process), as NVAPI takes it.
-    device: usize,
-    set_sleep_mode: unsafe extern "C" fn(*mut c_void, *mut SleepMode) -> i32,
-    sleep: unsafe extern "C" fn(*mut c_void) -> i32,
-    marker: unsafe extern "C" fn(*mut c_void, *mut Marker) -> i32,
+impl Kind {
+    fn vulkan(self) -> LatencyMarker {
+        match self {
+            Kind::SimulationStart => LatencyMarker::SimulationStart,
+            Kind::SimulationEnd => LatencyMarker::SimulationEnd,
+            Kind::SubmitStart => LatencyMarker::SubmitStart,
+            Kind::SubmitEnd => LatencyMarker::SubmitEnd,
+            Kind::PresentStart => LatencyMarker::PresentStart,
+            Kind::PresentEnd => LatencyMarker::PresentEnd,
+        }
+    }
 }
 
 /// What the driver's low latency mode is asked to be.
@@ -133,9 +98,6 @@ pub enum Mode {
     Boost = 2,
 }
 
-/// NVAPI's calls, or why there are none; looked for when the mode is first
-/// asked to be on.
-static API: OnceLock<Result<Api, String>> = OnceLock::new();
 /// The mode asked for, the one last given to the driver (`NONE` before the
 /// first), and whether the driver has the mode on.
 static WANTED: AtomicU8 = AtomicU8::new(Mode::Off as u8);
@@ -154,19 +116,19 @@ pub fn status() -> String {
     if GIVEN.load(Relaxed) != wanted {
         return "Given to the driver at the title's next frame.".to_owned();
     }
-    match API.get() {
-        Some(Err(why)) if wanted != Mode::Off as u8 => format!("Not there: {why}."),
-        _ if wanted != Mode::Off as u8 && !ACTIVE.load(Relaxed) => "The driver refused the mode.".to_owned(),
-        _ => String::new(),
+    if wanted != Mode::Off as u8 && !ACTIVE.load(Relaxed) {
+        "Not there: the card's driver has no low latency mode (VK_NV_low_latency2).".to_owned()
+    } else {
+        String::new()
     }
 }
 
 /// Where the calls go: Streamline's where it is set up
 /// (`crate::streamline`: DLSS frame generation needs Reflex to go through
-/// it), else NVAPI's.
+/// it), else the swap chain's (`larp_d3d::latency`).
 #[derive(Clone, Copy)]
 enum Backend {
-    Nvapi(&'static Api),
+    Vulkan,
     Streamline,
     /// Streamline's Reflex and PCL as Skodar loaded them (`crate::skodar`).
     Skodar,
@@ -188,7 +150,7 @@ fn api() -> Option<Backend> {
     if crate::skodar::reflex_ready() {
         return Some(Backend::Skodar);
     }
-    API.get()?.as_ref().ok().map(Backend::Nvapi)
+    Some(Backend::Vulkan)
 }
 
 /// The frame the present being made carries (0: none), for its constants
@@ -241,113 +203,33 @@ fn give(wanted: u8) {
         GIVEN.store(wanted, Relaxed);
         return;
     }
-    // Off with NVAPI never loaded: nothing to tell the driver.
-    let api = if on { Some(API.get_or_init(load)) } else { API.get() };
-    let active = match api {
+    let boost = wanted == Mode::Boost as u8;
+    let host = crate::host::host();
+    let active = match host {
+        Some(host) => {
+            let given = latency::set_sleep_mode(&host.device, LowLatency { on, boost, minimum_interval_us: 0 });
+            match (given, on) {
+                (false, true) => {
+                    tracing::info!("Reflex: not available: the card's driver has no low latency mode (VK_NV_low_latency2)");
+                    false
+                }
+                (true, true) => {
+                    tracing::info!(
+                        boost,
+                        "Reflex: low latency mode on; the update thread sleeps before each game tick for as long as the driver says"
+                    );
+                    true
+                }
+                (_, false) => {
+                    tracing::info!("Reflex: low latency mode off");
+                    false
+                }
+            }
+        }
         None => false,
-        Some(Err(why)) => {
-            if on {
-                tracing::info!("Reflex: not available: {why}");
-            }
-            false
-        }
-        Some(Ok(api)) => {
-            let boost = wanted == Mode::Boost as u8;
-            let mut mode = SleepMode {
-                version: version::<SleepMode>(),
-                low_latency: u8::from(on),
-                boost: u8::from(boost),
-                minimum_interval_us: 0,
-                use_markers: 1,
-                use_min_queue_time: 0,
-                reserved: [0; 30],
-            };
-            // SAFETY: the host device and a structure of the version it
-            // names. The mode is the device's: a swap chain made later
-            // takes it.
-            let status = unsafe { (api.set_sleep_mode)(api.device as *mut c_void, &mut mode) };
-            if status != 0 {
-                tracing::warn!(status, "Reflex: NvAPI_D3D_SetSleepMode refused the low latency mode (status -3: the driver has none)");
-                false
-            } else if on {
-                tracing::info!(
-                    boost,
-                    "Reflex: low latency mode on; the update thread sleeps before each game tick for as long as the driver says"
-                );
-                true
-            } else {
-                tracing::info!("Reflex: low latency mode off");
-                false
-            }
-        }
     };
     ACTIVE.store(active, Relaxed);
     GIVEN.store(wanted, Relaxed);
-}
-
-/// NVAPI's one export, which takes a function's number and returns the
-/// function or null.
-pub(crate) type Query = unsafe extern "C" fn(u32) -> *mut c_void;
-
-/// NVAPI (`nvapi64.dll`), loaded and initialised: its export, for this
-/// module's calls. `Err`
-/// where the library or its driver is not there.
-pub(crate) fn interface() -> Result<Query, String> {
-    static QUERY: OnceLock<Result<Query, String>> = OnceLock::new();
-    QUERY
-        .get_or_init(|| {
-            use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-            let name: Vec<u16> = "nvapi64.dll\0".encode_utf16().collect();
-            // SAFETY: a terminated name.
-            let module = unsafe { LoadLibraryW(name.as_ptr()) };
-            if module.is_null() {
-                return Err("no nvapi64.dll: the card's driver is not NVIDIA's".into());
-            }
-            // SAFETY: a loaded module and a terminated name.
-            let query = unsafe { GetProcAddress(module, c"nvapi_QueryInterface".as_ptr().cast()) }
-                .ok_or("nvapi64.dll has no nvapi_QueryInterface")?;
-            // SAFETY: the export is of that signature.
-            let query: Query = unsafe { std::mem::transmute(query) };
-            // SAFETY: as above.
-            let initialize = unsafe { query(INITIALIZE) };
-            if initialize.is_null() {
-                return Err("NVAPI has no NvAPI_Initialize".into());
-            }
-            // SAFETY: NVAPI's initialisation, which takes nothing.
-            let status = unsafe { std::mem::transmute::<*mut c_void, unsafe extern "C" fn() -> i32>(initialize)() };
-            if status != 0 {
-                return Err(format!("NvAPI_Initialize: status {status}"));
-            }
-            Ok(query)
-        })
-        .clone()
-}
-
-fn load() -> Result<Api, String> {
-    let host = crate::host::host().ok_or("no host device")?;
-    crate::vendor::nvidia_only()?;
-    let query = interface()?;
-    let find = |id: u32, name: &str| {
-        // SAFETY: NVAPI's export ([`Query`]).
-        let f = unsafe { query(id) };
-        if f.is_null() { Err(format!("NVAPI has no {name}")) } else { Ok(f) }
-    };
-    // SAFETY: each is NVAPI's function of that number, with its signature
-    // from NVAPI's header.
-    let (set_sleep_mode, sleep, marker) = unsafe {
-        (
-            std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void, *mut SleepMode) -> i32>(find(
-                SET_SLEEP_MODE,
-                "NvAPI_D3D_SetSleepMode",
-            )?),
-            std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void) -> i32>(find(SLEEP, "NvAPI_D3D_Sleep")?),
-            std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void, *mut Marker) -> i32>(find(
-                SET_LATENCY_MARKER,
-                "NvAPI_D3D_SetLatencyMarker",
-            )?),
-        )
-    };
-    Ok(Api { device: host.device.as_raw() as usize, set_sleep_mode, sleep, marker })
 }
 
 /// The counter the frames' numbers come from (the first is 1).
@@ -404,11 +286,7 @@ fn mark(api: Backend, frame: u64, kind: Kind) {
     let given = match api {
         Backend::Streamline => crate::streamline::marker(kind as u32, frame),
         Backend::Skodar => crate::skodar::reflex_marker(kind as u32, frame) == 0,
-        Backend::Nvapi(api) => {
-            let mut marker = Marker { version: version::<Marker>(), frame, kind: kind as u32, reserved0: 0, reserved: [0; 56] };
-            // SAFETY: the host device and a structure of the version it names.
-            unsafe { (api.marker)(api.device as *mut c_void, &mut marker) == 0 }
-        }
+        Backend::Vulkan => latency::marker(frame, kind.vulkan()),
     };
     if !given {
         REFUSED.fetch_add(1, Relaxed);
@@ -427,8 +305,7 @@ pub fn tick_begin() {
         let slept_ok = match api {
             Backend::Streamline => crate::streamline::reflex_sleep(frame),
             Backend::Skodar => crate::skodar::reflex_sleep(frame) == 0,
-            // SAFETY: the host device.
-            Backend::Nvapi(api) => unsafe { (api.sleep)(api.device as *mut c_void) == 0 },
+            Backend::Vulkan => latency::sleep(),
         };
         if !slept_ok {
             REFUSED.fetch_add(1, Relaxed);

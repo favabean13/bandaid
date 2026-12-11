@@ -2093,8 +2093,6 @@ fn create() -> windows::core::Result<Host> {
         crate::streamline::init(&device);
         // Before anything else has a static sampler.
         crate::pipeline::samplers::prime(&device);
-        #[cfg(feature = "aftermath")]
-        crate::aftermath::initialize(&device);
         enhanced_barriers(&device)?;
         // bandaid, a test switch (`LARP_D3D12_BACKGROUND=0`; after darner's `DARNER_D3D12_BACKGROUND`, its
         // `darner-gpu` `host.rs`): the runtime's background work is switched off for this run, to tell whether

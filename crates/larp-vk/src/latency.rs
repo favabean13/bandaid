@@ -14,6 +14,7 @@
 //! each is nothing, as on D3D12 where NVAPI is not there: the mode reads as off and nothing
 //! sleeps.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use ash::vk;
@@ -67,7 +68,7 @@ pub(crate) struct Latency {
     loader: Option<ash::nv::low_latency2::Device>,
     mode: LowLatency,
     /// The timeline the driver signals at the end of a sleep, and the sleeps so far.
-    sleep: Option<Fence>,
+    sleep: Option<Arc<Fence>>,
     slept: u64,
     /// The last frame number given to a present (they must grow).
     presented: u64,
@@ -149,23 +150,33 @@ impl Swapchain {
     /// `NvAPI_D3D_Sleep`: waits for as long as the driver says, up to `timeout`, before a frame
     /// begins. False where nothing slept (no mode on, or the device has none).
     pub fn latency_sleep(&mut self, timeout: Option<Duration>) -> Result<bool> {
+        match self.latency_sleep_begin()? {
+            Some((sleep, value)) => sleep.wait(value, timeout),
+            None => Ok(false),
+        }
+    }
+
+    /// [`Swapchain::latency_sleep`]'s first half, for a caller that must not hold the swap chain
+    /// while it waits (its presents go on meanwhile): the sleep asked of the driver, and the
+    /// timeline and value the driver signals when it ends. None where nothing sleeps.
+    pub fn latency_sleep_begin(&mut self) -> Result<Option<(Arc<Fence>, u64)>> {
         let Some(loader) = &self.latency.loader else {
-            return Ok(false);
+            return Ok(None);
         };
         if !self.latency.mode.on {
-            return Ok(false);
+            return Ok(None);
         }
         if self.latency.sleep.is_none() {
-            self.latency.sleep = Some(Fence::new(&self.device, 0)?);
+            self.latency.sleep = Some(Arc::new(Fence::new(&self.device, 0)?));
         }
-        let sleep = self.latency.sleep.as_ref().expect("made above");
+        let sleep = self.latency.sleep.clone().expect("made above");
         let value = self.latency.slept + 1;
         let info = vk::LatencySleepInfoNV::default()
             .signal_semaphore(sleep.raw)
             .value(value);
         unsafe { loader.latency_sleep(self.raw, &info) }.map_err(vk_err("vkLatencySleepNV"))?;
         self.latency.slept = value;
-        sleep.wait(value, timeout)
+        Ok(Some((sleep, value)))
     }
 
     /// `NvAPI_D3D_SetLatencyMarker` of frame `frame` (the number its present is given,

@@ -662,13 +662,15 @@ impl SwapChain {
             done,
             stale: false,
         };
-        Ok(IDXGISwapChain(Arc::new(SwapChain {
+        let made = Arc::new(SwapChain {
             common: Common::default(),
             factory,
             queue,
             window,
             chain: Mutex::new(chain),
-        })))
+        });
+        latency::made(&made);
+        Ok(IDXGISwapChain(made))
     }
 
     fn chain(&self) -> std::sync::MutexGuard<'_, Chain> {
@@ -768,8 +770,12 @@ impl SwapChain {
         let Some(raw) = shown else { return Ok(()) };
         let value = c.presents;
         c.lists[slot].1 = value;
-        let fits =
-            c.vk.present_after(&[raw], &[(&queue.timeline, drawn)], &[(&c.done, value)], 0);
+        let fits = c.vk.present_after(
+            &[raw],
+            &[(&queue.timeline, drawn)],
+            &[(&c.done, value)],
+            latency::presenting(),
+        );
         c.stale = !device.check(fits)?;
         Ok(())
     }
@@ -923,5 +929,112 @@ impl IDXGISwapChain {
     /// The frame latency: Vulkan's acquire holds the application back as DXGI's does.
     pub unsafe fn SetMaximumFrameLatency(&self, _frames: u32) -> Result<()> {
         Ok(())
+    }
+}
+
+/// Reflex on the facade: what `NvAPI_D3D_SetSleepMode`, `NvAPI_D3D_Sleep` and
+/// `NvAPI_D3D_SetLatencyMarker` do with a D3D12 device, done with `VK_NV_low_latency2` on the
+/// device's swap chain (Vulkan's low latency mode is the swap chain's): the latest made, which
+/// takes the mode given before it. A present carries the frame of the last `PresentStart` marker.
+/// Each answers false where the device has no low latency mode, as NVAPI where its driver has
+/// none.
+pub mod latency {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::sync::{Arc, Mutex, Weak};
+    use std::time::Duration;
+
+    use larp_vk::{LatencyMarker, LowLatency};
+
+    use super::SwapChain;
+
+    struct State {
+        mode: LowLatency,
+        chain: Weak<SwapChain>,
+    }
+
+    static STATE: Mutex<State> = Mutex::new(State {
+        mode: LowLatency {
+            on: false,
+            boost: false,
+            minimum_interval_us: 0,
+        },
+        chain: Weak::new(),
+    });
+    /// The frame the next present carries (the last `PresentStart` marker's; 0 for none).
+    static PRESENTING: AtomicU64 = AtomicU64::new(0);
+
+    fn state() -> std::sync::MutexGuard<'static, State> {
+        STATE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The swap chain the calls go to.
+    fn chain() -> Option<Arc<SwapChain>> {
+        state().chain.upgrade()
+    }
+
+    /// A swap chain was made: it takes the mode, and the calls from here on.
+    pub(super) fn made(chain: &Arc<SwapChain>) {
+        let mode = {
+            let mut s = state();
+            s.chain = Arc::downgrade(chain);
+            s.mode
+        };
+        if mode != LowLatency::default()
+            && let Err(e) = chain.chain().vk.set_low_latency(mode)
+        {
+            tracing::warn!(error = %e, "low latency mode: not given to the new swap chain");
+        }
+    }
+
+    /// The frame a present carries, taken.
+    pub(super) fn presenting() -> u64 {
+        PRESENTING.swap(0, Relaxed)
+    }
+
+    /// `NvAPI_D3D_SetSleepMode`: whether `device` has the mode (given to the swap chain now, or
+    /// to the next one made).
+    pub fn set_sleep_mode(device: &crate::ID3D12Device, mode: LowLatency) -> bool {
+        if !device.vk().caps.low_latency {
+            return false;
+        }
+        state().mode = mode;
+        match chain() {
+            Some(c) => c.chain().vk.set_low_latency(mode).unwrap_or_else(|e| {
+                tracing::warn!(error = %e, "low latency mode: refused");
+                false
+            }),
+            None => true,
+        }
+    }
+
+    /// `NvAPI_D3D_Sleep`: waits as long as the driver says (at most a second) before a frame
+    /// begins; the swap chain is free meanwhile. Whether it slept.
+    pub fn sleep() -> bool {
+        let Some(c) = chain() else { return false };
+        let begun = c.chain().vk.latency_sleep_begin();
+        match begun {
+            Ok(Some((fence, value))) => fence
+                .wait(value, Some(Duration::from_secs(1)))
+                .unwrap_or(false),
+            Ok(None) => false,
+            Err(e) => {
+                tracing::warn!(error = %e, "low latency sleep: refused");
+                false
+            }
+        }
+    }
+
+    /// `NvAPI_D3D_SetLatencyMarker`. A `PresentStart` also numbers the next present.
+    pub fn marker(frame: u64, marker: LatencyMarker) -> bool {
+        let Some(c) = chain() else { return false };
+        let chain = c.chain();
+        if !chain.vk.has_low_latency() {
+            return false;
+        }
+        chain.vk.latency_marker(frame, marker);
+        if marker == LatencyMarker::PresentStart {
+            PRESENTING.store(frame, Relaxed);
+        }
+        true
     }
 }

@@ -189,6 +189,18 @@ fn choose_automatically() {
 }
 
 pub(crate) fn init() {
+    // Streamline's D3D12 proxies (device, queue, factory) cannot wrap the Vulkan host's objects:
+    // its Vulkan integration (the interposer as the Vulkan loader, `larp_vk::DeviceOptions::loader`)
+    // is not written yet. DLSS frame generation is the layer's own through NGX meanwhile.
+    if crate::dlssfg::skodar_asked() {
+        tracing::warn!("Skodar (Streamline): not on the Vulkan host yet; DLSS frame generation is the layer's own through NGX");
+    }
+    let _ = MISSING.set("Streamline on the Vulkan host is not written yet: DLSS frame generation is the layer's own".into());
+}
+
+/// [`init`] as it was on the D3D12 host, kept for Streamline's Vulkan integration.
+#[allow(dead_code)]
+fn init_d3d12() {
     choose_automatically();
     if !crate::dlssfg::skodar_asked() {
         let _ = MISSING.set("not chosen at the start (frame_generator = skodar in the settings, then a restart)".into());

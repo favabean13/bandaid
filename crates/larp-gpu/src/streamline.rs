@@ -38,6 +38,10 @@
 //! each shown at its time. The frame's number is the one Reflex's markers
 //! carry ([`crate::reflex`]), so the constants and the present match.
 
+// Its loading is off on the Vulkan host ([`init`]); the D3D12 integration is kept for the
+// Vulkan one, which reuses its structures.
+#![allow(dead_code)]
+
 use std::ffi::{CStr, c_char, c_void};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
@@ -359,7 +363,12 @@ pub(crate) fn init(device: &ID3D12Device) {
         );
         return;
     }
-    let found = API.get_or_init(|| load(device));
+    // Streamline's D3D12 manual hooking cannot wrap the Vulkan host's factory and swap chain; its
+    // Vulkan integration (the interposer as the Vulkan loader) is not written yet.
+    let found = API.get_or_init(|| {
+        let _ = device;
+        Err("Streamline on the Vulkan host is not written yet".to_owned())
+    });
     match found {
         Ok(_) => tracing::info!(
             "Streamline: on (LARP_FG_BACKEND=streamline); DLSS frame generation and Reflex go through it, the swap \

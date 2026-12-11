@@ -1106,10 +1106,26 @@ impl Device {
         if opt.swapchain && opt.low_latency {
             f2 = f2.push_next(&mut present_id);
         }
-        let info = vk::DeviceCreateInfo::default()
+        // NVIDIA's Aftermath (asked for by its extension among the extra ones): the driver keeps
+        // the shaders' debug information, tracks resources and sets checkpoints itself.
+        let diagnostics = extra.contains(&ash::nv::device_diagnostics_config::NAME);
+        let mut diagnostics_features =
+            vk::PhysicalDeviceDiagnosticsConfigFeaturesNV::default().diagnostics_config(true);
+        let mut diagnostics_config = vk::DeviceDiagnosticsConfigCreateInfoNV::default().flags(
+            vk::DeviceDiagnosticsConfigFlagsNV::ENABLE_SHADER_DEBUG_INFO
+                | vk::DeviceDiagnosticsConfigFlagsNV::ENABLE_RESOURCE_TRACKING
+                | vk::DeviceDiagnosticsConfigFlagsNV::ENABLE_AUTOMATIC_CHECKPOINTS,
+        );
+        if diagnostics {
+            f2 = f2.push_next(&mut diagnostics_features);
+        }
+        let mut info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queue_infos)
             .enabled_extension_names(&names)
             .push_next(&mut f2);
+        if diagnostics {
+            info = info.push_next(&mut diagnostics_config);
+        }
         let raw =
             unsafe { instance.create_device(pd, &info, None) }.map_err(vk_err("vkCreateDevice"))?;
         let mut made: Vec<((u32, u32), Queue)> = Vec::new();
