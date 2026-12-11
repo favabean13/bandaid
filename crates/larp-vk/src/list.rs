@@ -283,6 +283,9 @@ pub struct List {
     /// Query pools of the list's own (structures' compacted sizes), destroyed when it begins
     /// again.
     pub(crate) pools: Vec<vk::QueryPool>,
+    /// Buffers of the list's own for its run (copies between depth and color go through one),
+    /// let go when it begins again.
+    pub(crate) temporaries: Vec<Buffer>,
     /// Breadcrumbs, with the device's on.
     pub(crate) crumbs: Option<crate::breadcrumbs::Crumbs>,
 }
@@ -328,6 +331,7 @@ impl List {
             compute_pipeline: None,
             scratch: Default::default(),
             pools: Vec::new(),
+            temporaries: Vec::new(),
             crumbs,
         })
     }
@@ -352,6 +356,7 @@ impl List {
         self.draw = DrawState::default();
         self.compute_pipeline = None;
         self.scratch.reset();
+        self.temporaries.clear();
         for p in self.pools.drain(..) {
             unsafe { self.device.raw.destroy_query_pool(p, None) };
         }

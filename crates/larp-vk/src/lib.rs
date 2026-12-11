@@ -22,6 +22,7 @@
 
 mod alloc;
 mod breadcrumbs;
+mod copy;
 pub mod d3d12;
 mod descriptor;
 mod device;
@@ -44,6 +45,7 @@ mod view;
 pub use alloc::{HeapBytes, How, PlacedImage, Placement, SMALL_MOST, TextureHeaps};
 pub use ash::vk;
 pub use breadcrumbs::Breadcrumbs;
+pub use copy::{Box3, Subresource};
 pub use descriptor::{DescriptorHeaps, View};
 pub use device::{
     Caps, Device, DeviceOptions, Handles, MemoryBudget, Queue, QueueKind, SpareQueues,
