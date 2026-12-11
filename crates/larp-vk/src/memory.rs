@@ -77,7 +77,7 @@ unsafe impl Send for Heap {}
 unsafe impl Sync for Heap {}
 
 /// Every use a D3D12 buffer may be put to.
-fn buffer_usage(device: &Device) -> vk::BufferUsageFlags {
+pub(crate) fn buffer_usage(device: &Device) -> vk::BufferUsageFlags {
     use vk::BufferUsageFlags as U;
     let mut u = U::TRANSFER_SRC
         | U::TRANSFER_DST
@@ -185,7 +185,12 @@ impl Heap {
         (!self.mapped.is_null()).then_some(self.mapped)
     }
 
-    fn check(&self, req: &vk::MemoryRequirements, offset: u64, what: &str) -> Result<()> {
+    pub(crate) fn check(
+        &self,
+        req: &vk::MemoryRequirements,
+        offset: u64,
+        what: &str,
+    ) -> Result<()> {
         if req.memory_type_bits >> self.memory_type & 1 == 0 {
             return Err(Error::Other(format!(
                 "{what} cannot live in a {:?} heap's memory type",
@@ -218,8 +223,11 @@ pub struct Buffer {
     pub size: u64,
     /// The buffer's GPU address (`GetGPUVirtualAddress`).
     pub address: u64,
-    pub heap: Arc<Heap>,
+    /// The heap it lies in; none for a reserved buffer, whose memory is mapped tile by tile
+    /// (`crate::sparse`).
+    pub heap: Option<Arc<Heap>>,
     pub offset: u64,
+    pub(crate) device: Arc<Device>,
 }
 
 impl Buffer {
@@ -249,8 +257,9 @@ impl Buffer {
             raw,
             size,
             address,
-            heap: heap.clone(),
+            heap: Some(heap.clone()),
             offset,
+            device: device.clone(),
         })
     }
 
@@ -282,7 +291,7 @@ impl Buffer {
         reason = "mapped memory, which the caller vouches for"
     )]
     pub unsafe fn mapped(&self) -> Option<&mut [u8]> {
-        let p = self.heap.mapped()?;
+        let p = self.heap.as_ref()?.mapped()?;
         Some(unsafe {
             std::slice::from_raw_parts_mut(p.add(self.offset as usize), self.size as usize)
         })
@@ -291,7 +300,7 @@ impl Buffer {
 
 impl Drop for Buffer {
     fn drop(&mut self) {
-        unsafe { self.heap.device.raw.destroy_buffer(self.raw, None) };
+        unsafe { self.device.raw.destroy_buffer(self.raw, None) };
     }
 }
 

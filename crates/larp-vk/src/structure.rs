@@ -51,7 +51,7 @@ pub struct Structure {
 
 impl Structure {
     pub fn new(buffer: &Buffer, offset: u64, size: u64, level: Level) -> Result<Self> {
-        let device = &buffer.heap.device;
+        let device = &buffer.device;
         let accel = structures(device)?;
         let info = vk::AccelerationStructureCreateInfoKHR::default()
             .buffer(buffer.raw)

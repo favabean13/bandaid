@@ -179,7 +179,7 @@ impl BufferView {
         range: u64,
         storage: bool,
     ) -> Result<Self> {
-        let device = &buffer.heap.device;
+        let device = &buffer.device;
         let usage = if storage {
             vk::BufferUsageFlags2KHR::STORAGE_TEXEL_BUFFER
         } else {

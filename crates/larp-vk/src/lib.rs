@@ -39,6 +39,7 @@ mod resolve;
 mod root;
 mod sampler;
 pub mod sdk;
+mod sparse;
 mod structure;
 mod swapchain;
 mod ui;
@@ -64,6 +65,7 @@ pub use pipeline::{
 pub use query::{QueryHeap, QueryKind};
 pub use root::{RootLayout, RootShape};
 pub use sampler::SamplerDesc;
+pub use sparse::{TILE, TileRange};
 pub use structure::{
     Aabbs, BuildInputs, CopyMode, Geometry, Level, PrebuildInfo, Structure, Triangles,
 };

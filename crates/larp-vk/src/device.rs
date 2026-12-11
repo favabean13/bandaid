@@ -57,6 +57,12 @@ pub struct Caps {
     pub memory_budget: bool,
     /// `VK_EXT_debug_utils`: lists' markers and objects' names reach captures.
     pub debug_labels: bool,
+    /// Reserved buffers (`sparseBinding`, `sparseResidencyBuffer`, and a graphics queue that
+    /// binds sparse memory): D3D12's tiled resources tier 1 for buffers.
+    pub sparse_buffers: bool,
+    /// Reads of a reserved buffer's tiles with no memory read zeros (`residencyNonResidentStrict`):
+    /// D3D12's tier 2.
+    pub sparse_strict: bool,
     /// `VK_KHR_swapchain` (only with `VK_KHR_surface` among the surface extensions).
     pub swapchain: bool,
     /// `VK_EXT_swapchain_colorspace`: swap chains in HDR10's color space (and others than
@@ -746,6 +752,13 @@ impl Device {
             }) => {
                 caps.color_spaces = color_spaces && caps.swapchain;
                 caps.debug_labels = labels;
+                // (mappings go to the graphics queue, as `larp-gpu` sends them)
+                let families =
+                    unsafe { instance.get_physical_device_queue_family_properties(physical) };
+                caps.sparse_buffers &= families[queues[0].family as usize]
+                    .queue_flags
+                    .contains(vk::QueueFlags::SPARSE_BINDING);
+                caps.sparse_strict &= caps.sparse_buffers;
                 let push = ash::khr::push_descriptor::Device::new(&instance, &raw);
                 let mesh = caps
                     .mesh_shader
@@ -927,6 +940,9 @@ impl Device {
                 device_fault: opt.fault && f.fault.device_fault == vk::TRUE,
                 memory_budget: opt.memory_budget,
                 debug_labels: false,
+                sparse_buffers: f.core.sparse_binding == vk::TRUE
+                    && f.core.sparse_residency_buffer == vk::TRUE,
+                sparse_strict: props.sparse_properties.residency_non_resident_strict == vk::TRUE,
                 float16: f.v12.shader_float16 == vk::TRUE,
                 swapchain: opt.swapchain,
                 color_spaces: false,
