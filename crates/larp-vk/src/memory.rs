@@ -67,9 +67,12 @@ pub struct Heap {
     pub raw: vk::DeviceMemory,
     pub size: u64,
     pub kind: HeapKind,
-    memory_type: u32,
+    pub(crate) memory_type: u32,
     /// The CPU's address of the heap's first byte (heaps the CPU reads or writes).
-    mapped: *mut u8,
+    pub(crate) mapped: *mut u8,
+    /// The process's own memory, imported (`crate::host`): not mapped by Vulkan, and only
+    /// buffers made for it are placed in it.
+    pub imported: bool,
 }
 
 // (the mapping is plain memory; the heap is used by one owner at a time or read-only)
@@ -177,6 +180,7 @@ impl Heap {
             kind,
             memory_type,
             mapped,
+            imported: false,
         }))
     }
 
@@ -210,7 +214,7 @@ impl Heap {
 impl Drop for Heap {
     fn drop(&mut self) {
         unsafe {
-            if !self.mapped.is_null() {
+            if !self.mapped.is_null() && !self.imported {
                 self.device.raw.unmap_memory(self.raw);
             }
             self.device.raw.free_memory(self.raw, None);
@@ -234,9 +238,14 @@ impl Buffer {
     /// `CreatePlacedResource` of a buffer: `size` bytes at `offset` in `heap`.
     pub fn placed(heap: &Arc<Heap>, offset: u64, size: u64) -> Result<Self> {
         let device = &heap.device;
-        let info = vk::BufferCreateInfo::default()
+        let mut external = vk::ExternalMemoryBufferCreateInfo::default()
+            .handle_types(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT);
+        let mut info = vk::BufferCreateInfo::default()
             .size(size)
             .usage(buffer_usage(device));
+        if heap.imported {
+            info = info.push_next(&mut external);
+        }
         let raw =
             unsafe { device.raw.create_buffer(&info, None) }.map_err(vk_err("vkCreateBuffer"))?;
         let req = unsafe { device.raw.get_buffer_memory_requirements(raw) };
@@ -409,6 +418,12 @@ impl Image {
     /// `CreatePlacedResource` of a texture.
     pub fn placed(heap: &Arc<Heap>, offset: u64, desc: ImageDesc) -> Result<Self> {
         let device = &heap.device;
+        if heap.imported {
+            // (as D3D12 places only buffers in a heap opened from the process's memory)
+            return Err(Error::Other(
+                "an image cannot be placed in the process's own memory".into(),
+            ));
+        }
         let raw = unsafe { device.raw.create_image(&desc.info(), None) }
             .map_err(vk_err("vkCreateImage"))?;
         let req = unsafe { device.raw.get_image_memory_requirements(raw) };

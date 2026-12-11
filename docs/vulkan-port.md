@@ -238,5 +238,12 @@ GPU). From milestone 3 on, each needs Windows, a GPU and the game to check.
     name (`link.rs`): each moves to the output's `Location` and is decorated `PerPrimitiveEXT`,
     as D3D12's links by semantic. *Checked:* two triangles colored per primitive; with the link
     off the test fails.
+  - the title's memory read in place (`inplace.rs`): `Heap::from_host` imports the process's
+    own pages (`VK_EXT_external_memory_host`) at an address and length aligned to
+    `Device::host_alignment`. Vulkan imports by address, so a section is imported through a view
+    of it, which must stay mapped while the heap lives. As on D3D12 only buffers are placed there;
+    images are refused. *Checked:* the card copies out what the CPU wrote and fills bytes the CPU
+    then reads where they lie, with nothing copied in between. A buffer made without the import's
+    handle type is caught by validation.
   - Next: `larp-gpu` on it, which needs Windows and the game to check.
 - [ ] 6-8.

@@ -28,6 +28,7 @@ mod descriptor;
 mod device;
 mod error;
 mod fence;
+pub mod host;
 pub mod format;
 mod indirect;
 mod link;
