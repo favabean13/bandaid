@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/*", "apps/*"]
+exclude = ["crates/larp-d3d"]  # work in progress: not compiling yet
 
 [workspace.package]
 version = "0.1.0"
@@ -26,6 +27,7 @@ larp-deflate = { path = "crates/larp-deflate" }
 larp-imgui = { path = "crates/larp-imgui" }
 larp-vk = { path = "crates/larp-vk" }
 larp-spirv = { path = "crates/larp-spirv" }
+larp-d3d = { path = "crates/larp-d3d" }
 
 # External crates
 anyhow = "1.0.104"

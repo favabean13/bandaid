@@ -1,0 +1,217 @@
+//! The Windows foundation types the D3D12 and DXGI types name (`GUID`, `LUID`, `RECT`, window
+//! and event handles, C strings), defined here so that the crate builds anywhere. `BOOL` and
+//! `HRESULT` are `windows-result`'s, which the `windows` crate itself re-exports, so they are
+//! the same types `larp-gpu` names on Windows.
+
+#![allow(non_camel_case_types, non_snake_case, clippy::upper_case_acronyms)]
+
+pub use windows_result::{BOOL, Error, HRESULT, Result};
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct GUID {
+    pub data1: u32,
+    pub data2: u16,
+    pub data3: u16,
+    pub data4: [u8; 8],
+}
+
+impl GUID {
+    pub const fn from_u128(uuid: u128) -> Self {
+        Self {
+            data1: (uuid >> 96) as u32,
+            data2: (uuid >> 80 & 0xffff) as u16,
+            data3: (uuid >> 64 & 0xffff) as u16,
+            data4: (uuid as u64).to_be_bytes(),
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct LUID {
+    pub LowPart: u32,
+    pub HighPart: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct RECT {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct POINT {
+    pub x: i32,
+    pub y: i32,
+}
+
+/// A window (`HWND`).
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct HWND(pub *mut core::ffi::c_void);
+
+impl Default for HWND {
+    fn default() -> Self {
+        Self(core::ptr::null_mut())
+    }
+}
+
+/// A Win32 handle (an event's).
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct HANDLE(pub *mut core::ffi::c_void);
+
+impl Default for HANDLE {
+    fn default() -> Self {
+        Self(core::ptr::null_mut())
+    }
+}
+
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct HMONITOR(pub *mut core::ffi::c_void);
+
+impl Default for HMONITOR {
+    fn default() -> Self {
+        Self(core::ptr::null_mut())
+    }
+}
+
+/// A NUL-terminated byte string.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PCSTR(pub *const u8);
+
+impl PCSTR {
+    pub const fn null() -> Self {
+        Self(core::ptr::null())
+    }
+    pub const fn from_raw(p: *const u8) -> Self {
+        Self(p)
+    }
+    pub fn is_null(&self) -> bool {
+        self.0.is_null()
+    }
+    /// # Safety
+    /// A NUL-terminated string, or null.
+    pub unsafe fn to_str(&self) -> &str {
+        if self.0.is_null() {
+            return "";
+        }
+        unsafe { core::ffi::CStr::from_ptr(self.0.cast()) }
+            .to_str()
+            .unwrap_or("")
+    }
+}
+
+impl Default for PCSTR {
+    fn default() -> Self {
+        Self::null()
+    }
+}
+
+/// A NUL-terminated UTF-16 string.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PCWSTR(pub *const u16);
+
+impl PCWSTR {
+    pub const fn null() -> Self {
+        Self(core::ptr::null())
+    }
+    pub const fn from_raw(p: *const u16) -> Self {
+        Self(p)
+    }
+    /// # Safety
+    /// A NUL-terminated string, or null.
+    pub unsafe fn to_string(&self) -> core::result::Result<String, std::string::FromUtf16Error> {
+        if self.0.is_null() {
+            return Ok(String::new());
+        }
+        let mut n = 0;
+        while unsafe { *self.0.add(n) } != 0 {
+            n += 1;
+        }
+        String::from_utf16(unsafe { core::slice::from_raw_parts(self.0, n) })
+    }
+}
+
+impl Default for PCWSTR {
+    fn default() -> Self {
+        Self::null()
+    }
+}
+
+/// A string as `windows::core::HSTRING` holds one (here, Rust's).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HSTRING(pub String);
+
+impl From<&str> for HSTRING {
+    fn from(s: &str) -> Self {
+        Self(s.to_owned())
+    }
+}
+
+impl From<String> for HSTRING {
+    fn from(s: String) -> Self {
+        Self(s)
+    }
+}
+
+impl From<&String> for HSTRING {
+    fn from(s: &String) -> Self {
+        Self(s.clone())
+    }
+}
+
+impl core::fmt::Display for HSTRING {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// A NUL-terminated string literal as a [`PCSTR`] (`windows::core::s!`).
+#[macro_export]
+macro_rules! s {
+    ($s:literal) => {
+        $crate::PCSTR::from_raw(::core::concat!($s, "\0").as_ptr())
+    };
+}
+
+/// `E_FAIL`, with a message.
+pub fn fail(message: impl AsRef<str>) -> Error {
+    Error::new(HRESULT(0x8000_4005_u32 as i32), message)
+}
+
+/// `E_INVALIDARG`, with a message.
+pub fn invalid(message: impl AsRef<str>) -> Error {
+    Error::new(HRESULT(0x8007_0057_u32 as i32), message)
+}
+
+/// `E_OUTOFMEMORY`, with a message.
+pub fn out_of_memory(message: impl AsRef<str>) -> Error {
+    Error::new(HRESULT(0x8007_000E_u32 as i32), message)
+}
+
+/// `DXGI_ERROR_DEVICE_REMOVED`.
+pub fn removed(message: impl AsRef<str>) -> Error {
+    Error::new(HRESULT(0x887A_0005_u32 as i32), message)
+}
+
+/// A larp-vk error as D3D12 would answer: out of memory as `E_OUTOFMEMORY`, a lost device as
+/// `DXGI_ERROR_DEVICE_REMOVED`, the rest `E_FAIL`.
+pub fn vk(e: larp_vk::Error) -> Error {
+    let text = e.to_string();
+    if text.contains("OUT_OF_DEVICE_MEMORY") || text.contains("OUT_OF_HOST_MEMORY") {
+        out_of_memory(text)
+    } else if text.contains("DEVICE_LOST") {
+        removed(text)
+    } else {
+        fail(text)
+    }
+}
