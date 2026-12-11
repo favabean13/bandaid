@@ -1,5 +1,7 @@
 #![allow(dead_code)]
 
+pub mod target;
+
 use std::sync::Arc;
 
 use larp_vk::{Device, DeviceOptions};

@@ -26,10 +26,13 @@ mod device;
 mod error;
 mod fence;
 pub mod format;
+mod indirect;
 mod list;
 mod memory;
 mod pipeline;
+mod query;
 mod root;
+mod sampler;
 mod swapchain;
 mod view;
 
@@ -38,12 +41,15 @@ pub use descriptor::{DescriptorHeaps, View};
 pub use device::{Caps, Device, DeviceOptions, Queue, QueueKind};
 pub use error::{Error, Result};
 pub use fence::Fence;
+pub use indirect::Indirect;
 pub use list::{Barrier, Footprint, List, State, Viewport};
 pub use memory::{Buffer, Heap, HeapKind, Image, ImageDesc, Texture};
 pub use pipeline::{
     Blend, DepthStencil, GraphicsDesc, Pipeline, Rasterizer, ShaderCode, StencilFace, TargetBlend,
     VertexInput,
 };
+pub use query::{QueryHeap, QueryKind};
 pub use root::{RootLayout, RootShape};
+pub use sampler::SamplerDesc;
 pub use swapchain::{BackBuffer, Hdr10Metadata, Surface, Swapchain, SwapchainDesc};
-pub use view::{ImageView, ViewDesc, ViewUse};
+pub use view::{BufferView, ImageView, ViewDesc, ViewUse};

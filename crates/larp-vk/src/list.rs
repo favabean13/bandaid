@@ -255,7 +255,7 @@ impl Default for DrawState {
 
 /// A command list and its allocator: one primary command buffer from a pool of its own.
 pub struct List {
-    device: Arc<Device>,
+    pub(crate) device: Arc<Device>,
     pool: vk::CommandPool,
     pub raw: vk::CommandBuffer,
     /// The layout of the last pipeline bound, for root arguments.
@@ -267,6 +267,9 @@ pub struct List {
     /// A rendering pass is open on the targets (draws open one, everything else closes it).
     rendering: bool,
     draw: DrawState,
+    /// The compute pipeline bound, put back after the list's own programs.
+    pub(crate) compute_pipeline: Option<vk::Pipeline>,
+    pub(crate) scratch: crate::indirect::Scratch,
 }
 
 impl List {
@@ -296,6 +299,8 @@ impl List {
             depth: None,
             rendering: false,
             draw: DrawState::default(),
+            compute_pipeline: None,
+            scratch: Default::default(),
         })
     }
 
@@ -317,6 +322,8 @@ impl List {
         self.depth = None;
         self.rendering = false;
         self.draw = DrawState::default();
+        self.compute_pipeline = None;
+        self.scratch.reset();
         Ok(())
     }
 
@@ -463,6 +470,9 @@ impl List {
             );
         }
         self.bound = Some((pipeline.bind_point, pipeline.root.clone()));
+        if pipeline.bind_point == vk::PipelineBindPoint::COMPUTE {
+            self.compute_pipeline = Some(pipeline.raw);
+        }
         if pipeline.bind_point == vk::PipelineBindPoint::GRAPHICS {
             self.draw.mesh = pipeline.mesh;
             self.draw.strip_cut = pipeline.strip_cut;
@@ -669,7 +679,7 @@ impl List {
     }
 
     /// Closes the open rendering pass, if any.
-    fn end_pass(&mut self) {
+    pub(crate) fn end_pass(&mut self) {
         if self.rendering {
             unsafe { self.device.raw.cmd_end_rendering(self.raw) };
             self.rendering = false;
@@ -869,7 +879,7 @@ impl List {
 
     /// Opens the pass and sets what changed of the draw state; `false`: nothing would be
     /// drawn (no viewport).
-    fn before_draw(&mut self) -> bool {
+    pub(crate) fn before_draw(&mut self) -> bool {
         if self.draw.viewports.is_empty() {
             return false;
         }
@@ -955,6 +965,10 @@ impl List {
         }
         self.draw.dirty = false;
         true
+    }
+
+    pub(crate) fn has_index_buffer(&self) -> bool {
+        self.draw.index.is_some()
     }
 
     /// `DrawInstanced`.

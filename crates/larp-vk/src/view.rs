@@ -157,3 +157,49 @@ impl Drop for ImageView {
         unsafe { self.device.raw.destroy_image_view(self.raw, None) };
     }
 }
+
+/// A typed buffer view (`D3D12_BUFFER_SRV` or `_UAV` of a format): what [`View::UniformTexel`]
+/// and [`View::StorageTexel`](crate::View) name. As image views, it does not keep its buffer.
+pub struct BufferView {
+    device: Arc<Device>,
+    pub raw: vk::BufferView,
+}
+
+impl BufferView {
+    /// Elements of `format` in bytes `offset..offset + range` of `buffer`, read (`storage`
+    /// false) or written by programs. `offset` must be a multiple of the device's texel buffer
+    /// alignment for the format.
+    pub fn new(
+        buffer: &crate::memory::Buffer,
+        format: vk::Format,
+        offset: u64,
+        range: u64,
+        storage: bool,
+    ) -> Result<Self> {
+        let device = &buffer.heap.device;
+        let usage = if storage {
+            vk::BufferUsageFlags2KHR::STORAGE_TEXEL_BUFFER
+        } else {
+            vk::BufferUsageFlags2KHR::UNIFORM_TEXEL_BUFFER
+        };
+        let mut usage = vk::BufferUsageFlags2CreateInfoKHR::default().usage(usage);
+        let info = vk::BufferViewCreateInfo::default()
+            .buffer(buffer.raw)
+            .format(format)
+            .offset(offset)
+            .range(range)
+            .push_next(&mut usage);
+        let raw = unsafe { device.raw.create_buffer_view(&info, None) }
+            .map_err(vk_err("vkCreateBufferView"))?;
+        Ok(Self {
+            device: device.clone(),
+            raw,
+        })
+    }
+}
+
+impl Drop for BufferView {
+    fn drop(&mut self) {
+        unsafe { self.device.raw.destroy_buffer_view(self.raw, None) };
+    }
+}

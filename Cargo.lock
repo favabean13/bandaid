@@ -521,6 +521,7 @@ dependencies = [
  "ash",
  "ash-window",
  "larp-shader",
+ "larp-spirv",
  "raw-window-handle",
  "thiserror",
  "tracing",

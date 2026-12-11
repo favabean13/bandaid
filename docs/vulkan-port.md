@@ -159,7 +159,12 @@ GPU). From milestone 3 on, each needs Windows, a GPU and the game to check.
     clears, viewports kept in D3D12's orientation, vertex and index buffers, texture copies, DXGI
     formats, a pipeline cache;
   - swap chains on window or headless surfaces: tearing, HDR10 and its metadata, frame latency,
-    resize.
-  - Next: typed buffer views, samplers from D3D12 descriptions, queries, indirect execution and
-    ray-tracing structures; then `larp-gpu` on it, which needs Windows and the game to check.
+    resize;
+  - samplers from D3D12 descriptions (each made once and kept by the device: comparison, minimum
+    and maximum, anisotropy, standard and custom border colors), typed buffer views, occlusion and
+    timestamp query heaps resolved into buffers (reset after each resolve, as D3D12's need not be),
+    and `ExecuteIndirect` of draws, indexed draws, mesh and compute dispatches with or without a
+    count buffer (a dispatch count, which Vulkan lacks, through `larp-spirv`'s
+    `vk.count_dispatch`).
+  - Next: ray-tracing structures; then `larp-gpu` on it, which needs Windows and the game to check.
 - [ ] 6-8.

@@ -16,7 +16,7 @@ fn every_module_is_spirv() {
         );
         names.push(name);
     }
-    assert_eq!(names.len(), 27, "{names:?}");
+    assert_eq!(names.len(), 28, "{names:?}");
     assert!(larp_spirv::module("planes.texel").is_some());
     assert!(larp_spirv::module("no such module").is_none());
 }

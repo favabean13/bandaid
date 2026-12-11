@@ -149,6 +149,12 @@ fn jobs() -> Vec<Job> {
             "main",
             "cs_6_0",
         ),
+        job(
+            "vk.count_dispatch",
+            s("crates/larp-vk/shaders/count_dispatch.hlsl"),
+            "main",
+            "cs_6_0",
+        ),
     ];
     for pass in 0..MVFG_PASSES {
         jobs.push(Job {

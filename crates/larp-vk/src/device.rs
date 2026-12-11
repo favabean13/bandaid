@@ -40,6 +40,8 @@ pub struct Caps {
     pub instance_step_rate: bool,
     /// `VK_EXT_conservative_rasterization`.
     pub conservative: bool,
+    /// `VK_EXT_custom_border_color` without formats: border colors other than Vulkan's three.
+    pub border_colors: bool,
     /// 16-bit floats in programs.
     pub float16: bool,
     /// `VK_KHR_swapchain` (only with `VK_KHR_surface` among the surface extensions).
@@ -134,16 +136,21 @@ pub struct Device {
     queues: [Queue; 3],
     /// The pipelines' cache (D3D12's cached pipeline blobs, kept for the whole device).
     pub pipeline_cache: vk::PipelineCache,
+    /// Samplers made, by their description (`crate::sampler`).
+    pub(crate) samplers: Mutex<std::collections::HashMap<[u32; 14], vk::Sampler>>,
+    pub(crate) count_dispatch: Mutex<Option<crate::indirect::CountDispatch>>,
     debug: Option<(ash::ext::debug_utils::Instance, vk::DebugUtilsMessengerEXT)>,
     /// Validation messages of error severity so far (with validation on).
     validation_errors: Box<AtomicU32>,
 }
 
 /// The device extensions every device must have.
-const REQUIRED_EXTENSIONS: [&CStr; 3] = [
+const REQUIRED_EXTENSIONS: [&CStr; 4] = [
     ash::ext::mutable_descriptor_type::NAME,
     ash::ext::robustness2::NAME,
     ash::khr::push_descriptor::NAME,
+    // (each typed buffer view says what it is used for: buffers are made for every use)
+    ash::khr::maintenance5::NAME,
 ];
 
 /// Subgroup operations the translated programs use, in every stage they run in.
@@ -173,6 +180,8 @@ struct Features {
     interlock: vk::PhysicalDeviceFragmentShaderInterlockFeaturesEXT<'static>,
     depth_clip: vk::PhysicalDeviceDepthClipEnableFeaturesEXT<'static>,
     divisor: vk::PhysicalDeviceVertexAttributeDivisorFeaturesEXT<'static>,
+    maintenance5: vk::PhysicalDeviceMaintenance5FeaturesKHR<'static>,
+    border: vk::PhysicalDeviceCustomBorderColorFeaturesEXT<'static>,
 }
 
 /// The optional extensions, each with what else it needs.
@@ -187,6 +196,9 @@ struct Optional {
     depth_clip: bool,
     divisor: bool,
     conservative: bool,
+    border: bool,
+    /// (required: its features are read only where the device has it)
+    maintenance5: bool,
     swapchain: bool,
     hdr_metadata: bool,
 }
@@ -206,6 +218,8 @@ impl Optional {
             depth_clip: has(ash::ext::depth_clip_enable::NAME),
             divisor: has(ash::ext::vertex_attribute_divisor::NAME),
             conservative: has(ash::ext::conservative_rasterization::NAME),
+            border: has(ash::ext::custom_border_color::NAME),
+            maintenance5: has(ash::khr::maintenance5::NAME),
             swapchain: has(ash::khr::swapchain::NAME),
             hdr_metadata: has(ash::ext::hdr_metadata::NAME),
         }
@@ -247,6 +261,7 @@ impl Optional {
             self.conservative,
             &[ash::ext::conservative_rasterization::NAME],
         );
+        add(self.border, &[ash::ext::custom_border_color::NAME]);
         add(self.swapchain, &[ash::khr::swapchain::NAME]);
         add(
             self.swapchain && self.hdr_metadata,
@@ -272,6 +287,8 @@ fn query(instance: &ash::Instance, pd: vk::PhysicalDevice, opt: &Optional) -> Fe
     let mut interlock = vk::PhysicalDeviceFragmentShaderInterlockFeaturesEXT::default();
     let mut depth_clip = vk::PhysicalDeviceDepthClipEnableFeaturesEXT::default();
     let mut divisor = vk::PhysicalDeviceVertexAttributeDivisorFeaturesEXT::default();
+    let mut maintenance5 = vk::PhysicalDeviceMaintenance5FeaturesKHR::default();
+    let mut border = vk::PhysicalDeviceCustomBorderColorFeaturesEXT::default();
     {
         let mut f2 = vk::PhysicalDeviceFeatures2::default()
             .push_next(&mut v11)
@@ -300,6 +317,12 @@ fn query(instance: &ash::Instance, pd: vk::PhysicalDevice, opt: &Optional) -> Fe
         if opt.divisor {
             f2 = f2.push_next(&mut divisor);
         }
+        if opt.maintenance5 {
+            f2 = f2.push_next(&mut maintenance5);
+        }
+        if opt.border {
+            f2 = f2.push_next(&mut border);
+        }
         unsafe { instance.get_physical_device_features2(pd, &mut f2) };
         f.core = f2.features;
     }
@@ -321,6 +344,8 @@ fn query(instance: &ash::Instance, pd: vk::PhysicalDevice, opt: &Optional) -> Fe
     f.interlock = unlinked(interlock, |t| t.p_next = null);
     f.depth_clip = unlinked(depth_clip, |t| t.p_next = null);
     f.divisor = unlinked(divisor, |t| t.p_next = null);
+    f.maintenance5 = unlinked(maintenance5, |t| t.p_next = null);
+    f.border = unlinked(border, |t| t.p_next = null);
     f
 }
 
@@ -459,6 +484,14 @@ fn required(f: &Features) -> Vec<(&'static str, bool)> {
         ),
         ("robustImageAccess2", on(f.robustness2.robust_image_access2)),
         ("nullDescriptor", on(f.robustness2.null_descriptor)),
+        ("maintenance5", on(f.maintenance5.maintenance5)),
+        (
+            "samplerMirrorClampToEdge",
+            on(f.v12.sampler_mirror_clamp_to_edge),
+        ),
+        ("samplerFilterMinmax", on(f.v12.sampler_filter_minmax)),
+        ("hostQueryReset", on(f.v12.host_query_reset)),
+        ("drawIndirectCount", on(f.v12.draw_indirect_count)),
     ]
 }
 
@@ -571,6 +604,8 @@ impl Device {
                     memory,
                     queues,
                     pipeline_cache,
+                    samplers: Mutex::default(),
+                    count_dispatch: Mutex::default(),
                     debug,
                     validation_errors,
                 }))
@@ -693,6 +728,9 @@ impl Device {
                     && f.divisor.vertex_attribute_instance_rate_divisor == vk::TRUE
                     && f.divisor.vertex_attribute_instance_rate_zero_divisor == vk::TRUE,
                 conservative: opt.conservative,
+                border_colors: opt.border
+                    && f.border.custom_border_colors == vk::TRUE
+                    && f.border.custom_border_color_without_format == vk::TRUE,
                 float16: f.v12.shader_float16 == vk::TRUE,
                 swapchain: opt.swapchain,
                 color_spaces: false,
@@ -775,6 +813,9 @@ impl Device {
             (f.mesh, f.ray_query, f.accel, f.int64_image);
         let (mut bary, mut interlock) = (f.bary, f.interlock);
         let (mut depth_clip, mut divisor) = (f.depth_clip, f.divisor);
+        let (mut maintenance5, mut border) = (f.maintenance5, f.border);
+        // (border colors captured for replay are for capture tools)
+        border.custom_border_color_without_format &= border.custom_border_colors;
         // Task programs are not translated; their pipeline statistics would cost the mesh
         // pipelines for nothing.
         mesh.task_shader = vk::FALSE;
@@ -811,6 +852,12 @@ impl Device {
         }
         if opt.divisor {
             f2 = f2.push_next(&mut divisor);
+        }
+        if opt.maintenance5 {
+            f2 = f2.push_next(&mut maintenance5);
+        }
+        if opt.border {
+            f2 = f2.push_next(&mut border);
         }
         let info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queue_infos)
@@ -905,6 +952,21 @@ impl Drop for Device {
         unsafe {
             let _ = self.raw.device_wait_idle();
             self.raw.destroy_pipeline_cache(self.pipeline_cache, None);
+            if let Some(c) = self
+                .count_dispatch
+                .get_mut()
+                .unwrap_or_else(|e| e.into_inner())
+            {
+                c.destroy(&self.raw);
+            }
+            for (_, s) in self
+                .samplers
+                .get_mut()
+                .unwrap_or_else(|e| e.into_inner())
+                .drain()
+            {
+                self.raw.destroy_sampler(s, None);
+            }
             self.raw.destroy_device(None);
             if let Some((du, m)) = self.debug.take() {
                 du.destroy_debug_utils_messenger(m, None);
