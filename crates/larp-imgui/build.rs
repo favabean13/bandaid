@@ -33,6 +33,7 @@ fn main() {
             own.join("dwrite_loader.cpp"),
             own.join("menu.cpp"),
             own.join("bridge.cpp"),
+            own.join("draw_data.cpp"),
         ])
         .warnings(false)
         .opt_level(2);

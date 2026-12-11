@@ -4,13 +4,18 @@
 //! Andersson, SIL OFL 1.1, `third-party/inter-4.1`, built in) and Windows' Bahnschrift.
 //!
 //! [`Ui`] draws on the layer's device into the present's command list; [`preview`] draws pictures on a device of
-//! its own, for the tests and for looking at the menu without the title.
+//! its own, for the tests and for looking at the menu without the title. With the feature `vulkan`, a drawing made
+//! by `Ui::new_vulkan` is drawn by `larp_vk::Ui` instead of ImGui's DX12 renderer (`Ui::record_vulkan`,
+//! `cpp/draw_data.cpp`).
 
 use std::ffi::{CString, c_char, c_void};
 use std::ptr::NonNull;
 
 /// Inter's variable font (every weight).
 static INTER: &[u8] = include_bytes!("../../../third-party/inter-4.1/InterVariable.ttf");
+
+#[cfg(feature = "vulkan")]
+mod vulkan;
 
 mod ffi {
     use std::ffi::{c_char, c_void};

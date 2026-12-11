@@ -104,7 +104,7 @@ enum {
 
 typedef struct LarpUi LarpUi;
 
-// The drawing for one device: `device` an ID3D12Device*, `inter` the Inter variable font's bytes (kept alive by
+// The drawing for one device: `device` an ID3D12Device* (NULL: for Vulkan, below), `inter` the Inter variable font's bytes (kept alive by
 // the caller for the drawing's life). NULL if it cannot be made.
 LarpUi* larp_ui_new(void* device, int32_t frames_in_flight, const uint8_t* inter, size_t inter_len);
 void larp_ui_free(LarpUi* ui);
@@ -119,6 +119,64 @@ int32_t larp_ui_hit(float x, float y, int32_t* index);
 // Records the frame's drawing into `list` (an ID3D12GraphicsCommandList*), over `target` (an ID3D12Resource* in
 // the render target state, of the frame's format). 1 when recorded.
 int32_t larp_ui_record(LarpUi* ui, void* list, void* target);
+
+// ---- Vulkan: the frame handed to larp-vk's renderer (draw_data.cpp) in place of ImGui's DX12 backend ----------
+// A drawing made with `device` NULL draws for Vulkan: larp_ui_frame builds the frame as for D3D12 (its `format`
+// unused), then larp_ui_activate makes its context current and the calls below hand over what ImGui asks of its
+// renderer: textures to make, update and destroy, and the frame's draw lists.
+
+typedef struct LarpDrawVertex {
+    float pos[2];
+    float uv[2];
+    uint32_t rgba;
+} LarpDrawVertex;  // ImDrawVert
+
+typedef struct LarpDrawCommand {
+    float clip[4];                // left, top, right, bottom, in the display's coordinates
+    uint64_t texture;             // the texture's id, as larp_ui_texture_done gave it
+    uint32_t vertex_offset, index_offset, count;
+} LarpDrawCommand;
+
+typedef struct LarpDrawList {
+    const LarpDrawVertex* vertices;
+    int32_t vertex_count;
+    const uint16_t* indices;
+    int32_t index_count;
+    int32_t first_command;        // its commands among the frame's
+    int32_t command_count;
+} LarpDrawList;
+
+typedef struct LarpDrawFrame {
+    float pos[2], size[2], scale[2];
+    int32_t list_count, command_count;
+} LarpDrawFrame;
+
+enum { LARP_TEXTURE_CREATE = 1, LARP_TEXTURE_UPDATE = 2, LARP_TEXTURE_DESTROY = 3 };
+
+// A texture ImGui wants made (its whole), updated (a rectangle) or destroyed.
+typedef struct LarpTextureRequest {
+    void* handle;                 // ImGui's, for larp_ui_texture_done
+    int32_t want;                 // LARP_TEXTURE_*
+    int32_t alpha8;               // coverage alone (1 byte a texel), else RGBA
+    int32_t width, height;        // the texture's
+    int32_t x, y, w, h;           // the texels to copy
+    const uint8_t* pixels;        // the rectangle's first texel
+    int32_t pitch;                // bytes from one row to the next
+    uint64_t id;                  // the texture's id (updates, destroys)
+} LarpTextureRequest;
+
+// Makes `ui`'s context current: 1 if its last frame drew something.
+int32_t larp_ui_activate(LarpUi* ui);
+// The current context's texture requests into `out` (up to `cap`); how many there are.
+int32_t larp_ui_textures(LarpTextureRequest* out, int32_t cap);
+// A request done: the id of a made texture (0 once destroyed).
+void larp_ui_texture_done(void* handle, uint64_t id);
+// The frame's size and counts; 0 if there is nothing to draw.
+int32_t larp_ui_draw_frame(LarpDrawFrame* frame);
+// The frame's lists and commands (arrays of the frame's counts).
+void larp_ui_draw_lists(LarpDrawList* lists, LarpDrawCommand* commands);
+// For draw_data.cpp's backend: the renderer's flags on the current context.
+void larp_ui_vulkan_backend(void);
 
 // Previews (tests): pictures of the menu drawn on a device of their own over `background` (RGBA, or NULL), each
 // `menu[i]` at `times[i]` seconds, the ones with `keep[i]` read into `out` (RGBA, one picture after another).

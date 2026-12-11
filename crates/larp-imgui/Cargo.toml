@@ -9,6 +9,13 @@ publish.workspace = true
 build = "build.rs"
 links = "larp_imgui"
 
+[features]
+# The menu drawn by larp-vk's renderer on a Vulkan device (Ui::new_vulkan, Ui::record_vulkan).
+vulkan = ["dep:larp-vk"]
+
+[dependencies]
+larp-vk = { workspace = true, optional = true }
+
 [build-dependencies]
 cc = "1"
 

@@ -1,0 +1,228 @@
+//! The menu on a Vulkan device (feature `vulkan`): the same drawing, built by the same C++
+//! (fonts, menu, panels), handed to `larp_vk::Ui` in place of ImGui's DX12 backend
+//! (`cpp/draw_data.cpp`).
+
+use std::ffi::c_void;
+use std::ptr::{NonNull, null, null_mut};
+
+use larp_vk::{ImageView, List, UiCommand, UiFormat, UiFrame, UiList, UiVertex};
+
+use crate::{INTER, Ui, ffi};
+
+/// `LarpDrawCommand`.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct DrawCommand {
+    clip: [f32; 4],
+    texture: u64,
+    vertex_offset: u32,
+    index_offset: u32,
+    count: u32,
+}
+
+/// `LarpDrawList` (its vertices are `LarpDrawVertex`, laid out as [`UiVertex`]).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DrawList {
+    vertices: *const UiVertex,
+    vertex_count: i32,
+    indices: *const u16,
+    index_count: i32,
+    first_command: i32,
+    command_count: i32,
+}
+
+impl Default for DrawList {
+    fn default() -> Self {
+        Self {
+            vertices: null(),
+            vertex_count: 0,
+            indices: null(),
+            index_count: 0,
+            first_command: 0,
+            command_count: 0,
+        }
+    }
+}
+
+/// `LarpDrawFrame`.
+#[repr(C)]
+#[derive(Default)]
+struct DrawFrame {
+    pos: [f32; 2],
+    size: [f32; 2],
+    scale: [f32; 2],
+    list_count: i32,
+    command_count: i32,
+}
+
+/// `LarpTextureRequest`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct TextureRequest {
+    handle: *mut c_void,
+    want: i32,
+    alpha8: i32,
+    width: i32,
+    height: i32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    pixels: *const u8,
+    pitch: i32,
+    id: u64,
+}
+
+impl Default for TextureRequest {
+    fn default() -> Self {
+        Self {
+            handle: null_mut(),
+            want: 0,
+            alpha8: 0,
+            width: 0,
+            height: 0,
+            x: 0,
+            y: 0,
+            w: 0,
+            h: 0,
+            pixels: null(),
+            pitch: 0,
+            id: 0,
+        }
+    }
+}
+
+const CREATE: i32 = 1;
+const UPDATE: i32 = 2;
+const DESTROY: i32 = 3;
+
+unsafe extern "C" {
+    fn larp_ui_activate(ui: *mut ffi::LarpUi) -> i32;
+    fn larp_ui_textures(out: *mut TextureRequest, cap: i32) -> i32;
+    fn larp_ui_texture_done(handle: *mut c_void, id: u64);
+    fn larp_ui_draw_frame(frame: *mut DrawFrame) -> i32;
+    fn larp_ui_draw_lists(lists: *mut DrawList, commands: *mut DrawCommand);
+}
+
+/// `len` items at `p`, or none.
+///
+/// # Safety
+/// `p` points at `len` items (or is null) that outlive the slice.
+unsafe fn slice<'a, T>(p: *const T, len: i32) -> &'a [T] {
+    if p.is_null() || len <= 0 {
+        return &[];
+    }
+    unsafe { std::slice::from_raw_parts(p, len as usize) }
+}
+
+impl Ui {
+    /// The drawing for a Vulkan device: built as for D3D12 ([`Ui::frame`], whose `format` it
+    /// does not use), drawn by [`Ui::record_vulkan`].
+    pub fn new_vulkan(frames: u32) -> Option<Self> {
+        // SAFETY: no device (the drawing makes no D3D12 objects); the font's bytes are static.
+        let ui =
+            unsafe { ffi::larp_ui_new(null_mut(), frames as i32, INTER.as_ptr(), INTER.len()) };
+        NonNull::new(ui).map(Self)
+    }
+
+    /// Draws the frame built last into `list` over `target` (in the render-target state) with
+    /// `renderer` (made on the list's device with as many frames in flight as the drawing):
+    /// ImGui's texture requests first, then its draw lists. Starts the renderer's next frame,
+    /// whose last use must have finished. False if there was nothing to draw.
+    pub fn record_vulkan(
+        &mut self,
+        renderer: &mut larp_vk::Ui,
+        list: &mut List,
+        target: &ImageView,
+    ) -> larp_vk::Result<bool> {
+        // SAFETY: the drawing is live, its context made current for the calls that follow,
+        // which read its last frame (kept by ImGui until the next).
+        unsafe {
+            if larp_ui_activate(self.0.as_ptr()) == 0 {
+                return Ok(false);
+            }
+            renderer.begin_frame();
+            let n = larp_ui_textures(null_mut(), 0).max(0);
+            let mut requests = vec![TextureRequest::default(); n as usize];
+            let n = larp_ui_textures(requests.as_mut_ptr(), n).clamp(0, n) as usize;
+            for r in &requests[..n] {
+                let format = if r.alpha8 != 0 {
+                    UiFormat::Alpha8
+                } else {
+                    UiFormat::Rgba8
+                };
+                let bpp = if r.alpha8 != 0 { 1 } else { 4 };
+                let bytes = if r.h > 0 {
+                    r.pitch.max(0) as usize * (r.h as usize - 1) + (r.w.max(0) * bpp) as usize
+                } else {
+                    0
+                };
+                let pixels = slice(r.pixels, bytes as i32);
+                match r.want {
+                    CREATE => {
+                        let id = renderer.create_texture(
+                            list,
+                            r.width as u32,
+                            r.height as u32,
+                            format,
+                            pixels,
+                        )?;
+                        larp_ui_texture_done(r.handle, id);
+                    }
+                    UPDATE => {
+                        let rect = (r.x as u32, r.y as u32, r.w as u32, r.h as u32);
+                        renderer.update_texture(list, r.id, rect, r.pitch as u32, pixels)?;
+                        larp_ui_texture_done(r.handle, r.id);
+                    }
+                    DESTROY => {
+                        renderer.destroy_texture(r.id);
+                        larp_ui_texture_done(r.handle, 0);
+                    }
+                    _ => {}
+                }
+            }
+
+            let mut frame = DrawFrame::default();
+            if larp_ui_draw_frame(&mut frame) == 0 {
+                return Ok(false);
+            }
+            let mut lists = vec![DrawList::default(); frame.list_count.max(0) as usize];
+            let mut commands = vec![DrawCommand::default(); frame.command_count.max(0) as usize];
+            larp_ui_draw_lists(lists.as_mut_ptr(), commands.as_mut_ptr());
+            let commands: Vec<UiCommand> = commands
+                .iter()
+                .map(|c| UiCommand {
+                    clip: c.clip,
+                    texture: c.texture,
+                    vertex_offset: c.vertex_offset,
+                    index_offset: c.index_offset,
+                    count: c.count,
+                })
+                .collect();
+            let lists: Vec<UiList<'_>> = lists
+                .iter()
+                .map(|l| {
+                    let first = l.first_command.max(0) as usize;
+                    let n = l.command_count.max(0) as usize;
+                    UiList {
+                        vertices: slice(l.vertices, l.vertex_count),
+                        indices: slice(l.indices, l.index_count),
+                        commands: commands.get(first..first + n).unwrap_or(&[]),
+                    }
+                })
+                .collect();
+            renderer.draw(
+                list,
+                target,
+                &UiFrame {
+                    display_pos: frame.pos,
+                    display_size: frame.size,
+                    scale: frame.scale,
+                    lists: &lists,
+                },
+            )?;
+        }
+        Ok(true)
+    }
+}

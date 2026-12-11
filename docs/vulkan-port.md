@@ -176,5 +176,10 @@ GPU). From milestone 3 on, each needs Windows, a GPU and the game to check.
     loss each list in flight says which of its commands were running, and `VK_EXT_device_fault`
     gives the fault's addresses. *Checked* here with buffer writes only (lavapipe has neither
     extension).
+  - the menu's renderer (`larp_vk::Ui`) in place of ImGui's DX12 backend, with ImGui's texture
+    requests; `larp-imgui`'s bridge hands it the frame (feature `vulkan`: `Ui::new_vulkan`,
+    `Ui::record_vulkan`, `cpp/draw_data.cpp`). *Checked:* real ImGui 1.93.1 frames (built with
+    g++, ImGui's own font in place of DirectWrite's) drawn through it on lavapipe, three frames,
+    under validation; the bridge's D3D12 parts need Windows to build.
   - Next: `larp-gpu` on it, which needs Windows and the game to check.
 - [ ] 6-8.

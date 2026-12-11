@@ -31,6 +31,7 @@ struct LarpUi {
     bool drawn = false;
     LarpFontSpec specs[6];
     std::vector<uint8_t> inter;
+    bool vulkan = false;  // made with no D3D12 device: drawn by larp-vk (draw_data.cpp)
 };
 
 namespace {
@@ -52,6 +53,12 @@ void srv_free(ImGui_ImplDX12_InitInfo* info, D3D12_CPU_DESCRIPTOR_HANDLE cpu, D3
 }
 
 bool renderer(LarpUi* ui, DXGI_FORMAT format) {
+    if (ui->vulkan) {
+        // (the format only marks the backend set up: larp-vk's renderer takes any target)
+        if (ui->format == DXGI_FORMAT_UNKNOWN) larp_ui_vulkan_backend();
+        ui->format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        return true;
+    }
     if (ui->format == format) return true;
     if (ui->format != DXGI_FORMAT_UNKNOWN) ImGui_ImplDX12_Shutdown();
     ImGui_ImplDX12_InitInfo info;
@@ -128,13 +135,15 @@ extern "C" LarpUi* larp_ui_new(void* device, int32_t frames_in_flight, const uin
     q.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
     D3D12_DESCRIPTOR_HEAP_DESC srv = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 16, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
     D3D12_DESCRIPTOR_HEAP_DESC rtv = {D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
-    if (FAILED(ui->device->CreateCommandQueue(&q, IID_PPV_ARGS(&ui->queue))) ||
-        FAILED(ui->device->CreateDescriptorHeap(&srv, IID_PPV_ARGS(&ui->srv))) ||
-        FAILED(ui->device->CreateDescriptorHeap(&rtv, IID_PPV_ARGS(&ui->rtv)))) {
+    ui->vulkan = !device;
+    if (!ui->vulkan &&
+        (FAILED(ui->device->CreateCommandQueue(&q, IID_PPV_ARGS(&ui->queue))) ||
+         FAILED(ui->device->CreateDescriptorHeap(&srv, IID_PPV_ARGS(&ui->srv))) ||
+         FAILED(ui->device->CreateDescriptorHeap(&rtv, IID_PPV_ARGS(&ui->rtv))))) {
         delete ui;
         return nullptr;
     }
-    ui->srv_step = ui->device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    if (!ui->vulkan) ui->srv_step = ui->device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     ui->srv_used.assign(16, false);
     ImGuiContext* previous = ImGui::GetCurrentContext();
     ui->ctx = ImGui::CreateContext();
@@ -155,7 +164,7 @@ extern "C" LarpUi* larp_ui_new(void* device, int32_t frames_in_flight, const uin
 extern "C" void larp_ui_free(LarpUi* ui) {
     if (!ui) return;
     ImGui::SetCurrentContext(ui->ctx);
-    if (ui->format != DXGI_FORMAT_UNKNOWN) ImGui_ImplDX12_Shutdown();
+    if (ui->format != DXGI_FORMAT_UNKNOWN && !ui->vulkan) ImGui_ImplDX12_Shutdown();
     ImGui::DestroyContext(ui->ctx);
     delete ui;
 }
@@ -170,7 +179,7 @@ extern "C" int32_t larp_ui_frame(LarpUi* ui, const LarpMenu* menu, const LarpPan
     io.DisplaySize = ImVec2(width, height);
     io.DeltaTime = dt;
     if (!renderer(ui, (DXGI_FORMAT)format)) return 0;
-    ImGui_ImplDX12_NewFrame();
+    if (!ui->vulkan) ImGui_ImplDX12_NewFrame();
     ImGui::NewFrame();
     larp_panel_draw(panel);
     // The menu's clock runs while it shows or fades; the panel alone needs none.
@@ -181,8 +190,13 @@ extern "C" int32_t larp_ui_frame(LarpUi* ui, const LarpMenu* menu, const LarpPan
     return ui->drawn ? 1 : 0;
 }
 
+extern "C" int32_t larp_ui_activate(LarpUi* ui) {
+    ImGui::SetCurrentContext(ui->ctx);
+    return ui->drawn ? 1 : 0;
+}
+
 extern "C" int32_t larp_ui_record(LarpUi* ui, void* list_, void* target_) {
-    if (!ui->drawn) return 0;
+    if (!ui->drawn || ui->vulkan) return 0;
     ImGui::SetCurrentContext(ui->ctx);
     ID3D12GraphicsCommandList* list = (ID3D12GraphicsCommandList*)list_;
     ID3D12Resource* target = (ID3D12Resource*)target_;
