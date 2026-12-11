@@ -470,40 +470,48 @@ impl List {
                 ),
             }
         }
-        // (mesh and structure stages and accesses are named only where the device has them)
-        let (mut stages, mut accesses) =
-            (vk::PipelineStageFlags2::empty(), vk::AccessFlags2::empty());
-        if !self.device.caps.mesh_shader {
-            stages |= vk::PipelineStageFlags2::MESH_SHADER_EXT;
+        for b in &mut buffers {
+            (b.src_stage_mask, b.src_access_mask) =
+                self.supported(b.src_stage_mask, b.src_access_mask);
+            (b.dst_stage_mask, b.dst_access_mask) =
+                self.supported(b.dst_stage_mask, b.dst_access_mask);
         }
-        if !self.device.caps.ray_query {
-            stages |= vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR;
-            accesses |= vk::AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR
-                | vk::AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR;
+        for b in &mut images {
+            (b.src_stage_mask, b.src_access_mask) =
+                self.supported(b.src_stage_mask, b.src_access_mask);
+            (b.dst_stage_mask, b.dst_access_mask) =
+                self.supported(b.dst_stage_mask, b.dst_access_mask);
         }
-        if !stages.is_empty() || !accesses.is_empty() {
-            let strip = |s: &mut vk::PipelineStageFlags2, a: &mut vk::AccessFlags2| {
-                *s &= !stages;
-                *a &= !accesses;
-            };
-            for b in &mut buffers {
-                strip(&mut b.src_stage_mask, &mut b.src_access_mask);
-                strip(&mut b.dst_stage_mask, &mut b.dst_access_mask);
-            }
-            for b in &mut images {
-                strip(&mut b.src_stage_mask, &mut b.src_access_mask);
-                strip(&mut b.dst_stage_mask, &mut b.dst_access_mask);
-            }
-            for b in &mut memory {
-                strip(&mut b.src_stage_mask, &mut b.src_access_mask);
-                strip(&mut b.dst_stage_mask, &mut b.dst_access_mask);
-            }
+        for b in &mut memory {
+            (b.src_stage_mask, b.src_access_mask) =
+                self.supported(b.src_stage_mask, b.src_access_mask);
+            (b.dst_stage_mask, b.dst_access_mask) =
+                self.supported(b.dst_stage_mask, b.dst_access_mask);
         }
         let info = vk::DependencyInfo::default()
             .memory_barriers(&memory)
             .buffer_memory_barriers(&buffers)
             .image_memory_barriers(&images);
         unsafe { self.device.raw.cmd_pipeline_barrier2(self.raw, &info) };
+    }
+
+    /// `stages` and `accesses` less the mesh and structure ones where the device has none (they
+    /// may be named only where it has them).
+    pub(crate) fn supported(
+        &self,
+        stages: vk::PipelineStageFlags2,
+        accesses: vk::AccessFlags2,
+    ) -> (vk::PipelineStageFlags2, vk::AccessFlags2) {
+        let (mut s, mut a) = (stages, accesses);
+        if !self.device.caps.mesh_shader {
+            s &= !vk::PipelineStageFlags2::MESH_SHADER_EXT;
+        }
+        if !self.device.caps.ray_query {
+            s &= !vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR;
+            a &= !(vk::AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR
+                | vk::AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR);
+        }
+        (s, a)
     }
 
     /// `SetPipelineState` with `SetDescriptorHeaps`: binds the pipeline and the heaps it reads.
@@ -1021,6 +1029,25 @@ impl List {
         }
         self.draw.dirty = false;
         true
+    }
+
+    /// Lets a vendor's library record into the list (NGX's evaluation, AMD's FidelityFX
+    /// dispatches, Streamline's tagged work): `record` gets the command buffer, with no rendering
+    /// pass open. What it binds and sets is its own, as on D3D12: afterwards the list has no
+    /// pipeline bound (bind one, and its root arguments, before the next draw or dispatch), and
+    /// its draw state is set again at the next draw.
+    pub fn record_external<R>(
+        &mut self,
+        what: &'static str,
+        record: impl FnOnce(vk::CommandBuffer) -> R,
+    ) -> R {
+        self.crumb(what);
+        self.end_pass();
+        let r = record(self.raw);
+        self.bound = None;
+        self.compute_pipeline = None;
+        self.draw.dirty = true;
+        r
     }
 
     pub(crate) fn has_index_buffer(&self) -> bool {

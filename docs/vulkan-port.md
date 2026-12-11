@@ -181,5 +181,31 @@ GPU). From milestone 3 on, each needs Windows, a GPU and the game to check.
     `Ui::record_vulkan`, `cpp/draw_data.cpp`). *Checked:* real ImGui 1.93.1 frames (built with
     g++, ImGui's own font in place of DirectWrite's) drawn through it on lavapipe, three frames,
     under validation; the bridge's D3D12 parts need Windows to build.
+  - what the upscalers' and frame generation's libraries are given on Vulkan (`larp_vk::sdk`):
+    the device's handles (`Device::handles`) for NGX's `NVSDK_NGX_VULKAN_*` and AMD's
+    `ffxCreateBackendVKDesc`, the instance and device extensions NGX asks for
+    (`DeviceOptions::extra_*_extensions`, each enabled where the system has it), spare queues of
+    their own for a library that submits itself, with each queue's lock (`Queue::hold`), a list to
+    record into (`List::record_external`: no pass open; afterwards no pipeline is bound and the
+    draw state is set again, as `larp-gpu`'s `after_foreign` expects), images handed over in an
+    exact layout and taken back (`List::hand_over`, `take_back`), and resources as each names
+    them: `NVSDK_NGX_Resource_VK` from views, `FfxApiResource` from images with
+    `ffxApiGetSurfaceFormatVK`'s formats and the runtime's state for each of ours. The loader can
+    be another library (`DeviceOptions::loader`, `LARP_VK_LOADER`): Streamline's
+    `sl.interposer.dll`, which on Vulkan hooks the instance, device and swap chain made through
+    it. *Checked:* a stand-in library's commands mid-list under validation, the handles, the
+    extensions, the queue plan (unit-tested on several cards' families: lavapipe has one queue),
+    and the structures' layouts against the headers'. Not checked here: the libraries themselves
+    (they need an NVIDIA or AMD card). Their side in `larp-gpu` (`dlss.rs`, `ffx.rs`, `fsr.rs`,
+    `fsrfg.rs`, `dlssfg.rs`, `streamline.rs`) still takes D3D12 resources. On Vulkan:
+    - DLSS, ray reconstruction and DLSS frame generation: NGX's Vulkan exports. Paths are
+      `wchar_t`, which is UTF-32 off Windows (`sdk::ngx::wide`). The parameter maps' table of
+      virtual functions is ordered by the Itanium ABI on Linux, not MSVC's, so `dlss.rs`'s
+      `Layout` check must be run there.
+    - FSR: AMD's Vulkan runtime (`amd_fidelityfx_vk.dll`; on Linux a build of the SDK's sources).
+      FSR 4 exists for D3D12 alone, so Vulkan gets FSR 3.1's upscaler and frame generation.
+    - Streamline exists for Windows only. Elsewhere frame generation is NGX's, which is already
+      the default.
+    - DittoSR is dropped (no Vulkan runtime).
   - Next: `larp-gpu` on it, which needs Windows and the game to check.
 - [ ] 6-8.

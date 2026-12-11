@@ -84,6 +84,38 @@ pub struct DeviceOptions {
     /// What [`Device::pipeline_cache_data`] gave last run, for the pipelines to be made from
     /// (the driver ignores data of another device or driver version).
     pub pipeline_cache: Vec<u8>,
+    /// The library to load Vulkan from in place of the system's loader (also
+    /// `LARP_VK_LOADER`): Streamline's `sl.interposer.dll`, which hooks the instance, the device
+    /// and the swap chain made through it.
+    pub loader: Option<std::path::PathBuf>,
+    /// Instance and device extensions a vendor's library asks for (NGX's lists, for DLSS):
+    /// each enabled where the system has it ([`Device::instance_extensions`],
+    /// [`Device::device_extensions`] say which were).
+    pub extra_instance_extensions: Vec<CString>,
+    pub extra_device_extensions: Vec<CString>,
+    /// Queues made beside the three, for a vendor's library to submit to on its own (Streamline's
+    /// frame generation asks for some): as many as the families have left ([`Device::spare`]).
+    pub spare_queues: SpareQueues,
+}
+
+/// How many queues of each kind [`DeviceOptions::spare_queues`] asks for.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SpareQueues {
+    /// Of the graphics family.
+    pub graphics: u32,
+    /// Of the compute-only family, else of the graphics one.
+    pub compute: u32,
+}
+
+/// What a vendor's library is given of the device to work on it (NGX's, AMD's FidelityFX's
+/// and Streamline's Vulkan initialization).
+#[derive(Clone, Copy)]
+pub struct Handles {
+    pub instance: vk::Instance,
+    pub physical: vk::PhysicalDevice,
+    pub device: vk::Device,
+    pub get_instance_proc_addr: vk::PFN_vkGetInstanceProcAddr,
+    pub get_device_proc_addr: vk::PFN_vkGetDeviceProcAddr,
 }
 
 impl DeviceOptions {
@@ -131,7 +163,17 @@ pub enum QueueKind {
 pub struct Queue {
     pub raw: vk::Queue,
     pub family: u32,
+    /// Its index in the family.
+    pub index: u32,
     pub(crate) lock: Arc<Mutex<()>>,
+}
+
+impl Queue {
+    /// The queue's lock, for a vendor's library that submits to it or presents on it: nothing
+    /// of this crate's uses the queue while it is held.
+    pub fn hold(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.lock.lock().unwrap_or_else(|e| e.into_inner())
+    }
 }
 
 pub struct Device {
@@ -155,6 +197,10 @@ pub struct Device {
     pub props: vk::PhysicalDeviceProperties,
     pub(crate) memory: vk::PhysicalDeviceMemoryProperties,
     queues: [Queue; 3],
+    /// [`DeviceOptions::spare_queues`] made: graphics, then compute.
+    spare: (Vec<Queue>, Vec<Queue>),
+    instance_extensions: Vec<CString>,
+    device_extensions: Vec<CString>,
     /// The pipelines' cache (D3D12's cached pipeline blobs, kept for the whole device).
     pub pipeline_cache: vk::PipelineCache,
     /// Samplers made, by their description (`crate::sampler`).
@@ -163,6 +209,26 @@ pub struct Device {
     debug: Option<(ash::ext::debug_utils::Instance, vk::DebugUtilsMessengerEXT)>,
     /// Validation messages of error severity so far (with validation on).
     validation_errors: Box<AtomicU32>,
+}
+
+/// A device opened ([`Device::open`]).
+struct Opened {
+    physical: vk::PhysicalDevice,
+    raw: ash::Device,
+    caps: Caps,
+    props: vk::PhysicalDeviceProperties,
+    memory: vk::PhysicalDeviceMemoryProperties,
+    queues: [Queue; 3],
+    spare: (Vec<Queue>, Vec<Queue>),
+    device_extensions: Vec<CString>,
+}
+
+/// A device made ([`Device::create`]).
+struct Created {
+    raw: ash::Device,
+    queues: [Queue; 3],
+    spare: (Vec<Queue>, Vec<Queue>),
+    extensions: Vec<CString>,
 }
 
 /// The device extensions every device must have.
@@ -533,7 +599,15 @@ impl Device {
     /// The instance and the first device (by [`DeviceOptions::device`], else discrete first)
     /// that has everything required, with everything it has of the rest enabled.
     pub fn new(options: &DeviceOptions) -> Result<Arc<Self>> {
-        let entry = unsafe { ash::Entry::load() }.map_err(|e| Error::Load(e.to_string()))?;
+        let loader = options
+            .loader
+            .clone()
+            .or_else(|| std::env::var_os("LARP_VK_LOADER").map(Into::into));
+        let entry = match &loader {
+            Some(path) => unsafe { ash::Entry::load_from(path) }
+                .map_err(|e| Error::Load(format!("{}: {e}", path.display())))?,
+            None => unsafe { ash::Entry::load() }.map_err(|e| Error::Load(e.to_string()))?,
+        };
         let version = unsafe { entry.try_enumerate_instance_version() }
             .map_err(vk_err("vkEnumerateInstanceVersion"))?
             .unwrap_or(vk::API_VERSION_1_0);
@@ -568,39 +642,63 @@ impl Device {
             instance_exts.push(ash::ext::debug_utils::NAME.as_ptr());
         }
         // Color spaces beyond sRGB's (HDR10) for swap chains, where there are surfaces.
-        let color_spaces = !options.surface_extensions.is_empty()
-            && unsafe { entry.enumerate_instance_extension_properties(None) }
-                .unwrap_or_default()
+        let available =
+            unsafe { entry.enumerate_instance_extension_properties(None) }.unwrap_or_default();
+        let has_instance = |n: &CStr| {
+            available
                 .iter()
-                .any(|e| e.extension_name_as_c_str() == Ok(ash::ext::swapchain_colorspace::NAME));
+                .any(|e| e.extension_name_as_c_str() == Ok(n))
+        };
+        let color_spaces = !options.surface_extensions.is_empty()
+            && has_instance(ash::ext::swapchain_colorspace::NAME);
         if color_spaces {
             instance_exts.push(ash::ext::swapchain_colorspace::NAME.as_ptr());
         }
+        for e in &options.extra_instance_extensions {
+            let named = instance_exts
+                .iter()
+                .any(|&n| unsafe { CStr::from_ptr(n) } == e.as_c_str());
+            if !named {
+                if has_instance(e) {
+                    instance_exts.push(e.as_ptr());
+                } else {
+                    tracing::warn!("instance extension {e:?} asked for, but not there");
+                }
+            }
+        }
+        let instance_extensions: Vec<CString> = instance_exts
+            .iter()
+            .map(|&n| unsafe { CStr::from_ptr(n) }.to_owned())
+            .collect();
         let app = vk::ApplicationInfo::default()
             .application_name(c"bandaid")
             .engine_name(c"larp")
             .api_version(vk::API_VERSION_1_3);
-        let info = vk::InstanceCreateInfo::default()
+        let validation_errors = Box::new(AtomicU32::new(0));
+        let mut messenger = vk::DebugUtilsMessengerCreateInfoEXT::default()
+            .message_severity(
+                vk::DebugUtilsMessageSeverityFlagsEXT::ERROR
+                    | vk::DebugUtilsMessageSeverityFlagsEXT::WARNING,
+            )
+            .message_type(
+                vk::DebugUtilsMessageTypeFlagsEXT::VALIDATION
+                    | vk::DebugUtilsMessageTypeFlagsEXT::PERFORMANCE,
+            )
+            .pfn_user_callback(Some(debug_message))
+            .user_data(&*validation_errors as *const AtomicU32 as *mut _);
+        let mut info = vk::InstanceCreateInfo::default()
             .application_info(&app)
             .enabled_layer_names(&layers)
             .enabled_extension_names(&instance_exts);
+        if has_layer {
+            // (the instance's creation and destruction are validated too)
+            info = info.push_next(&mut messenger);
+        }
         let instance =
             unsafe { entry.create_instance(&info, None) }.map_err(vk_err("vkCreateInstance"))?;
-        let validation_errors = Box::new(AtomicU32::new(0));
         let debug = if has_layer {
             let du = ash::ext::debug_utils::Instance::new(&entry, &instance);
-            let info = vk::DebugUtilsMessengerCreateInfoEXT::default()
-                .message_severity(
-                    vk::DebugUtilsMessageSeverityFlagsEXT::ERROR
-                        | vk::DebugUtilsMessageSeverityFlagsEXT::WARNING,
-                )
-                .message_type(
-                    vk::DebugUtilsMessageTypeFlagsEXT::VALIDATION
-                        | vk::DebugUtilsMessageTypeFlagsEXT::PERFORMANCE,
-                )
-                .pfn_user_callback(Some(debug_message))
-                .user_data(&*validation_errors as *const AtomicU32 as *mut _);
-            match unsafe { du.create_debug_utils_messenger(&info, None) } {
+            match unsafe { du.create_debug_utils_messenger(&messenger, None) } {
                 Ok(m) => Some((du, m)),
                 Err(e) => {
                     tracing::warn!("no validation messages: {e}");
@@ -611,7 +709,16 @@ impl Device {
             None
         };
         match Self::open(&entry, &instance, options) {
-            Ok((physical, raw, mut caps, props, memory, queues)) => {
+            Ok(Opened {
+                physical,
+                raw,
+                mut caps,
+                props,
+                memory,
+                queues,
+                spare,
+                device_extensions,
+            }) => {
                 caps.color_spaces = color_spaces && caps.swapchain;
                 let push = ash::khr::push_descriptor::Device::new(&instance, &raw);
                 let mesh = caps
@@ -658,6 +765,9 @@ impl Device {
                     props,
                     memory,
                     queues,
+                    spare,
+                    instance_extensions,
+                    device_extensions,
                     pipeline_cache,
                     samplers: Mutex::default(),
                     count_dispatch: Mutex::default(),
@@ -677,19 +787,11 @@ impl Device {
         }
     }
 
-    #[allow(clippy::type_complexity)]
     fn open(
         _entry: &ash::Entry,
         instance: &ash::Instance,
         options: &DeviceOptions,
-    ) -> Result<(
-        vk::PhysicalDevice,
-        ash::Device,
-        Caps,
-        vk::PhysicalDeviceProperties,
-        vk::PhysicalDeviceMemoryProperties,
-        [Queue; 3],
-    )> {
+    ) -> Result<Opened> {
         let wanted = options
             .device
             .clone()
@@ -803,10 +905,31 @@ impl Device {
                 subgroup_size_stages: size.required_subgroup_size_stages,
                 vertex_subgroups: sub.supported_stages.contains(vk::ShaderStageFlags::VERTEX),
             };
-            let (raw, queues) = Self::create(instance, pd, &opt, f)?;
+            let extra: Vec<&CStr> = options
+                .extra_device_extensions
+                .iter()
+                .map(CString::as_c_str)
+                .filter(|e| {
+                    let there = has(e);
+                    if !there {
+                        tracing::warn!("device extension {e:?} asked for, but not there");
+                    }
+                    there
+                })
+                .collect();
+            let made = Self::create(instance, pd, &opt, f, &extra, options.spare_queues)?;
             let memory = unsafe { instance.get_physical_device_memory_properties(pd) };
             tracing::info!("Vulkan device: {name} ({caps:?})");
-            return Ok((pd, raw, caps, props, memory, queues));
+            return Ok(Opened {
+                physical: pd,
+                raw: made.raw,
+                caps,
+                props,
+                memory,
+                queues: made.queues,
+                spare: made.spare,
+                device_extensions: made.extensions,
+            });
         }
         Err(Error::NoDevice(refused))
     }
@@ -818,48 +941,17 @@ impl Device {
         pd: vk::PhysicalDevice,
         opt: &Optional,
         f: Features,
-    ) -> Result<(ash::Device, [Queue; 3])> {
+        extra: &[&CStr],
+        spare: SpareQueues,
+    ) -> Result<Created> {
         let families = unsafe { instance.get_physical_device_queue_family_properties(pd) };
-        let find = |want: vk::QueueFlags, not: vk::QueueFlags| {
-            families
-                .iter()
-                .position(|q| q.queue_flags.contains(want) && !q.queue_flags.intersects(not))
-                .map(|i| i as u32)
-        };
-        let graphics = find(
-            vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE,
-            vk::QueueFlags::empty(),
-        )
-        .ok_or_else(|| Error::Other("no queue family does graphics and compute".into()))?;
-        let compute = find(vk::QueueFlags::COMPUTE, vk::QueueFlags::GRAPHICS).unwrap_or(graphics);
-        let transfer = find(
-            vk::QueueFlags::TRANSFER,
-            vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE,
-        )
-        .unwrap_or(compute);
-        // The compute queue is a second queue of the graphics family where there is no
-        // compute-only family but the graphics one has two.
-        let mut counts: Vec<(u32, u32)> = Vec::new();
-        let mut take = |family: u32| -> u32 {
-            let available = families[family as usize].queue_count;
-            match counts.iter_mut().find(|c| c.0 == family) {
-                Some(c) if c.1 < available => {
-                    c.1 += 1;
-                    c.1 - 1
-                }
-                Some(_) => available - 1,
-                None => {
-                    counts.push((family, 1));
-                    0
-                }
-            }
-        };
-        let picks = [
-            (graphics, take(graphics)),
-            (compute, take(compute)),
-            (transfer, take(transfer)),
-        ];
-        let priorities = [1.0f32; 4];
+        let QueuePlan {
+            picks,
+            spare: spare_picks,
+            counts,
+        } = plan_queues(&families, spare)?;
+        let most = counts.iter().map(|c| c.1).max().unwrap_or(1) as usize;
+        let priorities = vec![1.0f32; most];
         let queue_infos: Vec<_> = counts
             .iter()
             .map(|&(family, n)| {
@@ -871,6 +963,11 @@ impl Device {
         let mut names: Vec<*const c_char> =
             REQUIRED_EXTENSIONS.iter().map(|n| n.as_ptr()).collect();
         names.extend(opt.extensions().iter().map(|n| n.as_ptr()));
+        for e in extra {
+            if !names.iter().any(|&n| unsafe { CStr::from_ptr(n) } == *e) {
+                names.push(e.as_ptr());
+            }
+        }
         let (mut v11, mut v12, mut v13) = (f.v11, f.v12, f.v13);
         let (mut mutable, mut robustness2) = (f.mutable, f.robustness2);
         let (mut mesh, mut ray_query, mut accel, mut int64_image) =
@@ -935,23 +1032,69 @@ impl Device {
         let raw =
             unsafe { instance.create_device(pd, &info, None) }.map_err(vk_err("vkCreateDevice"))?;
         let mut made: Vec<((u32, u32), Queue)> = Vec::new();
-        let queues = picks.map(|(family, index)| {
+        let mut get = |(family, index): (u32, u32)| {
             if let Some((_, q)) = made.iter().find(|m| m.0 == (family, index)) {
                 return q.clone();
             }
             let q = Queue {
                 raw: unsafe { raw.get_device_queue(family, index) },
                 family,
+                index,
                 lock: Arc::new(Mutex::new(())),
             };
             made.push(((family, index), q.clone()));
             q
-        });
-        Ok((raw, queues))
+        };
+        let queues = picks.map(&mut get);
+        let spare = (
+            spare_picks.0.into_iter().map(&mut get).collect(),
+            spare_picks.1.into_iter().map(&mut get).collect(),
+        );
+        let extensions = names
+            .iter()
+            .map(|&n| unsafe { CStr::from_ptr(n) }.to_owned())
+            .collect();
+        Ok(Created {
+            raw,
+            queues,
+            spare,
+            extensions,
+        })
     }
 
     pub fn queue(&self, kind: QueueKind) -> &Queue {
         &self.queues[kind as usize]
+    }
+
+    /// The spare queues of a kind made ([`DeviceOptions::spare_queues`]; graphics or compute):
+    /// fewer than asked for where the family has no more.
+    pub fn spare(&self, kind: QueueKind) -> &[Queue] {
+        match kind {
+            QueueKind::Graphics => &self.spare.0,
+            QueueKind::Compute => &self.spare.1,
+            QueueKind::Transfer => &[],
+        }
+    }
+
+    /// The instance's extensions, as enabled.
+    pub fn instance_extensions(&self) -> &[CString] {
+        &self.instance_extensions
+    }
+
+    /// The device's extensions, as enabled.
+    pub fn device_extensions(&self) -> &[CString] {
+        &self.device_extensions
+    }
+
+    /// The handles a vendor's library is initialized with.
+    pub fn handles(&self) -> Handles {
+        Handles {
+            instance: self.instance.handle(),
+            physical: self.physical,
+            device: self.raw.handle(),
+            get_instance_proc_addr: self.entry.static_fn().get_instance_proc_addr,
+            get_device_proc_addr: self.instance.fp_v1_0().get_device_proc_addr,
+        }
     }
 
     /// Validation errors reported so far (0 without validation).
@@ -1045,6 +1188,85 @@ impl Drop for Device {
     }
 }
 
+/// Which queues are made: of which family, and their index in it.
+#[derive(Debug, PartialEq, Eq)]
+struct QueuePlan {
+    /// Graphics, compute and transfer (several may be one queue).
+    picks: [(u32, u32); 3],
+    /// Spare graphics and compute queues: queues of their own.
+    spare: (Vec<(u32, u32)>, Vec<(u32, u32)>),
+    /// Per family made, how many queues.
+    counts: Vec<(u32, u32)>,
+}
+
+fn plan_queues(families: &[vk::QueueFamilyProperties], spare: SpareQueues) -> Result<QueuePlan> {
+    let find = |want: vk::QueueFlags, not: vk::QueueFlags| {
+        families
+            .iter()
+            .position(|q| {
+                q.queue_count > 0 && q.queue_flags.contains(want) && !q.queue_flags.intersects(not)
+            })
+            .map(|i| i as u32)
+    };
+    let graphics = find(
+        vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE,
+        vk::QueueFlags::empty(),
+    )
+    .ok_or_else(|| Error::Other("no queue family does graphics and compute".into()))?;
+    let compute = find(vk::QueueFlags::COMPUTE, vk::QueueFlags::GRAPHICS).unwrap_or(graphics);
+    let transfer = find(
+        vk::QueueFlags::TRANSFER,
+        vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE,
+    )
+    .unwrap_or(compute);
+    // The compute queue is a second queue of the graphics family where there is no
+    // compute-only family but the graphics one has two.
+    let mut counts: Vec<(u32, u32)> = Vec::new();
+    let mut take = |family: u32| -> u32 {
+        let available = families[family as usize].queue_count;
+        match counts.iter_mut().find(|c| c.0 == family) {
+            Some(c) if c.1 < available => {
+                c.1 += 1;
+                c.1 - 1
+            }
+            Some(_) => available - 1,
+            None => {
+                counts.push((family, 1));
+                0
+            }
+        }
+    };
+    let picks = [
+        (graphics, take(graphics)),
+        (compute, take(compute)),
+        (transfer, take(transfer)),
+    ];
+    // Spare queues are queues of their own, or none.
+    let mut take_spare = |family: u32, n: u32| -> Vec<(u32, u32)> {
+        let available = families[family as usize].queue_count;
+        let i = match counts.iter().position(|c| c.0 == family) {
+            Some(i) => i,
+            None => {
+                counts.push((family, 0));
+                counts.len() - 1
+            }
+        };
+        let first = counts[i].1;
+        counts[i].1 = (first + n).min(available);
+        (first..counts[i].1).map(|q| (family, q)).collect()
+    };
+    let spare = (
+        take_spare(graphics, spare.graphics),
+        take_spare(compute, spare.compute),
+    );
+    counts.retain(|c| c.1 > 0);
+    Ok(QueuePlan {
+        picks,
+        spare,
+        counts,
+    })
+}
+
 unsafe extern "system" fn debug_message(
     severity: vk::DebugUtilsMessageSeverityFlagsEXT,
     _kind: vk::DebugUtilsMessageTypeFlagsEXT,
@@ -1065,4 +1287,85 @@ unsafe extern "system" fn debug_message(
         tracing::warn!("Vulkan: {text}");
     }
     vk::FALSE
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn family(flags: vk::QueueFlags, count: u32) -> vk::QueueFamilyProperties {
+        vk::QueueFamilyProperties {
+            queue_flags: flags,
+            queue_count: count,
+            ..Default::default()
+        }
+    }
+
+    const ALL: vk::QueueFlags = vk::QueueFlags::from_raw(
+        vk::QueueFlags::GRAPHICS.as_raw()
+            | vk::QueueFlags::COMPUTE.as_raw()
+            | vk::QueueFlags::TRANSFER.as_raw(),
+    );
+    const COMPUTE: vk::QueueFlags = vk::QueueFlags::from_raw(
+        vk::QueueFlags::COMPUTE.as_raw() | vk::QueueFlags::TRANSFER.as_raw(),
+    );
+
+    #[test]
+    fn spare_queues_are_queues_no_one_else_has() {
+        // One family of one queue (lavapipe): everything shares it, nothing is spare.
+        let one = plan_queues(
+            &[family(ALL, 1)],
+            SpareQueues {
+                graphics: 2,
+                compute: 1,
+            },
+        )
+        .unwrap();
+        assert_eq!(one.picks, [(0, 0); 3]);
+        assert_eq!(one.spare, (vec![], vec![]));
+        assert_eq!(one.counts, vec![(0, 1)]);
+        // A desktop card's: graphics of 16, compute of 8, transfer of 2.
+        let families = [
+            family(ALL, 16),
+            family(COMPUTE, 8),
+            family(vk::QueueFlags::TRANSFER, 2),
+        ];
+        let plan = plan_queues(
+            &families,
+            SpareQueues {
+                graphics: 1,
+                compute: 2,
+            },
+        )
+        .unwrap();
+        assert_eq!(plan.picks, [(0, 0), (1, 0), (2, 0)]);
+        assert_eq!(plan.spare, (vec![(0, 1)], vec![(1, 1), (1, 2)]));
+        assert_eq!(plan.counts, vec![(0, 2), (1, 3), (2, 1)]);
+        // No compute family, a graphics one of three: compute is its second queue, and one
+        // is left spare (the compute ones are asked of the same family, and there are none).
+        let plan = plan_queues(
+            &[family(ALL, 3)],
+            SpareQueues {
+                graphics: 1,
+                compute: 1,
+            },
+        )
+        .unwrap();
+        assert_eq!(plan.picks, [(0, 0), (0, 1), (0, 2)]);
+        assert_eq!(plan.spare, (vec![], vec![]));
+        let plan = plan_queues(
+            &[family(ALL, 4)],
+            SpareQueues {
+                graphics: 1,
+                compute: 1,
+            },
+        )
+        .unwrap();
+        assert_eq!(plan.spare, (vec![(0, 3)], vec![]));
+        assert_eq!(plan.counts, vec![(0, 4)]);
+        // Nothing asked: nothing more made.
+        let plan = plan_queues(&families, SpareQueues::default()).unwrap();
+        assert_eq!(plan.counts, vec![(0, 1), (1, 1), (2, 1)]);
+        assert!(plan_queues(&[family(COMPUTE, 1)], SpareQueues::default()).is_err());
+    }
 }

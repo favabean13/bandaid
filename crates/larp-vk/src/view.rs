@@ -46,6 +46,8 @@ pub struct ImageView {
     pub layers: u32,
     pub samples: vk::SampleCountFlags,
     pub mip: u32,
+    /// How many mip levels it sees from `mip`.
+    pub mip_count: u32,
     pub base_layer: u32,
 }
 
@@ -102,6 +104,7 @@ impl ImageView {
             layers,
             samples: d.samples,
             mip,
+            mip_count: mips,
             base_layer,
         })
     }
