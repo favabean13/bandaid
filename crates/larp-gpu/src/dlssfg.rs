@@ -1533,7 +1533,11 @@ fn make_ngx(list: &ID3D12GraphicsCommandList, picture: (u32, u32, i32), render: 
     map.set_u32(c"DLSSG.DynamicResolution", 0);
     let mut handle = std::ptr::null_mut();
     // SAFETY: an open list of ours, a map of the core's and its out pointer.
-    let result = unsafe { (ngx.create)(list.as_raw(), NGX_FEATURE_FRAME_GENERATION, params, &mut handle) };
+    let result = list
+        .record_external("NGX: a frame generation feature made", |commands| unsafe {
+            (ngx.create)(ngx.device, commands, NGX_FEATURE_FRAME_GENERATION, params.cast(), &mut handle)
+        })
+        .unwrap_or(crate::dlss::NGX_FAIL);
     if !succeeded(result) || handle.is_null() {
         // SAFETY: a map from `allocate`.
         unsafe { (ngx.destroy)(params) };
@@ -1564,9 +1568,10 @@ struct Evaluation<'a> {
 }
 
 /// Evaluates NGX's generated frame `index` (from 1 to the count: with more
-/// than one, multi frame generation) on `list`; the result code.
-fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32 {
-    let Some(ngx) = crate::dlss::ngx() else { return 0xBAD0_0000 };
+/// than one, multi frame generation) on `list`; the result code. The views
+/// NGX was given go into `named`, kept until the list has run.
+fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32, named: &mut crate::dlss::Named) -> u32 {
+    let Some(ngx) = crate::dlss::ngx() else { return crate::dlss::NGX_FAIL };
     let map = Map { params: e.feature.params as *mut Params, layout: ngx.layout };
     let (inputs, view) = (e.inputs, e.view);
     let to_clip = single(&view.to_clip);
@@ -1577,16 +1582,14 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     let scale = |v: f32| if v == 0.0 { 1.0 } else { v };
     let matrix = |m: &[[f32; 4]; 4]| m.as_ptr().cast_mut().cast::<c_void>();
     let _held = crate::dlss::lock();
-    map.set_resource(c"DLSSG.Backbuffer", e.pictures.kept.as_raw());
-    map.set_resource(c"DLSSG.MVecs", inputs.copies.vectors.as_raw());
-    map.set_resource(c"DLSSG.Depth", inputs.copies.depth.as_raw());
-    map.set_resource(c"DLSSG.HUDLess", e.hudless.map_or(std::ptr::null_mut(), |t| t.as_raw()));
-    map.set_resource(c"DLSSG.UI", std::ptr::null_mut());
-    map.set_resource(c"DLSSG.UIAlpha", std::ptr::null_mut());
-    map.set_resource(c"DLSSG.BidirectionalDistortionField", std::ptr::null_mut());
-    map.set_resource(c"DLSSG.OutputInterpolated", e.pictures.generated[index as usize - 1].as_raw());
-    map.set_resource(c"DLSSG.OutputReal", std::ptr::null_mut());
-    map.set_resource(c"DLSSG.OutputDisableInterpolation", std::ptr::null_mut());
+    map.set_resource(c"DLSSG.Backbuffer", named, Some(&e.pictures.kept), false);
+    map.set_resource(c"DLSSG.MVecs", named, Some(&inputs.copies.vectors), false);
+    map.set_resource(c"DLSSG.Depth", named, Some(&inputs.copies.depth), false);
+    map.set_resource(c"DLSSG.HUDLess", named, e.hudless, false);
+    for unused in [c"DLSSG.UI", c"DLSSG.UIAlpha", c"DLSSG.BidirectionalDistortionField", c"DLSSG.OutputReal", c"DLSSG.OutputDisableInterpolation"] {
+        map.set_resource(unused, named, None, false);
+    }
+    map.set_resource(c"DLSSG.OutputInterpolated", named, Some(&e.pictures.generated[index as usize - 1]), true);
     map.set_u32(c"DLSSG.MultiFrameCount", e.count);
     map.set_u32(c"DLSSG.MultiFrameIndex", index);
     map.set_pointer(c"DLSSG.CameraViewToClip", matrix(&to_clip));
@@ -1640,7 +1643,10 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     }
     // SAFETY: an open list of ours, a live feature and its map; the
     // matrices the map points to live until the call returns.
-    unsafe { (ngx.evaluate)(list.as_raw(), e.feature.handle as *const c_void, map.params, std::ptr::null()) }
+    list.record_external("NGX: a frame generated", |commands| unsafe {
+        (ngx.evaluate)(commands, e.feature.handle as *const c_void, map.params.cast(), std::ptr::null())
+    })
+    .unwrap_or(crate::dlss::NGX_FAIL)
 }
 
 /// A plane the title lays over its picture (a title texture's host copy)
@@ -1884,6 +1890,8 @@ pub(crate) fn present(
     // The colour without the interface is only wanted where the interface is no
     // plane of the present ([`crate::hudless`]).
     let hudless = if over.is_empty() { hudless } else { None };
+    // The views NGX was given, kept until the list has run.
+    let mut named = crate::dlss::Named::default();
     let ran = p.run(host, |list| {
         if feature.is_none() {
             made = Some(make_feature(list, wanted).map(Arc::new));
@@ -1946,7 +1954,7 @@ pub(crate) fn present(
                         // One evaluation for each generated frame: 2x one,
                         // 4x three (`DLSSG.MultiFrameIndex` 1 to 3).
                         for index in 1..=each {
-                            let result = evaluate(list, &evaluation, index);
+                            let result = evaluate(list, &evaluation, index, &mut named);
                             if !succeeded(result) {
                                 failure = Some(format!("evaluation {index} of {each} returned {result:#x}"));
                                 break;
@@ -2032,7 +2040,7 @@ pub(crate) fn present(
         }
     });
     // What the list names, until it has run.
-    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone())));
+    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone(), named)));
     match made {
         Some(Some(new)) => {
             if let Some(old) = p.feature.replace(new) {

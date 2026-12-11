@@ -2086,6 +2086,8 @@ fn create() -> windows::core::Result<Host> {
         }
         // The card: the default one, or a discrete card beside an integrated
         // default (`host_device`, from larp-dilih).
+        // NGX's Vulkan extensions, asked before the device is made.
+        crate::dlss::ask_extensions();
         let device = host_device()?;
         // The card's maker, before Streamline (`crate::vendor`).
         crate::vendor::at_device(&device);

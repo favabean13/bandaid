@@ -49,7 +49,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use larp_d3d::ID3D12Resource;
+use larp_d3d::{ID3D12GraphicsCommandList, ID3D12Resource};
 use larp_d3d::Interface;
 
 use crate::object::This;
@@ -329,6 +329,8 @@ const FFX_AUTO_EXPOSURE: u32 = 1 << 5;
 // NGX constants (`nvsdk_ngx_defs.h`).
 const NGX_VERSION_API: u32 = 0x15;
 const NGX_ENGINE_CUSTOM: i32 = 0;
+/// `NVSDK_NGX_Result_Fail`: what a call that could not be made (the list was not open) gives.
+pub(crate) const NGX_FAIL: u32 = 0xBAD0_0000;
 const NGX_FEATURE_SUPER_SAMPLING: i32 = 1;
 /// `NVSDK_NGX_Feature_RayReconstruction`.
 const NGX_FEATURE_RAY_RECONSTRUCTION: i32 = 13;
@@ -350,22 +352,13 @@ pub(crate) fn succeeded(result: u32) -> bool {
     result & 0xFFF0_0000 != 0xBAD0_0000
 }
 
-// The core's exports (`nvsdk_ngx.h`; `__cdecl`, the Win64 convention).
-type InitProjectId = unsafe extern "C" fn(
-    project: *const u8,
-    engine: i32,
-    engine_version: *const u8,
-    data_path: *const u16,
-    device: *mut c_void,
-    version: u32,
-    info: *const CommonInfo,
-) -> u32;
+// The core's exports (`nvsdk_ngx.h`, `nvsdk_ngx_vk.h`; `__cdecl`, the Win64 convention): the
+// Vulkan ones (`larp_vk::sdk::ngx`).
+type InitProjectId = larp_vk::sdk::ngx::Init;
 pub(crate) type GetParams = unsafe extern "C" fn(out: *mut *mut Params) -> u32;
 pub(crate) type DestroyParams = unsafe extern "C" fn(params: *mut Params) -> u32;
-pub(crate) type CreateFeature =
-    unsafe extern "C" fn(list: *mut c_void, feature: i32, params: *mut Params, handle: *mut *mut c_void) -> u32;
-pub(crate) type EvaluateFeature =
-    unsafe extern "C" fn(list: *mut c_void, handle: *const c_void, params: *const Params, progress: *const c_void) -> u32;
+pub(crate) type CreateFeature = larp_vk::sdk::ngx::CreateFeature;
+pub(crate) type EvaluateFeature = larp_vk::sdk::ngx::EvaluateFeature;
 pub(crate) type ReleaseFeature = unsafe extern "C" fn(handle: *mut c_void) -> u32;
 type LogCallback = unsafe extern "C" fn(message: *const u8, level: u32, feature: i32);
 
@@ -396,7 +389,6 @@ pub(crate) struct Layout {
     set_u32: usize,
     set_i32: usize,
     set_f32: usize,
-    set_d3d12: usize,
     set_pointer: usize,
     get_u32: usize,
     get_i32: usize,
@@ -409,7 +401,6 @@ const LAYOUTS: [Layout; 2] = [
         set_u32: 4,
         set_i32: 3,
         set_f32: 6,
-        set_d3d12: 1,
         set_pointer: 0,
         get_u32: 12,
         get_i32: 11,
@@ -420,7 +411,6 @@ const LAYOUTS: [Layout; 2] = [
         set_u32: 3,
         set_i32: 4,
         set_f32: 1,
-        set_d3d12: 6,
         set_pointer: 7,
         get_u32: 11,
         get_i32: 12,
@@ -467,12 +457,11 @@ impl Map {
         unsafe { f(self.params, name.as_ptr().cast(), value) };
     }
 
-    pub(crate) fn set_resource(&self, name: &std::ffi::CStr, value: *mut c_void) {
-        // SAFETY: as `set_u32`.
-        let f: unsafe extern "C" fn(*mut Params, *const u8, *mut c_void) =
-            unsafe { std::mem::transmute(self.slot(self.layout.set_d3d12)) };
-        // SAFETY: as `set_u32`; NGX holds no reference to the resource.
-        unsafe { f(self.params, name.as_ptr().cast(), value) };
+    /// A resource as NGX names it on Vulkan: an `NVSDK_NGX_Resource_VK` of `named`, set as a
+    /// `void*` (null for none).
+    pub(crate) fn set_resource(&self, name: &std::ffi::CStr, named: &mut Named, resource: Option<&ID3D12Resource>, write: bool) {
+        let value = resource.map_or(std::ptr::null_mut(), |r| named.name(r, write));
+        self.set_pointer(name, value);
     }
 
     /// `Set(name, void*)`: NGX reads what it points at while it evaluates.
@@ -505,8 +494,55 @@ impl Map {
     }
 }
 
+/// What a feature's evaluation names its resources by on Vulkan (`NVSDK_NGX_Resource_VK`):
+/// views made for it, and the descriptions NGX reads while it evaluates. Held by the list
+/// (`HostList::hold`) until the list has run.
+#[derive(Default)]
+pub(crate) struct Named {
+    views: Vec<larp_vk::ImageView>,
+    resources: Vec<Box<larp_vk::sdk::ngx::Resource>>,
+}
+
+// SAFETY: Vulkan handles, used by the list's run alone.
+unsafe impl Send for Named {}
+
+impl Named {
+    /// `resource` (a texture or a buffer) as NGX takes it: read, or with `write` written (a
+    /// storage view). Null where it has no Vulkan form or no view can be made.
+    pub(crate) fn name(&mut self, resource: &ID3D12Resource, write: bool) -> *mut c_void {
+        use larp_vk::sdk::ngx::Resource;
+        let named = if let Some(texture) = resource.vk_texture() {
+            let used = if write { larp_vk::ViewUse::Storage } else { larp_vk::ViewUse::Sampled };
+            match larp_vk::ImageView::whole(texture, 0, used) {
+                Ok(view) => {
+                    let named = Resource::image(&view, write);
+                    self.views.push(view);
+                    named
+                }
+                Err(e) => {
+                    static SAID: AtomicBool = AtomicBool::new(false);
+                    if !SAID.swap(true, Relaxed) {
+                        tracing::warn!(error = %e, write, "NGX: no view of a resource; it is named as none (said once)");
+                    }
+                    return std::ptr::null_mut();
+                }
+            }
+        } else if let Some(buffer) = resource.vk_buffer() {
+            Resource::buffer(buffer, write)
+        } else {
+            return std::ptr::null_mut();
+        };
+        let mut boxed = Box::new(named);
+        let at = (&raw mut *boxed).cast();
+        self.resources.push(boxed);
+        at
+    }
+}
+
 /// The core's functions and what init gave.
 pub(crate) struct Ngx {
+    /// The host's Vulkan device, which features are made on.
+    pub(crate) device: larp_vk::vk::Device,
     pub(crate) allocate: GetParams,
     pub(crate) destroy: DestroyParams,
     pub(crate) create: CreateFeature,
@@ -689,24 +725,59 @@ fn preset_name(preset: u32) -> String {
     }
 }
 
+/// Asks for the Vulkan extensions NGX needs on the host device, before it is made: those the
+/// core's `NVSDK_NGX_VULKAN_RequiredExtensions` names, else the ones DLSS is known to use.
+/// Nothing where there is no NGX core (no NVIDIA driver).
+pub fn ask_extensions() {
+    use larp_vk::sdk::ngx as vk_ngx;
+    let Ok((module, _)) = load_core() else { return };
+    let names = |count: u32, list: *const *const std::ffi::c_char| -> Vec<&'static std::ffi::CStr> {
+        if list.is_null() {
+            return Vec::new();
+        }
+        // SAFETY: the core's array of `count` terminated names, kept for the run.
+        unsafe { std::slice::from_raw_parts(list, count as usize) }
+            .iter()
+            .filter(|n| !n.is_null())
+            // SAFETY: as above.
+            .map(|&n| unsafe { std::ffi::CStr::from_ptr(n) })
+            .collect()
+    };
+    if let Ok(required) = export(module, vk_ngx::REQUIRED_EXTENSIONS) {
+        // SAFETY: the core's export, of this signature.
+        let required: vk_ngx::RequiredExtensions = unsafe { std::mem::transmute(required) };
+        let (mut instance_count, mut instance, mut device_count, mut device) =
+            (0, std::ptr::null(), 0, std::ptr::null());
+        // SAFETY: four out pointers.
+        if succeeded(unsafe { required(&mut instance_count, &mut instance, &mut device_count, &mut device) }) {
+            let (instance, device) = (names(instance_count, instance), names(device_count, device));
+            tracing::debug!(?instance, ?device, "NGX: the Vulkan extensions asked");
+            larp_d3d::ask_extensions(&instance, &device);
+            return;
+        }
+    }
+    larp_d3d::ask_extensions(
+        &[],
+        &[c"VK_NVX_binary_import", c"VK_NVX_image_view_handle", c"VK_KHR_push_descriptor"],
+    );
+}
+
 /// Makes NGX ready on the host device, before the title runs: loads the
 /// core, initialises it with a project identifier, asks whether DLSS is
 /// there and checks the parameter maps' layout. Ok: the line to print;
 /// Err: why DLSS is not used.
 pub fn prepare() -> Result<String, String> {
     let _zone = larp_tracy::zone!("upscaler: prepare");
-    let host = crate::host::host().ok_or("no host D3D12 device")?;
-    if false {
-        return Err("LARP_PRETEND_GPU=pascal: a GeForce GTX card has no DLSS".to_owned());
-    }
+    let host = crate::host::host().ok_or("no host device")?;
     let (module, core) = load_core()?;
-    let init = export(module, c"NVSDK_NGX_D3D12_Init_ProjectID")?;
-    let get_capability = export(module, c"NVSDK_NGX_D3D12_GetCapabilityParameters")?;
-    let allocate = export(module, c"NVSDK_NGX_D3D12_AllocateParameters")?;
-    let destroy = export(module, c"NVSDK_NGX_D3D12_DestroyParameters")?;
-    let create = export(module, c"NVSDK_NGX_D3D12_CreateFeature")?;
-    let evaluate = export(module, c"NVSDK_NGX_D3D12_EvaluateFeature")?;
-    let release = export(module, c"NVSDK_NGX_D3D12_ReleaseFeature")?;
+    use larp_vk::sdk::ngx as vk_ngx;
+    let init = export(module, vk_ngx::INIT)?;
+    let get_capability = export(module, vk_ngx::GET_CAPABILITY_PARAMETERS)?;
+    let allocate = export(module, vk_ngx::ALLOCATE_PARAMETERS)?;
+    let destroy = export(module, vk_ngx::DESTROY_PARAMETERS)?;
+    let create = export(module, vk_ngx::CREATE_FEATURE)?;
+    let evaluate = export(module, vk_ngx::EVALUATE_FEATURE)?;
+    let release = export(module, vk_ngx::RELEASE_FEATURE)?;
     // SAFETY: the core's exports, of these signatures (`nvsdk_ngx.h`).
     let (init, get_capability, allocate, destroy, create, evaluate, release): (
         InitProjectId,
@@ -746,17 +817,22 @@ pub fn prepare() -> Result<String, String> {
     let data = wide(&std::env::temp_dir().to_string_lossy());
     // A project identifier of ours (GUID form), engine "custom".
     const PROJECT: &std::ffi::CStr = c"6e0c1f52-5b0a-4c1e-9d63-2f1a7c9b4d10";
-    // SAFETY: the export, with terminated strings, the live host device and
-    // an information block that outlives the call.
+    let handles = host.device.vk().handles();
+    // SAFETY: the export, with terminated strings, the live host device's
+    // handles and an information block that outlives the call.
     let result = unsafe {
         init(
-            PROJECT.as_ptr().cast(),
+            PROJECT.as_ptr(),
             NGX_ENGINE_CUSTOM,
-            c"1.0".as_ptr().cast(),
+            c"1.0".as_ptr(),
             data.as_ptr(),
-            host.device.as_raw(),
+            handles.instance,
+            handles.physical,
+            handles.device,
+            handles.get_instance_proc_addr,
+            handles.get_device_proc_addr,
             NGX_VERSION_API,
-            info,
+            (info as *const CommonInfo).cast(),
         )
     };
     if !succeeded(result) {
@@ -831,6 +907,7 @@ pub fn prepare() -> Result<String, String> {
         Err(_) => 0,
     };
     let _ = NGX.set(Ngx {
+        device: handles.device,
         allocate,
         destroy,
         create,
@@ -1243,7 +1320,7 @@ fn perf_quality(ratio: f32) -> i32 {
 fn make_feature(
     ngx: &Ngx,
     ctx: &Context,
-    list: *mut c_void,
+    list: &ID3D12GraphicsCommandList,
     render: [u32; 2],
     output: [u32; 2],
     auto_exposure: bool,
@@ -1331,7 +1408,11 @@ fn make_feature(
     memory("right before the DLSS feature is made");
     // SAFETY: an open host list, a map of the core's and its out pointer.
     let feature = if rr { NGX_FEATURE_RAY_RECONSTRUCTION } else { NGX_FEATURE_SUPER_SAMPLING };
-    let result = unsafe { (ngx.create)(list, feature, params, &mut handle) };
+    let result = list
+        .record_external("NGX: a DLSS feature made", |commands| unsafe {
+            (ngx.create)(ngx.device, commands, feature, params.cast(), &mut handle)
+        })
+        .unwrap_or(NGX_FAIL);
     memory("right after the DLSS feature is made");
     if !succeeded(result) || handle.is_null() {
         // SAFETY: a map from `allocate`.
@@ -1363,8 +1444,8 @@ fn make_feature(
 /// A title resource's host copy, made readable as a draw's shader view is
 /// (`draw.rs` `readable`): the title hands its upscaler inputs in a layout
 /// shaders read them in.
-fn input(list: &crate::host::HostList, resource: This) -> Option<*mut c_void> {
-    input_resource(list, resource).map(ID3D12Resource::as_raw)
+fn input<'a>(list: &crate::host::HostList, resource: This) -> Option<&'a ID3D12Resource> {
+    input_resource(list, resource)
 }
 
 /// As [`input`], the host copy itself (for [`crate::fsr`]).
@@ -1389,8 +1470,8 @@ pub(crate) fn input_resource<'a>(list: &crate::host::HostList, resource: This) -
 
 /// The output's host copy: the title hands its upscaler an output in the
 /// unordered access layout.
-fn output(list: &crate::host::HostList, resource: This) -> Option<*mut c_void> {
-    output_resource(list, resource).map(ID3D12Resource::as_raw)
+fn output<'a>(list: &crate::host::HostList, resource: This) -> Option<&'a ID3D12Resource> {
+    output_resource(list, resource)
 }
 
 /// As [`output`], the host copy itself (for [`crate::fsr`]).
@@ -1512,7 +1593,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         if exposure.is_none() {
             NO_EXPOSURE.fetch_add(1, Relaxed);
         }
-        let raw = list.list.as_raw();
+        let raw = &list.list;
         let wanted_render = [ctx.max_render[0].max(render[0]), ctx.max_render[1].max(render[1])];
         // Ray reconstruction where its guides and the title's camera are
         // there, else Super Resolution. A change of kind is a feature made
@@ -1586,13 +1667,14 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             None => None,
         };
         let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
+        let mut named = Named::default();
         let result = {
             let _held = lock();
             if let (Some(outputs), Some((_, camera))) = (&guides, &rr_inputs) {
-                map.set_resource(c"DLSS.Input.DiffuseAlbedo", outputs.albedo.as_raw());
-                map.set_resource(c"DLSS.Input.SpecularAlbedo", outputs.specular.as_raw());
+                map.set_resource(c"DLSS.Input.DiffuseAlbedo", &mut named, Some(&outputs.albedo), false);
+                map.set_resource(c"DLSS.Input.SpecularAlbedo", &mut named, Some(&outputs.specular), false);
                 // Normals with roughness in their alpha (made packed).
-                map.set_resource(c"GBuffer.Normals", outputs.normal_roughness.as_raw());
+                map.set_resource(c"GBuffer.Normals", &mut named, Some(&outputs.normal_roughness), false);
                 let mut kept = feature.camera.lock().unwrap_or_else(|e| e.into_inner());
                 *kept = *camera;
                 // The feature's own copy: it lives as long as the map.
@@ -1600,11 +1682,11 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 map.set_pointer(c"WorldToViewMatrix", to_view.as_mut_ptr().cast());
                 map.set_pointer(c"ViewToClipMatrix", to_clip.as_mut_ptr().cast());
             }
-            map.set_resource(c"Color", color);
-            map.set_resource(c"Output", out);
-            map.set_resource(c"Depth", depth);
-            map.set_resource(c"MotionVectors", vectors);
-            map.set_resource(c"ExposureTexture", exposure.unwrap_or(std::ptr::null_mut()));
+            map.set_resource(c"Color", &mut named, Some(color), false);
+            map.set_resource(c"Output", &mut named, Some(out), true);
+            map.set_resource(c"Depth", &mut named, Some(depth), false);
+            map.set_resource(c"MotionVectors", &mut named, Some(vectors), false);
+            map.set_resource(c"ExposureTexture", &mut named, exposure, false);
             // ZerefDragnee1l 3c88d8940 / 1fd05bbf0: no NaN or infinity reaches NGX (one spreads as pink/white blobs).
             let safe_jitter = sanitize_jitter(jitter);
             let safe_scale = sanitize_mv_scale(scale);
@@ -1620,9 +1702,15 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             map.set_f32(c"DLSS.Pre.Exposure", safe_pre_exposure);
             map.set_f32(c"DLSS.Exposure.Scale", 1.0);
             map.set_f32(c"FrameTimeDeltaInMsec", safe_frame_ms);
-            // SAFETY: an open host list, a live feature and its map.
-            unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) }
+            raw.record_external("NGX: DLSS evaluated", |commands| {
+                // SAFETY: an open host list, a live feature and its map, whose resources
+                // `named` keeps.
+                unsafe { (ngx.evaluate)(commands, feature.handle as *const c_void, map.params.cast(), std::ptr::null()) }
+            })
+            .unwrap_or(NGX_FAIL)
         };
+        // The views NGX recorded with: until the list has run.
+        list.hold(Box::new(named));
         // NGX left the list in a state of its own.
         state.after_foreign(list);
         // The list's run needs the feature: released only after it.
@@ -1632,7 +1720,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             RECONSTRUCTED.fetch_add(u64::from(rr), Relaxed);
             RESETS.fetch_add(u64::from(reset), Relaxed);
             code = FFX_OK;
-            crate::sharpen::record(list, state, out, ctx.flags & FFX_HDR != 0);
+            crate::sharpen::record(list, state, out.as_raw(), ctx.flags & FFX_HDR != 0);
             // The frame's depth, motion vectors and camera, for the frame
             // generated at its present.
             crate::dlssfg::dispatched(
@@ -1798,8 +1886,8 @@ mod tests {
         // D3D11, D3D12, void*: the pointer's slot is the last in declared
         // order and the first in reverse.
         let [reverse, declared] = LAYOUTS;
-        assert_eq!((reverse.set_pointer, reverse.set_d3d12, reverse.set_i32), (0, 1, 3));
-        assert_eq!((declared.set_pointer, declared.set_d3d12, declared.set_i32), (7, 6, 4));
+        assert_eq!((reverse.set_pointer, reverse.set_i32), (0, 3));
+        assert_eq!((declared.set_pointer, declared.set_i32), (7, 4));
     }
 
     #[test]

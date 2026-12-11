@@ -851,6 +851,24 @@ fn footprint_at(
 }
 
 impl ID3D12GraphicsCommandList {
+    /// Lets a vendor's library record into the open list (NGX's evaluation, FidelityFX's
+    /// dispatches): `record` gets the command buffer with no rendering pass open, and the list's
+    /// pipeline and root arguments are bound again at its next draw or dispatch. None where the
+    /// list is not open.
+    pub fn record_external<R>(
+        &self,
+        what: &'static str,
+        record: impl FnOnce(vk::CommandBuffer) -> R,
+    ) -> Option<R> {
+        self.0.with_vk(|l| l.record_external(what, record))
+    }
+
+    /// The open Vulkan list, for work of a caller's own; as [`Self::record_external`] its
+    /// bindings are set again afterwards.
+    pub fn with_vk<R>(&self, f: impl FnOnce(&mut larp_vk::List) -> R) -> Option<R> {
+        self.0.with_vk(f)
+    }
+
     /// `SetMarker`: a debug label (`metadata` 1: UTF-16 text, 0: 8-bit text; PIX's encoded
     /// events are not read).
     pub unsafe fn SetMarker(&self, metadata: u32, data: Option<*const c_void>, size: u32) {
