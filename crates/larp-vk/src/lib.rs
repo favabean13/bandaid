@@ -20,6 +20,7 @@
 //! Nothing here is Windows-only (window surfaces come from `raw-window-handle`), so the crate builds and its tests run
 //! on any system with a Vulkan driver (a software one does: Mesa's lavapipe).
 
+mod breadcrumbs;
 pub mod d3d12;
 mod descriptor;
 mod device;
@@ -38,6 +39,7 @@ mod swapchain;
 mod view;
 
 pub use ash::vk;
+pub use breadcrumbs::Breadcrumbs;
 pub use descriptor::{DescriptorHeaps, View};
 pub use device::{Caps, Device, DeviceOptions, Queue, QueueKind};
 pub use error::{Error, Result};

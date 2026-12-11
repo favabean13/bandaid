@@ -90,7 +90,11 @@ pub struct Setup {
 }
 
 pub fn setup() -> Option<Setup> {
-    let d = super::device()?;
+    Some(setup_on(super::device()?))
+}
+
+/// [`setup`] on `d`.
+pub fn setup_on(d: Arc<Device>) -> Setup {
     let heaps = DescriptorHeaps::new(&d, 64, 16).unwrap();
     let shape = RootShape {
         user_data_bytes: 32,
@@ -117,7 +121,7 @@ pub fn setup() -> Option<Setup> {
         },
         &[],
     );
-    Some(Setup {
+    Setup {
         d,
         heaps,
         root,
@@ -125,12 +129,18 @@ pub fn setup() -> Option<Setup> {
         rtv,
         readback,
         list,
-    })
+    }
 }
 
 impl Setup {
     /// Ends the list, runs it, and gives the target's texels as `0xAABBGGRR`, by row.
-    pub fn finish(mut self) -> (Arc<Device>, Vec<u32>) {
+    pub fn finish(self) -> (Arc<Device>, Vec<u32>) {
+        let (d, texels, _) = self.finish_keeping_list();
+        (d, texels)
+    }
+
+    /// [`Setup::finish`], giving back the list too.
+    pub fn finish_keeping_list(mut self) -> (Arc<Device>, Vec<u32>, List) {
         let list = &mut self.list;
         list.barrier(&[Barrier::Image {
             image: &self.target,
@@ -162,7 +172,7 @@ impl Setup {
         assert!(done.wait(1, Some(Duration::from_secs(30))).unwrap());
         // SAFETY: the copy is done and nothing else maps the buffer.
         let texels = words(unsafe { self.readback.mapped() }.unwrap());
-        (self.d.clone(), texels)
+        (self.d.clone(), texels, self.list)
     }
 
     pub fn whole_viewport(&mut self) {

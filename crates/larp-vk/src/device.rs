@@ -43,6 +43,13 @@ pub struct Caps {
     pub conservative: bool,
     /// `VK_EXT_custom_border_color` without formats: border colors other than Vulkan's three.
     pub border_colors: bool,
+    /// Crash breadcrumbs: lists mark each command they run ([`DeviceOptions::breadcrumbs`]).
+    pub breadcrumbs: bool,
+    /// `VK_AMD_buffer_marker`: breadcrumbs written by the pipeline's stages, inside rendering
+    /// passes too (without it they are buffer writes, which close passes and wait).
+    pub buffer_marker: bool,
+    /// `VK_EXT_device_fault`: what the driver tells of a lost device ([`Device::fault_report`]).
+    pub device_fault: bool,
     /// 16-bit floats in programs.
     pub float16: bool,
     /// `VK_KHR_swapchain` (only with `VK_KHR_surface` among the surface extensions).
@@ -66,6 +73,10 @@ pub struct Caps {
 pub struct DeviceOptions {
     /// The Khronos validation layer, where installed (also with `LARP_VK_VALIDATION=1`).
     pub validation: bool,
+    /// Crash breadcrumbs (also with `LARP_VK_BREADCRUMBS=1`): each list marks every command it
+    /// runs in memory the CPU reads after a loss of the device (`List::breadcrumbs`), as D3D12's
+    /// device-removed data's automatic breadcrumbs do.
+    pub breadcrumbs: bool,
     /// A device whose name contains this (also `LARP_VK_DEVICE`); else the first discrete one.
     pub device: Option<String>,
     /// Instance extensions for a window surface (`VK_KHR_surface`, `VK_KHR_win32_surface`).
@@ -133,6 +144,11 @@ pub struct Device {
     pub(crate) mesh: Option<ash::ext::mesh_shader::Device>,
     /// Acceleration structures' commands, where the device has ray queries.
     pub(crate) accel: Option<ash::khr::acceleration_structure::Device>,
+    /// `vkCmdWriteBufferMarker2AMD` (loaded with `VK_KHR_synchronization2`'s functions), with
+    /// breadcrumbs where the device has `VK_AMD_buffer_marker`.
+    pub(crate) marker: Option<ash::khr::synchronization2::Device>,
+    /// `vkGetDeviceFaultInfoEXT`, where the device has it.
+    pub(crate) fault: Option<ash::ext::device_fault::Device>,
     /// `minAccelerationStructureScratchOffsetAlignment` (1 without ray queries).
     pub(crate) scratch_align: u64,
     pub caps: Caps,
@@ -187,6 +203,7 @@ struct Features {
     divisor: vk::PhysicalDeviceVertexAttributeDivisorFeaturesEXT<'static>,
     maintenance5: vk::PhysicalDeviceMaintenance5FeaturesKHR<'static>,
     border: vk::PhysicalDeviceCustomBorderColorFeaturesEXT<'static>,
+    fault: vk::PhysicalDeviceFaultFeaturesEXT<'static>,
 }
 
 /// The optional extensions, each with what else it needs.
@@ -206,6 +223,9 @@ struct Optional {
     maintenance5: bool,
     swapchain: bool,
     hdr_metadata: bool,
+    /// (enabled with breadcrumbs alone)
+    marker: bool,
+    fault: bool,
 }
 
 impl Optional {
@@ -227,6 +247,8 @@ impl Optional {
             maintenance5: has(ash::khr::maintenance5::NAME),
             swapchain: has(ash::khr::swapchain::NAME),
             hdr_metadata: has(ash::ext::hdr_metadata::NAME),
+            marker: has(ash::amd::buffer_marker::NAME),
+            fault: has(ash::ext::device_fault::NAME),
         }
     }
 
@@ -268,6 +290,8 @@ impl Optional {
         );
         add(self.border, &[ash::ext::custom_border_color::NAME]);
         add(self.swapchain, &[ash::khr::swapchain::NAME]);
+        add(self.marker, &[ash::amd::buffer_marker::NAME]);
+        add(self.fault, &[ash::ext::device_fault::NAME]);
         add(
             self.swapchain && self.hdr_metadata,
             &[ash::ext::hdr_metadata::NAME],
@@ -294,6 +318,7 @@ fn query(instance: &ash::Instance, pd: vk::PhysicalDevice, opt: &Optional) -> Fe
     let mut divisor = vk::PhysicalDeviceVertexAttributeDivisorFeaturesEXT::default();
     let mut maintenance5 = vk::PhysicalDeviceMaintenance5FeaturesKHR::default();
     let mut border = vk::PhysicalDeviceCustomBorderColorFeaturesEXT::default();
+    let mut fault = vk::PhysicalDeviceFaultFeaturesEXT::default();
     {
         let mut f2 = vk::PhysicalDeviceFeatures2::default()
             .push_next(&mut v11)
@@ -328,6 +353,9 @@ fn query(instance: &ash::Instance, pd: vk::PhysicalDevice, opt: &Optional) -> Fe
         if opt.border {
             f2 = f2.push_next(&mut border);
         }
+        if opt.fault {
+            f2 = f2.push_next(&mut fault);
+        }
         unsafe { instance.get_physical_device_features2(pd, &mut f2) };
         f.core = f2.features;
     }
@@ -351,6 +379,7 @@ fn query(instance: &ash::Instance, pd: vk::PhysicalDevice, opt: &Optional) -> Fe
     f.divisor = unlinked(divisor, |t| t.p_next = null);
     f.maintenance5 = unlinked(maintenance5, |t| t.p_next = null);
     f.border = unlinked(border, |t| t.p_next = null);
+    f.fault = unlinked(fault, |t| t.p_next = null);
     f
 }
 
@@ -591,6 +620,12 @@ impl Device {
                 let accel = caps
                     .ray_query
                     .then(|| ash::khr::acceleration_structure::Device::new(&instance, &raw));
+                let marker = caps
+                    .buffer_marker
+                    .then(|| ash::khr::synchronization2::Device::new(&instance, &raw));
+                let fault = caps
+                    .device_fault
+                    .then(|| ash::ext::device_fault::Device::new(&instance, &raw));
                 let scratch_align = if caps.ray_query {
                     let mut a = vk::PhysicalDeviceAccelerationStructurePropertiesKHR::default();
                     let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut a);
@@ -616,6 +651,8 @@ impl Device {
                     push,
                     mesh,
                     accel,
+                    marker,
+                    fault,
                     scratch_align,
                     caps,
                     props,
@@ -701,6 +738,9 @@ impl Device {
                 .surface_extensions
                 .iter()
                 .any(|e| e.as_c_str() == ash::khr::surface::NAME);
+            let breadcrumbs = options.breadcrumbs
+                || std::env::var_os("LARP_VK_BREADCRUMBS").is_some_and(|v| v != "0");
+            opt.marker &= breadcrumbs;
             let f = query(instance, pd, &opt);
             lacks.extend(
                 required(&f)
@@ -752,6 +792,9 @@ impl Device {
                 border_colors: opt.border
                     && f.border.custom_border_colors == vk::TRUE
                     && f.border.custom_border_color_without_format == vk::TRUE,
+                breadcrumbs,
+                buffer_marker: opt.marker,
+                device_fault: opt.fault && f.fault.device_fault == vk::TRUE,
                 float16: f.v12.shader_float16 == vk::TRUE,
                 swapchain: opt.swapchain,
                 color_spaces: false,
@@ -834,7 +877,9 @@ impl Device {
             (f.mesh, f.ray_query, f.accel, f.int64_image);
         let (mut bary, mut interlock) = (f.bary, f.interlock);
         let (mut depth_clip, mut divisor) = (f.depth_clip, f.divisor);
-        let (mut maintenance5, mut border) = (f.maintenance5, f.border);
+        let (mut maintenance5, mut border, mut fault) = (f.maintenance5, f.border, f.fault);
+        // (the vendor's binary dump is for its own tools)
+        fault.device_fault_vendor_binary = vk::FALSE;
         // (border colors captured for replay are for capture tools)
         border.custom_border_color_without_format &= border.custom_border_colors;
         // Task programs are not translated; their pipeline statistics would cost the mesh
@@ -879,6 +924,9 @@ impl Device {
         }
         if opt.border {
             f2 = f2.push_next(&mut border);
+        }
+        if opt.fault {
+            f2 = f2.push_next(&mut fault);
         }
         let info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queue_infos)

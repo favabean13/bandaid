@@ -169,6 +169,12 @@ GPU). From milestone 3 on, each needs Windows, a GPU and the game to check.
   - ray-tracing structures from D3D12 build descriptions (indexed triangles, AABBs, instance
     descriptions as they are), build sizes, builds and updates in place, clones and compaction,
     compacted sizes, structures in the view heap and as root SRVs. *Checked:* ray queries find
-    the instances, distances, primitives and front faces D3D12 gives.
+    the instances, distances, primitives and front faces D3D12 gives;
+  - crash breadcrumbs in place of device-removed data's (`DeviceOptions::breadcrumbs` or
+    `LARP_VK_BREADCRUMBS=1`): each list marks the commands it begins and ends, by the pipeline's
+    stages with `VK_AMD_buffer_marker`, else by buffer writes that close passes and wait; after a
+    loss each list in flight says which of its commands were running, and `VK_EXT_device_fault`
+    gives the fault's addresses. *Checked* here with buffer writes only (lavapipe has neither
+    extension).
   - Next: `larp-gpu` on it, which needs Windows and the game to check.
 - [ ] 6-8.

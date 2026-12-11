@@ -114,6 +114,7 @@ impl List {
         to: &Buffer,
         offset: u64,
     ) {
+        self.crumb("ResolveQueryData");
         self.end_pass();
         let d = &self.device.raw;
         unsafe {

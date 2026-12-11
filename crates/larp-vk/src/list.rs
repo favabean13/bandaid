@@ -283,6 +283,8 @@ pub struct List {
     /// Query pools of the list's own (structures' compacted sizes), destroyed when it begins
     /// again.
     pub(crate) pools: Vec<vk::QueryPool>,
+    /// Breadcrumbs, with the device's on.
+    pub(crate) crumbs: Option<crate::breadcrumbs::Crumbs>,
 }
 
 impl List {
@@ -303,6 +305,17 @@ impl List {
                 return Err(vk_err("vkAllocateCommandBuffers")(e));
             }
         };
+        let crumbs = if device.caps.breadcrumbs {
+            match crate::breadcrumbs::Crumbs::new(device) {
+                Ok(c) => Some(c),
+                Err(e) => {
+                    unsafe { device.raw.destroy_command_pool(pool, None) };
+                    return Err(e);
+                }
+            }
+        } else {
+            None
+        };
         Ok(Self {
             device: device.clone(),
             pool,
@@ -315,6 +328,7 @@ impl List {
             compute_pipeline: None,
             scratch: Default::default(),
             pools: Vec::new(),
+            crumbs,
         })
     }
 
@@ -341,12 +355,16 @@ impl List {
         for p in self.pools.drain(..) {
             unsafe { self.device.raw.destroy_query_pool(p, None) };
         }
+        if let Some(c) = &mut self.crumbs {
+            c.reset();
+        }
         Ok(())
     }
 
     /// `Close`.
     pub fn end(&mut self) -> Result<()> {
         self.end_pass();
+        self.last_crumb();
         // What the list wrote is the CPU's to read once its fence is reached, as on D3D12 (the
         // readback heaps): Vulkan makes writes visible to the host only through a barrier.
         let host = [vk::MemoryBarrier2::default()
@@ -578,6 +596,7 @@ impl List {
 
     /// `Dispatch`.
     pub fn dispatch(&mut self, x: u32, y: u32, z: u32) {
+        self.crumb("Dispatch");
         self.end_pass();
         unsafe { self.device.raw.cmd_dispatch(self.raw, x, y, z) };
     }
@@ -591,6 +610,7 @@ impl List {
         from_offset: u64,
         bytes: u64,
     ) {
+        self.crumb("CopyBufferRegion");
         self.end_pass();
         let region = vk::BufferCopy {
             src_offset: from_offset,
@@ -607,6 +627,7 @@ impl List {
     /// Fills `bytes` bytes at `offset` of `buffer` with `word` (`ClearUnorderedAccessViewUint`
     /// of a raw buffer).
     pub fn fill(&mut self, buffer: &Buffer, offset: u64, bytes: u64, word: u32) {
+        self.crumb("ClearUnorderedAccessViewUint");
         self.end_pass();
         unsafe {
             self.device
@@ -809,6 +830,7 @@ impl List {
         color: vk::ClearColorValue,
         rects: &[vk::Rect2D],
     ) {
+        self.crumb("ClearRenderTargetView");
         self.clear_pass(
             view.into(),
             true,
@@ -827,6 +849,7 @@ impl List {
         stencil: Option<u8>,
         rects: &[vk::Rect2D],
     ) {
+        self.crumb("ClearDepthStencilView");
         let mut cleared = vk::ImageAspectFlags::empty();
         if depth.is_some() {
             cleared |= vk::ImageAspectFlags::DEPTH;
@@ -1006,6 +1029,7 @@ impl List {
 
     /// `DrawInstanced`.
     pub fn draw(&mut self, vertices: u32, instances: u32, first_vertex: u32, first_instance: u32) {
+        self.crumb("DrawInstanced");
         if self.before_draw() {
             unsafe {
                 self.device.raw.cmd_draw(
@@ -1033,6 +1057,7 @@ impl List {
             tracing::warn!("an indexed draw without an index buffer: not drawn");
             return;
         }
+        self.crumb("DrawIndexedInstanced");
         if self.before_draw() {
             unsafe {
                 self.device.raw.cmd_draw_indexed(
@@ -1052,6 +1077,7 @@ impl List {
         let Some(mesh) = self.device.mesh.clone() else {
             return;
         };
+        self.crumb("DispatchMesh");
         if self.before_draw() {
             unsafe { mesh.cmd_draw_mesh_tasks(self.raw, x, y, z) };
         }
@@ -1067,6 +1093,7 @@ impl List {
         (mip, layer, aspect): (u32, u32, vk::ImageAspectFlags),
         at: vk::Offset3D,
     ) -> Result<()> {
+        self.crumb("CopyTextureRegion");
         self.end_pass();
         let region = copy_region(from, footprint, (mip, layer, aspect), at)?;
         unsafe {
@@ -1091,6 +1118,7 @@ impl List {
         from: &Buffer,
         footprint: Footprint,
     ) -> Result<()> {
+        self.crumb("CopyTextureRegion");
         self.end_pass();
         let region = copy_region(to, footprint, (mip, layer, aspect), at)?;
         unsafe {

@@ -308,6 +308,7 @@ impl List {
         scratch: u64,
         compacted: Option<(&Buffer, u64)>,
     ) -> Result<()> {
+        self.crumb("BuildRaytracingAccelerationStructure");
         let device = self.device.clone();
         let accel = structures(&device)?;
         self.end_pass();
@@ -347,6 +348,7 @@ impl List {
         from: &Structure,
         mode: CopyMode,
     ) -> Result<()> {
+        self.crumb("CopyRaytracingAccelerationStructure");
         let device = self.device.clone();
         let accel = structures(&device)?;
         self.end_pass();

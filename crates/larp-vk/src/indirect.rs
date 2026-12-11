@@ -164,6 +164,7 @@ impl List {
         if max == 0 {
             return Ok(());
         }
+        self.crumb("ExecuteIndirect");
         let stride = stride.max(kind.bytes());
         let device = self.device.clone();
         let d = &device.raw;
