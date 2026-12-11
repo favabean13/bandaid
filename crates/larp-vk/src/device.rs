@@ -55,6 +55,8 @@ pub struct Caps {
     /// `VK_EXT_memory_budget`: the system's budget of memory for the process
     /// ([`Device::memory_budget`]).
     pub memory_budget: bool,
+    /// `VK_EXT_debug_utils`: lists' markers and objects' names reach captures.
+    pub debug_labels: bool,
     /// `VK_KHR_swapchain` (only with `VK_KHR_surface` among the surface extensions).
     pub swapchain: bool,
     /// `VK_EXT_swapchain_colorspace`: swap chains in HDR10's color space (and others than
@@ -220,6 +222,8 @@ pub struct Device {
     pub(crate) samplers: Mutex<std::collections::HashMap<[u32; 14], vk::Sampler>>,
     pub(crate) count_dispatch: Mutex<Option<crate::indirect::CountDispatch>>,
     debug: Option<(ash::ext::debug_utils::Instance, vk::DebugUtilsMessengerEXT)>,
+    /// Debug labels and object names, where the instance has `VK_EXT_debug_utils`.
+    pub(crate) labels: Option<ash::ext::debug_utils::Device>,
     /// Validation messages of error severity so far (with validation on).
     validation_errors: Box<AtomicU32>,
 }
@@ -655,7 +659,6 @@ impl Device {
             .collect();
         if has_layer {
             layers.push(layer.as_ptr());
-            instance_exts.push(ash::ext::debug_utils::NAME.as_ptr());
         }
         // Color spaces beyond sRGB's (HDR10) for swap chains, where there are surfaces.
         let available =
@@ -665,6 +668,12 @@ impl Device {
                 .iter()
                 .any(|e| e.extension_name_as_c_str() == Ok(n))
         };
+        // Debug labels and names (PIX's markers on D3D12; captures show them), and validation's
+        // messages: wherever the loader has them (the validation layer brings its own).
+        let labels = has_layer || has_instance(ash::ext::debug_utils::NAME);
+        if labels {
+            instance_exts.push(ash::ext::debug_utils::NAME.as_ptr());
+        }
         let color_spaces = !options.surface_extensions.is_empty()
             && has_instance(ash::ext::swapchain_colorspace::NAME);
         if color_spaces {
@@ -736,6 +745,7 @@ impl Device {
                 device_extensions,
             }) => {
                 caps.color_spaces = color_spaces && caps.swapchain;
+                caps.debug_labels = labels;
                 let push = ash::khr::push_descriptor::Device::new(&instance, &raw);
                 let mesh = caps
                     .mesh_shader
@@ -766,6 +776,7 @@ impl Device {
                 let pipeline_cache = cache(&options.pipeline_cache)
                     .or_else(|_| cache(&[]))
                     .unwrap_or_default();
+                let labels = labels.then(|| ash::ext::debug_utils::Device::new(&instance, &raw));
                 Ok(Arc::new(Self {
                     entry,
                     instance,
@@ -788,6 +799,7 @@ impl Device {
                     samplers: Mutex::default(),
                     count_dispatch: Mutex::default(),
                     debug,
+                    labels,
                     validation_errors,
                 }))
             }
@@ -914,6 +926,7 @@ impl Device {
                 buffer_marker: opt.marker,
                 device_fault: opt.fault && f.fault.device_fault == vk::TRUE,
                 memory_budget: opt.memory_budget,
+                debug_labels: false,
                 float16: f.v12.shader_float16 == vk::TRUE,
                 swapchain: opt.swapchain,
                 color_spaces: false,
@@ -1132,6 +1145,19 @@ impl Device {
             group.1 += budget.heap_usage[i];
         }
         Some(b)
+    }
+
+    /// Names a Vulkan object for captures and validation's messages (`ID3D12Object::SetName`);
+    /// nothing without `VK_EXT_debug_utils`.
+    pub fn set_name<H: vk::Handle>(&self, object: H, name: &str) {
+        let Some(labels) = &self.labels else { return };
+        let Ok(name) = CString::new(name.replace('\0', " ")) else {
+            return;
+        };
+        let info = vk::DebugUtilsObjectNameInfoEXT::default()
+            .object_handle(object)
+            .object_name(&name);
+        let _ = unsafe { labels.set_debug_utils_object_name(&info) };
     }
 
     /// The handles a vendor's library is initialized with.

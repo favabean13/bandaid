@@ -288,6 +288,8 @@ pub struct List {
     pub(crate) temporaries: Vec<Buffer>,
     /// Views of the list's own for its run (resolves in another format).
     pub(crate) temporary_views: Vec<ImageView>,
+    /// Labelled regions open (`BeginEvent`).
+    pub(crate) events: u32,
     /// Breadcrumbs, with the device's on.
     pub(crate) crumbs: Option<crate::breadcrumbs::Crumbs>,
 }
@@ -335,6 +337,7 @@ impl List {
             pools: Vec::new(),
             temporaries: Vec::new(),
             temporary_views: Vec::new(),
+            events: 0,
             crumbs,
         })
     }
@@ -361,6 +364,7 @@ impl List {
         self.scratch.reset();
         self.temporaries.clear();
         self.temporary_views.clear();
+        self.events = 0;
         for p in self.pools.drain(..) {
             unsafe { self.device.raw.destroy_query_pool(p, None) };
         }
@@ -373,6 +377,7 @@ impl List {
     /// `Close`.
     pub fn end(&mut self) -> Result<()> {
         self.end_pass();
+        self.close_events();
         self.last_crumb();
         // What the list wrote is the CPU's to read once its fence is reached, as on D3D12 (the
         // readback heaps): Vulkan makes writes visible to the host only through a barrier.
