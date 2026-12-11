@@ -34,6 +34,7 @@ mod list;
 mod memory;
 mod pipeline;
 mod query;
+mod resolve;
 mod root;
 mod sampler;
 pub mod sdk;

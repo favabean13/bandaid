@@ -286,6 +286,8 @@ pub struct List {
     /// Buffers of the list's own for its run (copies between depth and color go through one),
     /// let go when it begins again.
     pub(crate) temporaries: Vec<Buffer>,
+    /// Views of the list's own for its run (resolves in another format).
+    pub(crate) temporary_views: Vec<ImageView>,
     /// Breadcrumbs, with the device's on.
     pub(crate) crumbs: Option<crate::breadcrumbs::Crumbs>,
 }
@@ -332,6 +334,7 @@ impl List {
             scratch: Default::default(),
             pools: Vec::new(),
             temporaries: Vec::new(),
+            temporary_views: Vec::new(),
             crumbs,
         })
     }
@@ -357,6 +360,7 @@ impl List {
         self.compute_pipeline = None;
         self.scratch.reset();
         self.temporaries.clear();
+        self.temporary_views.clear();
         for p in self.pools.drain(..) {
             unsafe { self.device.raw.destroy_query_pool(p, None) };
         }
