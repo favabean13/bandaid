@@ -29,12 +29,25 @@ pub struct Caps {
     pub stencil_export: bool,
     /// `VK_EXT_fragment_shader_interlock` (rasterizer-ordered views).
     pub pixel_interlock: bool,
+    /// `depthBounds`: the depth bounds test (`OMSetDepthBounds`). Without it a pipeline's
+    /// bounds test is left out.
+    pub depth_bounds: bool,
+    /// `VK_EXT_depth_clip_enable`: depth clipping apart from clamping, as D3D12 has it. Without
+    /// it a pipeline without depth clipping clamps instead (`depthClamp`).
+    pub depth_clip: bool,
+    /// `VK_EXT_vertex_attribute_divisor`: instance data stepped by more than one instance, or
+    /// by none (`InstanceDataStepRate`).
+    pub instance_step_rate: bool,
+    /// `VK_EXT_conservative_rasterization`.
+    pub conservative: bool,
     /// 16-bit floats in programs.
     pub float16: bool,
     /// `VK_KHR_swapchain` (only with `VK_KHR_surface` among the surface extensions).
     pub swapchain: bool,
     /// The smallest and largest subgroups the device runs (`VK_EXT_subgroup_size_control`).
     pub subgroup_sizes: (u32, u32),
+    /// The stages whose programs may ask for a subgroup size.
+    pub subgroup_size_stages: vk::ShaderStageFlags,
     /// Subgroup operations in vertex programs (every NVIDIA and AMD device the port is for has
     /// them; Mesa's lavapipe does not). A vertex program that uses them needs it.
     pub vertex_subgroups: bool,
@@ -49,6 +62,9 @@ pub struct DeviceOptions {
     pub device: Option<String>,
     /// Instance extensions for a window surface (`VK_KHR_surface`, `VK_KHR_win32_surface`).
     pub surface_extensions: Vec<CString>,
+    /// What [`Device::pipeline_cache_data`] gave last run, for the pipelines to be made from
+    /// (the driver ignores data of another device or driver version).
+    pub pipeline_cache: Vec<u8>,
 }
 
 /// One of the device's three queues, as `larp-gpu` has them on D3D12.
@@ -77,10 +93,14 @@ pub struct Device {
     pub physical: vk::PhysicalDevice,
     pub raw: ash::Device,
     pub(crate) push: ash::khr::push_descriptor::Device,
+    /// `vkCmdDrawMeshTasksEXT` and its kin, where the device has mesh programs.
+    pub(crate) mesh: Option<ash::ext::mesh_shader::Device>,
     pub caps: Caps,
     pub props: vk::PhysicalDeviceProperties,
     pub(crate) memory: vk::PhysicalDeviceMemoryProperties,
     queues: [Queue; 3],
+    /// The pipelines' cache (D3D12's cached pipeline blobs, kept for the whole device).
+    pub pipeline_cache: vk::PipelineCache,
     debug: Option<(ash::ext::debug_utils::Instance, vk::DebugUtilsMessengerEXT)>,
     /// Validation messages of error severity so far (with validation on).
     validation_errors: Box<AtomicU32>,
@@ -118,6 +138,8 @@ struct Features {
     int64_image: vk::PhysicalDeviceShaderImageAtomicInt64FeaturesEXT<'static>,
     bary: vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR<'static>,
     interlock: vk::PhysicalDeviceFragmentShaderInterlockFeaturesEXT<'static>,
+    depth_clip: vk::PhysicalDeviceDepthClipEnableFeaturesEXT<'static>,
+    divisor: vk::PhysicalDeviceVertexAttributeDivisorFeaturesEXT<'static>,
 }
 
 /// The optional extensions, each with what else it needs.
@@ -129,6 +151,9 @@ struct Optional {
     bary: bool,
     stencil_export: bool,
     interlock: bool,
+    depth_clip: bool,
+    divisor: bool,
+    conservative: bool,
     swapchain: bool,
 }
 
@@ -144,6 +169,9 @@ impl Optional {
             bary: has(ash::khr::fragment_shader_barycentric::NAME),
             stencil_export: has(ash::ext::shader_stencil_export::NAME),
             interlock: has(ash::ext::fragment_shader_interlock::NAME),
+            depth_clip: has(ash::ext::depth_clip_enable::NAME),
+            divisor: has(ash::ext::vertex_attribute_divisor::NAME),
+            conservative: has(ash::ext::conservative_rasterization::NAME),
             swapchain: has(ash::khr::swapchain::NAME),
         }
     }
@@ -178,6 +206,12 @@ impl Optional {
             &[ash::ext::shader_stencil_export::NAME],
         );
         add(self.interlock, &[ash::ext::fragment_shader_interlock::NAME]);
+        add(self.depth_clip, &[ash::ext::depth_clip_enable::NAME]);
+        add(self.divisor, &[ash::ext::vertex_attribute_divisor::NAME]);
+        add(
+            self.conservative,
+            &[ash::ext::conservative_rasterization::NAME],
+        );
         add(self.swapchain, &[ash::khr::swapchain::NAME]);
         v
     }
@@ -197,6 +231,8 @@ fn query(instance: &ash::Instance, pd: vk::PhysicalDevice, opt: &Optional) -> Fe
     let mut int64_image = vk::PhysicalDeviceShaderImageAtomicInt64FeaturesEXT::default();
     let mut bary = vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR::default();
     let mut interlock = vk::PhysicalDeviceFragmentShaderInterlockFeaturesEXT::default();
+    let mut depth_clip = vk::PhysicalDeviceDepthClipEnableFeaturesEXT::default();
+    let mut divisor = vk::PhysicalDeviceVertexAttributeDivisorFeaturesEXT::default();
     {
         let mut f2 = vk::PhysicalDeviceFeatures2::default()
             .push_next(&mut v11)
@@ -219,6 +255,12 @@ fn query(instance: &ash::Instance, pd: vk::PhysicalDevice, opt: &Optional) -> Fe
         if opt.interlock {
             f2 = f2.push_next(&mut interlock);
         }
+        if opt.depth_clip {
+            f2 = f2.push_next(&mut depth_clip);
+        }
+        if opt.divisor {
+            f2 = f2.push_next(&mut divisor);
+        }
         unsafe { instance.get_physical_device_features2(pd, &mut f2) };
         f.core = f2.features;
     }
@@ -238,6 +280,8 @@ fn query(instance: &ash::Instance, pd: vk::PhysicalDevice, opt: &Optional) -> Fe
     f.int64_image = unlinked(int64_image, |t| t.p_next = null);
     f.bary = unlinked(bary, |t| t.p_next = null);
     f.interlock = unlinked(interlock, |t| t.p_next = null);
+    f.depth_clip = unlinked(depth_clip, |t| t.p_next = null);
+    f.divisor = unlinked(divisor, |t| t.p_next = null);
     f
 }
 
@@ -249,6 +293,10 @@ fn required(f: &Features) -> Vec<(&'static str, bool)> {
         ("robustBufferAccess", on(c.robust_buffer_access)),
         ("imageCubeArray", on(c.image_cube_array)),
         ("independentBlend", on(c.independent_blend)),
+        ("dualSrcBlend", on(c.dual_src_blend)),
+        ("logicOp", on(c.logic_op)),
+        ("fillModeNonSolid", on(c.fill_mode_non_solid)),
+        ("multiViewport", on(c.multi_viewport)),
         ("geometryShader (rectangle lists)", on(c.geometry_shader)),
         ("sampleRateShading", on(c.sample_rate_shading)),
         ("multiDrawIndirect", on(c.multi_draw_indirect)),
@@ -450,16 +498,30 @@ impl Device {
         match Self::open(&entry, &instance, options) {
             Ok((physical, raw, caps, props, memory, queues)) => {
                 let push = ash::khr::push_descriptor::Device::new(&instance, &raw);
+                let mesh = caps
+                    .mesh_shader
+                    .then(|| ash::ext::mesh_shader::Device::new(&instance, &raw));
+                let cache = |data: &[u8]| unsafe {
+                    raw.create_pipeline_cache(
+                        &vk::PipelineCacheCreateInfo::default().initial_data(data),
+                        None,
+                    )
+                };
+                let pipeline_cache = cache(&options.pipeline_cache)
+                    .or_else(|_| cache(&[]))
+                    .unwrap_or_default();
                 Ok(Arc::new(Self {
                     entry,
                     instance,
                     physical,
                     raw,
                     push,
+                    mesh,
                     caps,
                     props,
                     memory,
                     queues,
+                    pipeline_cache,
                     debug,
                     validation_errors,
                 }))
@@ -576,9 +638,16 @@ impl Device {
                 stencil_export: opt.stencil_export,
                 pixel_interlock: opt.interlock
                     && f.interlock.fragment_shader_pixel_interlock == vk::TRUE,
+                depth_bounds: f.core.depth_bounds == vk::TRUE,
+                depth_clip: opt.depth_clip && f.depth_clip.depth_clip_enable == vk::TRUE,
+                instance_step_rate: opt.divisor
+                    && f.divisor.vertex_attribute_instance_rate_divisor == vk::TRUE
+                    && f.divisor.vertex_attribute_instance_rate_zero_divisor == vk::TRUE,
+                conservative: opt.conservative,
                 float16: f.v12.shader_float16 == vk::TRUE,
                 swapchain: opt.swapchain,
                 subgroup_sizes: (size.min_subgroup_size, size.max_subgroup_size),
+                subgroup_size_stages: size.required_subgroup_size_stages,
                 vertex_subgroups: sub.supported_stages.contains(vk::ShaderStageFlags::VERTEX),
             };
             let (raw, queues) = Self::create(instance, pd, &opt, f)?;
@@ -654,6 +723,7 @@ impl Device {
         let (mut mesh, mut ray_query, mut accel, mut int64_image) =
             (f.mesh, f.ray_query, f.accel, f.int64_image);
         let (mut bary, mut interlock) = (f.bary, f.interlock);
+        let (mut depth_clip, mut divisor) = (f.depth_clip, f.divisor);
         // Task programs are not translated; their pipeline statistics would cost the mesh
         // pipelines for nothing.
         mesh.task_shader = vk::FALSE;
@@ -684,6 +754,12 @@ impl Device {
         }
         if opt.interlock {
             f2 = f2.push_next(&mut interlock);
+        }
+        if opt.depth_clip {
+            f2 = f2.push_next(&mut depth_clip);
+        }
+        if opt.divisor {
+            f2 = f2.push_next(&mut divisor);
         }
         let info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queue_infos)
@@ -740,6 +816,28 @@ impl Device {
         unsafe { self.raw.device_wait_idle() }.map_err(vk_err("vkDeviceWaitIdle"))
     }
 
+    /// The pipeline cache's data, to give [`DeviceOptions::pipeline_cache`] next run.
+    pub fn pipeline_cache_data(&self) -> Result<Vec<u8>> {
+        unsafe { self.raw.get_pipeline_cache_data(self.pipeline_cache) }
+            .map_err(vk_err("vkGetPipelineCacheData"))
+    }
+
+    /// What the device does with images (optimal tiling) and buffers of format `f`.
+    pub fn format_features(&self, f: vk::Format) -> vk::FormatProperties {
+        unsafe {
+            self.instance
+                .get_physical_device_format_properties(self.physical, f)
+        }
+    }
+
+    /// Whether images of depth format `f` can be depth-stencil targets and be sampled.
+    pub fn supports_depth(&self, f: vk::Format) -> bool {
+        use vk::FormatFeatureFlags as F;
+        self.format_features(f)
+            .optimal_tiling_features
+            .contains(F::DEPTH_STENCIL_ATTACHMENT | F::SAMPLED_IMAGE)
+    }
+
     /// A memory type with `flags` among `bits`, the first that has them.
     pub(crate) fn memory_type(&self, bits: u32, flags: vk::MemoryPropertyFlags) -> Option<u32> {
         (0..self.memory.memory_type_count).find(|&i| {
@@ -755,6 +853,7 @@ impl Drop for Device {
     fn drop(&mut self) {
         unsafe {
             let _ = self.raw.device_wait_idle();
+            self.raw.destroy_pipeline_cache(self.pipeline_cache, None);
             self.raw.destroy_device(None);
             if let Some((du, m)) = self.debug.take() {
                 du.destroy_debug_utils_messenger(m, None);

@@ -20,21 +20,28 @@
 //! Nothing here is Windows-only but the window surface, so the crate builds and its tests run
 //! on any system with a Vulkan driver (a software one does: Mesa's lavapipe).
 
+pub mod d3d12;
 mod descriptor;
 mod device;
 mod error;
 mod fence;
+pub mod format;
 mod list;
 mod memory;
 mod pipeline;
 mod root;
+mod view;
 
 pub use ash::vk;
 pub use descriptor::{DescriptorHeaps, View};
 pub use device::{Caps, Device, DeviceOptions, Queue, QueueKind};
 pub use error::{Error, Result};
 pub use fence::Fence;
-pub use list::{Barrier, List, State};
+pub use list::{Barrier, Footprint, List, State, Viewport};
 pub use memory::{Buffer, Heap, HeapKind, Image, ImageDesc};
-pub use pipeline::Pipeline;
+pub use pipeline::{
+    Blend, DepthStencil, GraphicsDesc, Pipeline, Rasterizer, ShaderCode, StencilFace, TargetBlend,
+    VertexInput,
+};
 pub use root::{RootLayout, RootShape};
+pub use view::{ImageView, ViewDesc, ViewUse};

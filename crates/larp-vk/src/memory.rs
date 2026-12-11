@@ -277,7 +277,10 @@ impl Buffer {
     ///
     /// No other view of these bytes may be alive while the slice is, and no queue may write
     /// them (nor read them, while the slice is written) until the slice is gone.
-    #[allow(clippy::mut_from_ref, reason = "mapped memory, which the caller vouches for")]
+    #[allow(
+        clippy::mut_from_ref,
+        reason = "mapped memory, which the caller vouches for"
+    )]
     pub unsafe fn mapped(&self) -> Option<&mut [u8]> {
         let p = self.heap.mapped()?;
         Some(unsafe {

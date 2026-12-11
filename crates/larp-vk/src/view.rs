@@ -1,0 +1,159 @@
+//! Image views: what D3D12's shader-resource, unordered-access, render-target and depth-stencil
+//! view descriptions make. A view does not keep its image: as in D3D12, the image must outlive
+//! the uses of its views.
+
+use std::sync::Arc;
+
+use ash::vk;
+
+use crate::device::Device;
+use crate::error::{Error, Result, vk_err};
+use crate::format::ViewFormat;
+use crate::memory::Image;
+
+/// What a view is for: the usage its format must support.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewUse {
+    /// A shader-resource view.
+    Sampled,
+    /// An unordered-access view.
+    Storage,
+    /// A render-target view.
+    Target,
+    /// A depth-stencil view.
+    Depth,
+}
+
+/// The part of an image a view sees, and as what.
+#[derive(Debug, Clone, Copy)]
+pub struct ViewDesc {
+    pub format: ViewFormat,
+    pub dim: vk::ImageViewType,
+    /// First mip level and how many.
+    pub mips: (u32, u32),
+    /// First array layer and how many (of a 3D image's render-target view: depth slices).
+    pub layers: (u32, u32),
+}
+
+pub struct ImageView {
+    device: Arc<Device>,
+    pub raw: vk::ImageView,
+    pub image: vk::Image,
+    pub format: vk::Format,
+    pub aspect: vk::ImageAspectFlags,
+    /// The size of the view's first mip level.
+    pub extent: vk::Extent2D,
+    pub layers: u32,
+    pub samples: vk::SampleCountFlags,
+    pub mip: u32,
+    pub base_layer: u32,
+}
+
+impl ImageView {
+    pub fn new(image: &Image, desc: ViewDesc, used: ViewUse) -> Result<Self> {
+        let device = &image.heap.device;
+        let d = &image.desc;
+        let (mip, mips) = desc.mips;
+        let (base_layer, layers) = desc.layers;
+        let all_layers = if d.dim == vk::ImageType::TYPE_3D {
+            (d.depth_or_layers >> mip).max(1)
+        } else {
+            d.depth_or_layers.max(1)
+        };
+        if mip + mips > d.mips.max(1) || base_layer + layers > all_layers || mips == 0 {
+            return Err(Error::Other(format!(
+                "a view of mips {mip}+{mips}, layers {base_layer}+{layers} of an image of {} \
+                 mips and {all_layers} layers",
+                d.mips
+            )));
+        }
+        let usage = match used {
+            ViewUse::Sampled => vk::ImageUsageFlags::SAMPLED,
+            ViewUse::Storage => vk::ImageUsageFlags::STORAGE,
+            ViewUse::Target => vk::ImageUsageFlags::COLOR_ATTACHMENT,
+            ViewUse::Depth => vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
+        };
+        let mut usage_info = vk::ImageViewUsageCreateInfo::default().usage(usage);
+        let info = vk::ImageViewCreateInfo::default()
+            .image(image.raw)
+            .view_type(desc.dim)
+            .format(desc.format.format)
+            .components(desc.format.swizzle)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: desc.format.aspect,
+                base_mip_level: mip,
+                level_count: mips,
+                base_array_layer: base_layer,
+                layer_count: layers,
+            })
+            .push_next(&mut usage_info);
+        let raw = unsafe { device.raw.create_image_view(&info, None) }
+            .map_err(vk_err("vkCreateImageView"))?;
+        Ok(Self {
+            device: device.clone(),
+            raw,
+            image: image.raw,
+            format: desc.format.format,
+            aspect: desc.format.aspect,
+            extent: vk::Extent2D {
+                width: (d.width >> mip).max(1),
+                height: (d.height >> mip).max(1),
+            },
+            layers,
+            samples: d.samples,
+            mip,
+            base_layer,
+        })
+    }
+
+    /// A view of one mip level of a 2D image (or of all its layers) as its own format: what a
+    /// D3D12 view with a null description makes.
+    pub fn whole(image: &Image, mip: u32, used: ViewUse) -> Result<Self> {
+        let d = &image.desc;
+        let layers = d.depth_or_layers.max(1);
+        let aspect = match used {
+            ViewUse::Depth => image.aspects(),
+            _ if image.aspects().contains(vk::ImageAspectFlags::DEPTH) => {
+                vk::ImageAspectFlags::DEPTH
+            }
+            _ => image.aspects(),
+        };
+        let dim = match (d.dim, layers > 1) {
+            (vk::ImageType::TYPE_1D, false) => vk::ImageViewType::TYPE_1D,
+            (vk::ImageType::TYPE_1D, true) => vk::ImageViewType::TYPE_1D_ARRAY,
+            (vk::ImageType::TYPE_3D, _) => vk::ImageViewType::TYPE_3D,
+            (_, false) => vk::ImageViewType::TYPE_2D,
+            (_, true) => vk::ImageViewType::TYPE_2D_ARRAY,
+        };
+        let mips = if matches!(used, ViewUse::Sampled) {
+            d.mips.max(1) - mip
+        } else {
+            1
+        };
+        let layers = if d.dim == vk::ImageType::TYPE_3D {
+            1
+        } else {
+            layers
+        };
+        Self::new(
+            image,
+            ViewDesc {
+                format: ViewFormat {
+                    format: d.format,
+                    aspect,
+                    swizzle: vk::ComponentMapping::default(),
+                },
+                dim,
+                mips: (mip, mips),
+                layers: (0, layers),
+            },
+            used,
+        )
+    }
+}
+
+impl Drop for ImageView {
+    fn drop(&mut self) {
+        unsafe { self.device.raw.destroy_image_view(self.raw, None) };
+    }
+}

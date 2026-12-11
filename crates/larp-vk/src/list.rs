@@ -11,6 +11,7 @@ use crate::error::{Result, vk_err};
 use crate::memory::{Buffer, Image};
 use crate::pipeline::Pipeline;
 use crate::root::{RootLayout, SHIFT_CBV, SHIFT_SRV, SHIFT_UAV};
+use crate::view::ImageView;
 
 /// A D3D12 resource state (`D3D12_RESOURCE_STATES`), as far as barriers between them differ.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -168,6 +169,90 @@ pub enum Barrier<'a> {
     Aliasing,
 }
 
+/// `D3D12_VIEWPORT`: y downwards from the target's top, as D3D12 has it (a list sets Vulkan's
+/// upside down, so that the programs' clip space stays D3D12's).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Viewport {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub min_depth: f32,
+    pub max_depth: f32,
+}
+
+/// Where a texture's texels lie in a buffer (`D3D12_PLACED_SUBRESOURCE_FOOTPRINT`).
+#[derive(Debug, Clone, Copy)]
+pub struct Footprint {
+    pub offset: u64,
+    /// Bytes from one row of texels (of blocks, compressed) to the next.
+    pub row_pitch: u32,
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+}
+
+/// A view a rendering pass draws into.
+#[derive(Clone, Copy)]
+struct Attachment {
+    view: vk::ImageView,
+    extent: vk::Extent2D,
+    layers: u32,
+    aspect: vk::ImageAspectFlags,
+}
+
+impl From<&ImageView> for Attachment {
+    fn from(v: &ImageView) -> Self {
+        Self {
+            view: v.raw,
+            extent: v.extent,
+            layers: v.layers,
+            aspect: v.aspect,
+        }
+    }
+}
+
+/// What D3D12 keeps on a list for draws, shadowed so that it is set again on Vulkan after a
+/// pipeline change (Vulkan's dynamic state does not outlive a pipeline that does not have it).
+#[derive(Clone)]
+struct DrawState {
+    viewports: Vec<vk::Viewport>,
+    scissors: Vec<vk::Rect2D>,
+    /// Per slot: buffer, offset, bytes, stride.
+    vertex: [Option<(vk::Buffer, u64, u64, u64)>; 32],
+    index: Option<(vk::Buffer, u64, vk::IndexType)>,
+    topology: vk::PrimitiveTopology,
+    stencil_ref: u32,
+    blend_factor: [f32; 4],
+    depth_bounds: (f32, f32),
+    /// Something above changed, or the pipeline did, since the last draw.
+    dirty: bool,
+    /// The bound graphics pipeline is a mesh one; it cuts strips.
+    mesh: bool,
+    strip_cut: bool,
+    /// The vertex buffer slots it reads.
+    slots: u32,
+}
+
+impl Default for DrawState {
+    fn default() -> Self {
+        Self {
+            viewports: Vec::new(),
+            scissors: Vec::new(),
+            vertex: [None; 32],
+            index: None,
+            topology: vk::PrimitiveTopology::TRIANGLE_LIST,
+            stencil_ref: 0,
+            blend_factor: [0.0; 4],
+            depth_bounds: (0.0, 1.0),
+            dirty: true,
+            mesh: false,
+            strip_cut: false,
+            slots: 0,
+        }
+    }
+}
+
 /// A command list and its allocator: one primary command buffer from a pool of its own.
 pub struct List {
     device: Arc<Device>,
@@ -175,6 +260,13 @@ pub struct List {
     pub raw: vk::CommandBuffer,
     /// The layout of the last pipeline bound, for root arguments.
     bound: Option<(vk::PipelineBindPoint, Arc<RootLayout>)>,
+    /// The render targets (`OMSetRenderTargets`): colors, and depth with whether it is read
+    /// only.
+    colors: Vec<Option<Attachment>>,
+    depth: Option<(Attachment, bool)>,
+    /// A rendering pass is open on the targets (draws open one, everything else closes it).
+    rendering: bool,
+    draw: DrawState,
 }
 
 impl List {
@@ -200,6 +292,10 @@ impl List {
             pool,
             raw,
             bound: None,
+            colors: Vec::new(),
+            depth: None,
+            rendering: false,
+            draw: DrawState::default(),
         })
     }
 
@@ -217,17 +313,36 @@ impl List {
         unsafe { self.device.raw.begin_command_buffer(self.raw, &info) }
             .map_err(vk_err("vkBeginCommandBuffer"))?;
         self.bound = None;
+        self.colors.clear();
+        self.depth = None;
+        self.rendering = false;
+        self.draw = DrawState::default();
         Ok(())
     }
 
     /// `Close`.
     pub fn end(&mut self) -> Result<()> {
+        self.end_pass();
+        // What the list wrote is the CPU's to read once its fence is reached, as on D3D12 (the
+        // readback heaps): Vulkan makes writes visible to the host only through a barrier.
+        let host = [vk::MemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::HOST)
+            .dst_access_mask(vk::AccessFlags2::HOST_READ)];
+        unsafe {
+            self.device.raw.cmd_pipeline_barrier2(
+                self.raw,
+                &vk::DependencyInfo::default().memory_barriers(&host),
+            )
+        };
         unsafe { self.device.raw.end_command_buffer(self.raw) }
             .map_err(vk_err("vkEndCommandBuffer"))
     }
 
     /// `ResourceBarrier`.
     pub fn barrier(&mut self, barriers: &[Barrier<'_>]) {
+        self.end_pass();
         let mut memory = Vec::new();
         let mut buffers = Vec::new();
         let mut images = Vec::new();
@@ -348,6 +463,12 @@ impl List {
             );
         }
         self.bound = Some((pipeline.bind_point, pipeline.root.clone()));
+        if pipeline.bind_point == vk::PipelineBindPoint::GRAPHICS {
+            self.draw.mesh = pipeline.mesh;
+            self.draw.strip_cut = pipeline.strip_cut;
+            self.draw.slots = pipeline.slots;
+            self.draw.dirty = true;
+        }
     }
 
     /// The root arguments of the next draw or dispatch: the user data at `user_offset` in
@@ -414,6 +535,7 @@ impl List {
 
     /// `Dispatch`.
     pub fn dispatch(&mut self, x: u32, y: u32, z: u32) {
+        self.end_pass();
         unsafe { self.device.raw.cmd_dispatch(self.raw, x, y, z) };
     }
 
@@ -426,6 +548,7 @@ impl List {
         from_offset: u64,
         bytes: u64,
     ) {
+        self.end_pass();
         let region = vk::BufferCopy {
             src_offset: from_offset,
             dst_offset: to_offset,
@@ -441,12 +564,548 @@ impl List {
     /// Fills `bytes` bytes at `offset` of `buffer` with `word` (`ClearUnorderedAccessViewUint`
     /// of a raw buffer).
     pub fn fill(&mut self, buffer: &Buffer, offset: u64, bytes: u64, word: u32) {
+        self.end_pass();
         unsafe {
             self.device
                 .raw
                 .cmd_fill_buffer(self.raw, buffer.raw, offset, bytes, word)
         };
     }
+}
+
+/// Rendering into targets, and draws.
+impl List {
+    /// `OMSetRenderTargets`: the color targets (`None` where one is left out) and the depth
+    /// target with whether it is read only (a view of an image in [`State::DepthRead`]).
+    pub fn set_targets(
+        &mut self,
+        colors: &[Option<&ImageView>],
+        depth: Option<(&ImageView, bool)>,
+    ) {
+        self.end_pass();
+        self.colors = colors.iter().map(|c| c.map(Attachment::from)).collect();
+        self.depth = depth.map(|(v, read_only)| (Attachment::from(v), read_only));
+    }
+
+    /// Opens a rendering pass on the targets, unless one is open.
+    fn begin_pass(&mut self) {
+        if self.rendering {
+            return;
+        }
+        let views = self
+            .colors
+            .iter()
+            .flatten()
+            .chain(self.depth.as_ref().map(|d| &d.0));
+        let mut area: Option<(u32, u32, u32)> = None;
+        for a in views {
+            let (w, h, l) = area.unwrap_or((u32::MAX, u32::MAX, u32::MAX));
+            area = Some((
+                w.min(a.extent.width),
+                h.min(a.extent.height),
+                l.min(a.layers),
+            ));
+        }
+        // Without targets (programs that only write views), the scissors bound the pass.
+        let (width, height, layers) = area.unwrap_or_else(|| {
+            let (w, h) = self.draw.scissors.iter().fold((1, 1), |(w, h), r| {
+                (
+                    w.max(r.offset.x.max(0) as u32 + r.extent.width),
+                    h.max(r.offset.y.max(0) as u32 + r.extent.height),
+                )
+            });
+            (w, h, 1)
+        });
+        let load = |a: &Attachment, layout| {
+            vk::RenderingAttachmentInfo::default()
+                .image_view(a.view)
+                .image_layout(layout)
+                .load_op(vk::AttachmentLoadOp::LOAD)
+                .store_op(vk::AttachmentStoreOp::STORE)
+        };
+        let colors: Vec<_> = self
+            .colors
+            .iter()
+            .map(|c| match c {
+                Some(a) => load(a, vk::ImageLayout::ATTACHMENT_OPTIMAL),
+                None => vk::RenderingAttachmentInfo::default(),
+            })
+            .collect();
+        let depth = self.depth.map(|(a, read_only)| {
+            let layout = if read_only {
+                vk::ImageLayout::READ_ONLY_OPTIMAL
+            } else {
+                vk::ImageLayout::ATTACHMENT_OPTIMAL
+            };
+            let info = load(&a, layout);
+            let store = if read_only {
+                vk::AttachmentStoreOp::NONE
+            } else {
+                vk::AttachmentStoreOp::STORE
+            };
+            (info.store_op(store), a.aspect)
+        });
+        let none = vk::RenderingAttachmentInfo::default();
+        let has = |aspect| depth.is_some_and(|(_, a)| a.contains(aspect));
+        let info = vk::RenderingInfo::default()
+            .render_area(vk::Rect2D {
+                offset: vk::Offset2D::default(),
+                extent: vk::Extent2D { width, height },
+            })
+            .layer_count(layers.max(1))
+            .color_attachments(&colors)
+            .depth_attachment(if has(vk::ImageAspectFlags::DEPTH) {
+                &depth.as_ref().unwrap().0
+            } else {
+                &none
+            })
+            .stencil_attachment(if has(vk::ImageAspectFlags::STENCIL) {
+                &depth.as_ref().unwrap().0
+            } else {
+                &none
+            });
+        unsafe { self.device.raw.cmd_begin_rendering(self.raw, &info) };
+        self.rendering = true;
+    }
+
+    /// Closes the open rendering pass, if any.
+    fn end_pass(&mut self) {
+        if self.rendering {
+            unsafe { self.device.raw.cmd_end_rendering(self.raw) };
+            self.rendering = false;
+        }
+    }
+
+    /// A pass of one view alone, its loads cleared or kept, and `clear` run in it.
+    fn clear_pass(
+        &mut self,
+        a: Attachment,
+        color: bool,
+        cleared: vk::ImageAspectFlags,
+        value: vk::ClearValue,
+        rects: &[vk::Rect2D],
+    ) {
+        self.end_pass();
+        let whole = rects.is_empty();
+        let op = |aspect| {
+            if whole && cleared.contains(aspect) {
+                vk::AttachmentLoadOp::CLEAR
+            } else {
+                vk::AttachmentLoadOp::LOAD
+            }
+        };
+        let attachment = |aspect| {
+            vk::RenderingAttachmentInfo::default()
+                .image_view(a.view)
+                .image_layout(vk::ImageLayout::ATTACHMENT_OPTIMAL)
+                .load_op(op(aspect))
+                .store_op(vk::AttachmentStoreOp::STORE)
+                .clear_value(value)
+        };
+        let colors = if color {
+            vec![attachment(vk::ImageAspectFlags::COLOR)]
+        } else {
+            Vec::new()
+        };
+        let none = vk::RenderingAttachmentInfo::default();
+        let depth = attachment(vk::ImageAspectFlags::DEPTH);
+        let stencil = attachment(vk::ImageAspectFlags::STENCIL);
+        let area = vk::Rect2D {
+            offset: vk::Offset2D::default(),
+            extent: a.extent,
+        };
+        let info = vk::RenderingInfo::default()
+            .render_area(area)
+            .layer_count(a.layers)
+            .color_attachments(&colors)
+            .depth_attachment(
+                if !color && a.aspect.contains(vk::ImageAspectFlags::DEPTH) {
+                    &depth
+                } else {
+                    &none
+                },
+            )
+            .stencil_attachment(
+                if !color && a.aspect.contains(vk::ImageAspectFlags::STENCIL) {
+                    &stencil
+                } else {
+                    &none
+                },
+            );
+        let d = &self.device.raw;
+        unsafe {
+            d.cmd_begin_rendering(self.raw, &info);
+            if !whole {
+                let attachment = vk::ClearAttachment {
+                    aspect_mask: cleared,
+                    color_attachment: 0,
+                    clear_value: value,
+                };
+                let rects: Vec<_> = rects
+                    .iter()
+                    .map(|&r| vk::ClearRect {
+                        rect: clip(r, a.extent),
+                        base_array_layer: 0,
+                        layer_count: a.layers,
+                    })
+                    .filter(|r| r.rect.extent.width > 0 && r.rect.extent.height > 0)
+                    .collect();
+                if !rects.is_empty() {
+                    d.cmd_clear_attachments(self.raw, &[attachment], &rects);
+                }
+            }
+            d.cmd_end_rendering(self.raw);
+        }
+    }
+
+    /// `ClearRenderTargetView` (of a view of an image in [`State::RenderTarget`]); no rects:
+    /// all of it.
+    pub fn clear_target(
+        &mut self,
+        view: &ImageView,
+        color: vk::ClearColorValue,
+        rects: &[vk::Rect2D],
+    ) {
+        self.clear_pass(
+            view.into(),
+            true,
+            vk::ImageAspectFlags::COLOR,
+            vk::ClearValue { color },
+            rects,
+        );
+    }
+
+    /// `ClearDepthStencilView` (of a view of an image in [`State::DepthWrite`]): depth, stencil
+    /// or both.
+    pub fn clear_depth(
+        &mut self,
+        view: &ImageView,
+        depth: Option<f32>,
+        stencil: Option<u8>,
+        rects: &[vk::Rect2D],
+    ) {
+        let mut cleared = vk::ImageAspectFlags::empty();
+        if depth.is_some() {
+            cleared |= vk::ImageAspectFlags::DEPTH;
+        }
+        if stencil.is_some() {
+            cleared |= vk::ImageAspectFlags::STENCIL;
+        }
+        cleared &= view.aspect;
+        if cleared.is_empty() {
+            return;
+        }
+        let value = vk::ClearValue {
+            depth_stencil: vk::ClearDepthStencilValue {
+                depth: depth.unwrap_or(0.0),
+                stencil: u32::from(stencil.unwrap_or(0)),
+            },
+        };
+        self.clear_pass(view.into(), false, cleared, value, rects);
+    }
+
+    /// `RSSetViewports`.
+    pub fn set_viewports(&mut self, viewports: &[Viewport]) {
+        self.draw.viewports = viewports
+            .iter()
+            .map(|v| vk::Viewport {
+                x: v.x,
+                y: v.y + v.height,
+                width: v.width,
+                height: -v.height,
+                min_depth: v.min_depth,
+                max_depth: v.max_depth,
+            })
+            .collect();
+        self.draw.dirty = true;
+    }
+
+    /// `RSSetScissorRects`.
+    pub fn set_scissors(&mut self, rects: &[vk::Rect2D]) {
+        self.draw.scissors = rects.to_vec();
+        self.draw.dirty = true;
+    }
+
+    /// `IASetVertexBuffers`: from slot `first`, each `(buffer, offset, bytes, stride)`, `None`
+    /// to unbind.
+    pub fn set_vertex_buffers(&mut self, first: u32, views: &[Option<(&Buffer, u64, u64, u64)>]) {
+        for (i, v) in views.iter().enumerate() {
+            if let Some(slot) = self.draw.vertex.get_mut(first as usize + i) {
+                *slot = v.map(|(b, offset, bytes, stride)| (b.raw, offset, bytes, stride));
+            }
+        }
+        self.draw.dirty = true;
+    }
+
+    /// `IASetIndexBuffer`.
+    pub fn set_index_buffer(&mut self, view: Option<(&Buffer, u64, vk::IndexType)>) {
+        self.draw.index = view.map(|(b, offset, ty)| (b.raw, offset, ty));
+        self.draw.dirty = true;
+    }
+
+    /// `IASetPrimitiveTopology` (`crate::d3d12::topology`).
+    pub fn set_topology(&mut self, topology: vk::PrimitiveTopology) {
+        self.draw.topology = topology;
+        self.draw.dirty = true;
+    }
+
+    /// `OMSetStencilRef`.
+    pub fn set_stencil_ref(&mut self, reference: u32) {
+        self.draw.stencil_ref = reference;
+        self.draw.dirty = true;
+    }
+
+    /// `OMSetBlendFactor`.
+    pub fn set_blend_factor(&mut self, factor: [f32; 4]) {
+        self.draw.blend_factor = factor;
+        self.draw.dirty = true;
+    }
+
+    /// `OMSetDepthBounds`.
+    pub fn set_depth_bounds(&mut self, min: f32, max: f32) {
+        self.draw.depth_bounds = (min, max);
+        self.draw.dirty = true;
+    }
+
+    /// Opens the pass and sets what changed of the draw state; `false`: nothing would be
+    /// drawn (no viewport).
+    fn before_draw(&mut self) -> bool {
+        if self.draw.viewports.is_empty() {
+            return false;
+        }
+        self.begin_pass();
+        if !self.draw.dirty {
+            return true;
+        }
+        let (d, cb, s) = (&self.device.raw, self.raw, &self.draw);
+        let n = s.viewports.len();
+        // Vulkan draws with as many scissors as viewports; D3D12 one that is not set as empty.
+        let mut scissors = s.scissors.clone();
+        scissors.resize(n, vk::Rect2D::default());
+        let scissors: Vec<_> = scissors
+            .into_iter()
+            .map(|r| {
+                // (Vulkan's scissors start at or after 0)
+                let cut =
+                    |at: i32, size: u32| (at.max(0), size.saturating_sub((-at).max(0) as u32));
+                let (x, width) = cut(r.offset.x, r.extent.width);
+                let (y, height) = cut(r.offset.y, r.extent.height);
+                vk::Rect2D {
+                    offset: vk::Offset2D { x, y },
+                    extent: vk::Extent2D { width, height },
+                }
+            })
+            .collect();
+        unsafe {
+            d.cmd_set_viewport_with_count(cb, &s.viewports);
+            d.cmd_set_scissor_with_count(cb, &scissors);
+            d.cmd_set_stencil_reference(cb, vk::StencilFaceFlags::FRONT_AND_BACK, s.stencil_ref);
+            d.cmd_set_blend_constants(cb, &s.blend_factor);
+            if self.device.caps.depth_bounds {
+                d.cmd_set_depth_bounds(cb, s.depth_bounds.0, s.depth_bounds.1);
+            }
+            if !s.mesh {
+                use vk::PrimitiveTopology as T;
+                let strip = matches!(
+                    s.topology,
+                    T::LINE_STRIP
+                        | T::TRIANGLE_STRIP
+                        | T::LINE_STRIP_WITH_ADJACENCY
+                        | T::TRIANGLE_STRIP_WITH_ADJACENCY
+                );
+                d.cmd_set_primitive_topology(cb, s.topology);
+                d.cmd_set_primitive_restart_enable(cb, s.strip_cut && strip);
+                // Every slot the pipeline reads, a null buffer (zeros, as D3D12 reads) where none
+                // is set; one call for each run of slots.
+                let mut slot = 0;
+                while slot < 32 {
+                    if s.slots >> slot & 1 == 0 {
+                        slot += 1;
+                        continue;
+                    }
+                    let first = slot;
+                    let (mut buffers, mut offsets, mut sizes, mut strides) =
+                        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+                    while slot < 32 && s.slots >> slot & 1 != 0 {
+                        let (b, o, n, st) =
+                            s.vertex[slot as usize].unwrap_or((vk::Buffer::null(), 0, 0, 0));
+                        buffers.push(b);
+                        offsets.push(o);
+                        sizes.push(if b == vk::Buffer::null() {
+                            vk::WHOLE_SIZE
+                        } else {
+                            n
+                        });
+                        strides.push(st);
+                        slot += 1;
+                    }
+                    d.cmd_bind_vertex_buffers2(
+                        cb,
+                        first,
+                        &buffers,
+                        &offsets,
+                        Some(&sizes),
+                        Some(&strides),
+                    );
+                }
+                if let Some((buffer, offset, ty)) = s.index {
+                    d.cmd_bind_index_buffer(cb, buffer, offset, ty);
+                }
+            }
+        }
+        self.draw.dirty = false;
+        true
+    }
+
+    /// `DrawInstanced`.
+    pub fn draw(&mut self, vertices: u32, instances: u32, first_vertex: u32, first_instance: u32) {
+        if self.before_draw() {
+            unsafe {
+                self.device.raw.cmd_draw(
+                    self.raw,
+                    vertices,
+                    instances,
+                    first_vertex,
+                    first_instance,
+                )
+            };
+        }
+    }
+
+    /// `DrawIndexedInstanced`.
+    pub fn draw_indexed(
+        &mut self,
+        indices: u32,
+        instances: u32,
+        first_index: u32,
+        base_vertex: i32,
+        first_instance: u32,
+    ) {
+        if self.draw.index.is_none() {
+            // (D3D12 reads zeros without an index buffer: one vertex, over and over)
+            tracing::warn!("an indexed draw without an index buffer: not drawn");
+            return;
+        }
+        if self.before_draw() {
+            unsafe {
+                self.device.raw.cmd_draw_indexed(
+                    self.raw,
+                    indices,
+                    instances,
+                    first_index,
+                    base_vertex,
+                    first_instance,
+                )
+            };
+        }
+    }
+
+    /// `DispatchMesh`.
+    pub fn draw_mesh(&mut self, x: u32, y: u32, z: u32) {
+        let Some(mesh) = self.device.mesh.clone() else {
+            return;
+        };
+        if self.before_draw() {
+            unsafe { mesh.cmd_draw_mesh_tasks(self.raw, x, y, z) };
+        }
+    }
+
+    /// `CopyTextureRegion` from a texture's subresource (`mip`, `layer`, `aspect`) at `at` into a
+    /// buffer laid out as `footprint` gives (the texture in [`State::CopySource`]).
+    pub fn copy_image_to_buffer(
+        &mut self,
+        to: &Buffer,
+        footprint: Footprint,
+        from: &Image,
+        (mip, layer, aspect): (u32, u32, vk::ImageAspectFlags),
+        at: vk::Offset3D,
+    ) -> Result<()> {
+        self.end_pass();
+        let region = copy_region(from, footprint, (mip, layer, aspect), at)?;
+        unsafe {
+            self.device.raw.cmd_copy_image_to_buffer(
+                self.raw,
+                from.raw,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                to.raw,
+                &[region],
+            )
+        };
+        Ok(())
+    }
+
+    /// `CopyTextureRegion` into a texture's subresource at `at` from a buffer laid out as
+    /// `footprint` gives (the texture in [`State::CopyDest`]).
+    pub fn copy_buffer_to_image(
+        &mut self,
+        to: &Image,
+        (mip, layer, aspect): (u32, u32, vk::ImageAspectFlags),
+        at: vk::Offset3D,
+        from: &Buffer,
+        footprint: Footprint,
+    ) -> Result<()> {
+        self.end_pass();
+        let region = copy_region(to, footprint, (mip, layer, aspect), at)?;
+        unsafe {
+            self.device.raw.cmd_copy_buffer_to_image(
+                self.raw,
+                from.raw,
+                to.raw,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &[region],
+            )
+        };
+        Ok(())
+    }
+}
+
+/// `r` within `extent`.
+fn clip(r: vk::Rect2D, extent: vk::Extent2D) -> vk::Rect2D {
+    let x0 = r.offset.x.clamp(0, extent.width as i32);
+    let y0 = r.offset.y.clamp(0, extent.height as i32);
+    let x1 = (r.offset.x + r.extent.width as i32).clamp(x0, extent.width as i32);
+    let y1 = (r.offset.y + r.extent.height as i32).clamp(y0, extent.height as i32);
+    vk::Rect2D {
+        offset: vk::Offset2D { x: x0, y: y0 },
+        extent: vk::Extent2D {
+            width: (x1 - x0) as u32,
+            height: (y1 - y0) as u32,
+        },
+    }
+}
+
+/// A buffer-image copy of a footprint, its row pitch in texels.
+fn copy_region(
+    image: &Image,
+    f: Footprint,
+    (mip, layer, aspect): (u32, u32, vk::ImageAspectFlags),
+    at: vk::Offset3D,
+) -> Result<vk::BufferImageCopy> {
+    let (bytes, block) = crate::format::texel(image.desc.format, aspect)
+        .ok_or_else(|| crate::Error::Other(format!("a copy of {:?} texels", image.desc.format)))?;
+    if !f.row_pitch.is_multiple_of(bytes) {
+        return Err(crate::Error::Other(format!(
+            "a row pitch of {} bytes, of texels of {bytes}",
+            f.row_pitch
+        )));
+    }
+    Ok(vk::BufferImageCopy {
+        buffer_offset: f.offset,
+        buffer_row_length: f.row_pitch / bytes * block,
+        buffer_image_height: f.height.div_ceil(block) * block,
+        image_subresource: vk::ImageSubresourceLayers {
+            aspect_mask: aspect,
+            mip_level: mip,
+            base_array_layer: layer,
+            layer_count: 1,
+        },
+        image_offset: at,
+        image_extent: vk::Extent3D {
+            width: f.width,
+            height: f.height,
+            depth: f.depth.max(1),
+        },
+    })
 }
 
 impl Drop for List {
