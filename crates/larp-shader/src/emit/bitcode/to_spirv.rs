@@ -41,6 +41,8 @@ pub const SHIFT_SAMPLER: u32 = 768;
 pub const VIEW_HEAP_SET: u32 = 2;
 /// The descriptor set of the sampler heap (binding 0).
 pub const SAMPLER_HEAP_SET: u32 = 3;
+/// The binding of set 0 the pixel stage's user data is at (every other stage's is at 0).
+pub const PIXEL_USER_DATA_BINDING: u32 = 1;
 /// A mesh shader's per-primitive element at row `r` is at `Location` this plus `r`.
 pub const PRIM_LOCATION_BASE: u32 = 16;
 
@@ -1410,9 +1412,16 @@ impl Cx<'_> {
         }
     }
 
-    /// Set and binding of a handle's descriptor.
-    fn binding(h: &Handle) -> (u32, u32) {
+    /// Set and binding of a handle's descriptor. The pixel stage's user data (`b0, space0`) is
+    /// at [`PIXEL_USER_DATA_BINDING`]: on D3D12 each stage has a root parameter of its own for
+    /// it, so a pipeline's stages read different user data.
+    fn binding(&self, h: &Handle) -> (u32, u32) {
         match h.res {
+            Res::Bind {
+                space: 0,
+                reg: 0,
+                class: 2,
+            } if matches!(self.io.stage, Stage::Pixel) => (0, PIXEL_USER_DATA_BINDING),
             Res::Bind { space, reg, class } => {
                 let shift =
                     [SHIFT_SRV, SHIFT_UAV, SHIFT_CBV, SHIFT_SAMPLER][usize::from(class.min(3))];
@@ -1433,7 +1442,7 @@ impl Cx<'_> {
         class: u32,
         readonly: bool,
     ) -> u32 {
-        let (set, binding) = Self::binding(h);
+        let (set, binding) = self.binding(h);
         let heap = matches!(h.res, Res::Heap { .. });
         let key = format!("{key} {set} {binding} {heap} {readonly}");
         if let Some(&v) = self.vars.get(&key) {

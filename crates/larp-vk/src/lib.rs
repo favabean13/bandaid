@@ -67,7 +67,7 @@ pub use pipeline::{
     VertexInput,
 };
 pub use query::{QueryHeap, QueryKind};
-pub use root::{RootLayout, RootShape};
+pub use root::{Pushed, RootLayout, RootShape};
 pub use sampler::SamplerDesc;
 pub use sparse::{TILE, TileRange};
 pub use structure::{

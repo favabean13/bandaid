@@ -127,6 +127,9 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use sampler::StaticSampler;
 pub use lower::{host_uses_wave32, set_host_max_wave};
 pub use rect::rect_list_gs;
+/// Where the SPIR-V translation binds the pixel stage's user data (set 0; every other stage's is at
+/// binding 0).
+pub use bitcode::to_spirv::PIXEL_USER_DATA_BINDING;
 pub use interphigh::{InterpHigh, interp_high_half, interp_high_half_setting, summary as interp_high_half_summary};
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES,

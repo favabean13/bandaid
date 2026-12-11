@@ -316,7 +316,18 @@ fn main() {
             for j in &jobs {
                 let to = out.join(format!("{}.spv", j.name));
                 let mut cmd = Command::new(&dxc);
-                cmd.args(FLAGS).args(["-E", j.entry, "-T", j.profile]);
+                // The pixel stage's user data (`b0`) at binding 1 of set 0, as
+                // `larp_shader::emit::PIXEL_USER_DATA_BINDING` has it for translated programs.
+                let pixel = j.profile.starts_with("ps_");
+                let mut flags: Vec<&str> = FLAGS.to_vec();
+                if pixel {
+                    let at = flags
+                        .iter()
+                        .position(|f| *f == "-fvk-b-shift")
+                        .expect("in FLAGS");
+                    flags[at + 1] = "1";
+                }
+                cmd.args(&flags).args(["-E", j.entry, "-T", j.profile]);
                 for d in &j.defines {
                     cmd.args(["-D", d]);
                 }

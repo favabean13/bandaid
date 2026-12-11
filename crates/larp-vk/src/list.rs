@@ -578,7 +578,7 @@ impl List {
                 root.layout,
                 0,
                 &[set0],
-                &[user_offset],
+                &[user_offset, user_offset],
             );
         }
         let mut infos = Vec::new();
@@ -613,6 +613,100 @@ impl List {
                     .cmd_push_descriptor_set(self.raw, point, root.layout, 1, &writes)
             };
         }
+        Ok(())
+    }
+
+    /// The root arguments of the next draw or dispatch, in their general form: the user data at
+    /// `user[0]` in `ring` for every stage but the pixel stage and at `user[1]` for the pixel
+    /// stage (multiples of `minUniformBufferOffsetAlignment`), and descriptors pushed to set 1,
+    /// each `(binding, type, descriptor)`.
+    pub fn set_root_pushed(
+        &mut self,
+        ring: vk::Buffer,
+        user: [u32; 2],
+        pushed: &[(u32, vk::DescriptorType, crate::root::Pushed)],
+    ) -> Result<()> {
+        use crate::root::Pushed as P;
+        let Some((point, root)) = self.bound.clone() else {
+            return Err(crate::Error::Other(
+                "root arguments before a pipeline".into(),
+            ));
+        };
+        let set0 = root.user_set(ring)?;
+        unsafe {
+            self.device.raw.cmd_bind_descriptor_sets(
+                self.raw,
+                point,
+                root.layout,
+                0,
+                &[set0],
+                &user,
+            );
+        }
+        if pushed.is_empty() {
+            return Ok(());
+        }
+        let mut buffers = Vec::new();
+        let mut images = Vec::new();
+        let mut texels = Vec::new();
+        let mut structures = Vec::new();
+        for &(_, _, p) in pushed {
+            match p {
+                P::Buffer(b, offset, range) => buffers.push([vk::DescriptorBufferInfo::default()
+                    .buffer(b)
+                    .offset(offset)
+                    .range(range)]),
+                P::Image(view, layout) => images.push([vk::DescriptorImageInfo::default()
+                    .image_view(view)
+                    .image_layout(layout)]),
+                P::Sampler(sampler) => {
+                    images.push([vk::DescriptorImageInfo::default().sampler(sampler)])
+                }
+                P::Texel(view) => texels.push([view]),
+                P::Structure(s) => structures.push([s]),
+            }
+        }
+        let mut structure_infos: Vec<_> = structures
+            .iter()
+            .map(|s| {
+                vk::WriteDescriptorSetAccelerationStructureKHR::default().acceleration_structures(s)
+            })
+            .collect();
+        let (mut b, mut i, mut t) = (0, 0, 0);
+        let mut s_infos = structure_infos.iter_mut();
+        let writes: Vec<_> = pushed
+            .iter()
+            .map(|&(binding, ty, p)| {
+                let w = vk::WriteDescriptorSet::default()
+                    .dst_binding(binding)
+                    .descriptor_type(ty);
+                match p {
+                    P::Buffer(..) => {
+                        b += 1;
+                        w.buffer_info(&buffers[b - 1])
+                    }
+                    P::Image(..) | P::Sampler(_) => {
+                        i += 1;
+                        w.image_info(&images[i - 1])
+                    }
+                    P::Texel(_) => {
+                        t += 1;
+                        w.texel_buffer_view(&texels[t - 1])
+                    }
+                    P::Structure(_) => {
+                        let info = s_infos.next().expect("one per structure");
+                        let mut w = w.push_next(info);
+                        w.descriptor_count = 1;
+                        w
+                    }
+                }
+            })
+            .collect();
+        unsafe {
+            self.device
+                .push
+                .cmd_push_descriptor_set(self.raw, point, root.layout, 1, &writes)
+        };
         Ok(())
     }
 
