@@ -1,0 +1,252 @@
+//! Linking a mesh program's per-primitive outputs to the pixel program behind it.
+//!
+//! D3D12 links stages by semantic name; Vulkan by `Location`. The translator puts a mesh
+//! program's per-primitive outputs at `Location` 16 + their row, decorated `PerPrimitiveEXT`
+//! (`larp_shader::emit::bitcode::to_spirv`). A pixel program is translated without knowing what
+//! feeds it, so it reads the same values at its own signature's rows as ordinary inputs. At
+//! pipeline creation the pair is linked by name: each pixel input named as a per-primitive
+//! output of the mesh program moves to that output's `Location` and `Component` and is
+//! decorated `PerPrimitiveEXT`, with the capability and extension that needs. Names are the
+//! variables' `OpName`s, without DXC's `in.var.` and `out.var.` prefixes.
+
+use std::collections::HashMap;
+
+const OP_EXTENSION: u32 = 10;
+const OP_CAPABILITY: u32 = 17;
+const OP_NAME: u32 = 5;
+const OP_VARIABLE: u32 = 59;
+const OP_DECORATE: u32 = 71;
+const STORAGE_INPUT: u32 = 1;
+const STORAGE_OUTPUT: u32 = 3;
+const LOCATION: u32 = 30;
+const COMPONENT: u32 = 31;
+const PER_PRIMITIVE: u32 = 5271;
+const CAPABILITY_MESH: u32 = 5283;
+const EXTENSION: &str = "SPV_EXT_mesh_shader";
+
+/// The instructions of a module: (opcode, the instruction's words).
+fn instructions(words: &[u32]) -> Option<Vec<(u32, &[u32])>> {
+    let mut at = 5;
+    let mut out = Vec::new();
+    while at < words.len() {
+        let count = (words[at] >> 16) as usize;
+        if count == 0 || at + count > words.len() {
+            return None;
+        }
+        out.push((words[at] & 0xFFFF, &words[at..at + count]));
+        at += count;
+    }
+    (words.len() >= 5).then_some(out)
+}
+
+fn string(words: &[u32]) -> String {
+    let bytes: Vec<u8> = words
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .take_while(|&b| b != 0)
+        .collect();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+fn encode(s: &str) -> Vec<u32> {
+    let mut bytes = s.as_bytes().to_vec();
+    bytes.push(0);
+    bytes.resize(bytes.len().next_multiple_of(4), 0);
+    bytes
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+        .collect()
+}
+
+fn key(name: &str) -> &str {
+    name.trim_start_matches("in.var.")
+        .trim_start_matches("out.var.")
+}
+
+/// What a module says of its variables: names, decorations, storage classes.
+struct Interface {
+    names: HashMap<u32, String>,
+    /// Per variable: (decoration, first operand).
+    decorations: HashMap<u32, Vec<(u32, Option<u32>)>>,
+    storage: HashMap<u32, u32>,
+}
+
+impl Interface {
+    fn of(code: &[(u32, &[u32])]) -> Self {
+        let mut i = Interface {
+            names: HashMap::new(),
+            decorations: HashMap::new(),
+            storage: HashMap::new(),
+        };
+        for &(op, w) in code {
+            match op {
+                OP_NAME if w.len() >= 3 => {
+                    i.names.insert(w[1], string(&w[2..]));
+                }
+                OP_DECORATE if w.len() >= 3 => {
+                    i.decorations
+                        .entry(w[1])
+                        .or_default()
+                        .push((w[2], w.get(3).copied()));
+                }
+                OP_VARIABLE if w.len() >= 4 => {
+                    i.storage.insert(w[2], w[3]);
+                }
+                _ => {}
+            }
+        }
+        i
+    }
+
+    fn decoration(&self, id: u32, which: u32) -> Option<Option<u32>> {
+        self.decorations
+            .get(&id)?
+            .iter()
+            .find(|d| d.0 == which)
+            .map(|d| d.1)
+    }
+}
+
+/// The pixel program linked to the mesh program's per-primitive outputs; `None` where it
+/// reads none of them (or either module cannot be read), and is used as it is.
+pub(crate) fn per_primitive(mesh: &[u32], pixel: &[u32]) -> Option<Vec<u32>> {
+    let mesh_code = instructions(mesh)?;
+    let m = Interface::of(&mesh_code);
+    // Per-primitive outputs by name: (location, component).
+    let outputs: HashMap<&str, (u32, u32)> = m
+        .storage
+        .iter()
+        .filter(|&(_, &s)| s == STORAGE_OUTPUT)
+        .filter(|&(id, _)| m.decoration(*id, PER_PRIMITIVE).is_some())
+        .filter_map(|(id, _)| {
+            let location = m.decoration(*id, LOCATION)??;
+            let component = m.decoration(*id, COMPONENT).flatten().unwrap_or(0);
+            Some((key(m.names.get(id)?), (location, component)))
+        })
+        .collect();
+    if outputs.is_empty() {
+        return None;
+    }
+    let code = instructions(pixel)?;
+    let p = Interface::of(&code);
+    // The pixel inputs to link: id to (location, component).
+    let linked: HashMap<u32, (u32, u32)> = p
+        .storage
+        .iter()
+        .filter(|&(_, &s)| s == STORAGE_INPUT)
+        .filter_map(|(id, _)| Some((*id, *outputs.get(key(p.names.get(id)?))?)))
+        .collect();
+    if linked.is_empty() {
+        return None;
+    }
+    let has_capability = code
+        .iter()
+        .any(|&(op, w)| op == OP_CAPABILITY && w.get(1) == Some(&CAPABILITY_MESH));
+    let has_extension = code
+        .iter()
+        .any(|&(op, w)| op == OP_EXTENSION && string(&w[1..]) == EXTENSION);
+    let mut out = pixel[..5].to_vec();
+    let mut added_preamble = false;
+    for (i, &(op, w)) in code.iter().enumerate() {
+        match op {
+            OP_DECORATE if linked.contains_key(&w[1]) => {
+                let (location, component) = linked[&w[1]];
+                match w[2] {
+                    LOCATION => {
+                        out.extend([w[0], w[1], LOCATION, location]);
+                        // What the variable lacks, beside its location.
+                        if component != 0 && p.decoration(w[1], COMPONENT).is_none() {
+                            out.extend([4 << 16 | OP_DECORATE, w[1], COMPONENT, component]);
+                        }
+                        if p.decoration(w[1], PER_PRIMITIVE).is_none() {
+                            out.extend([3 << 16 | OP_DECORATE, w[1], PER_PRIMITIVE]);
+                        }
+                    }
+                    COMPONENT => out.extend([w[0], w[1], COMPONENT, component]),
+                    _ => out.extend_from_slice(w),
+                }
+            }
+            _ => out.extend_from_slice(w),
+        }
+        // The capability and extension, after the module's own capabilities and extensions.
+        let next = code.get(i + 1).map(|c| c.0);
+        let preamble = |op| op == OP_CAPABILITY || op == OP_EXTENSION;
+        if !added_preamble && preamble(op) && !next.is_some_and(preamble) {
+            if !has_capability {
+                out.extend([2 << 16 | OP_CAPABILITY, CAPABILITY_MESH]);
+            }
+            if !has_extension {
+                let name = encode(EXTENSION);
+                out.push(((1 + name.len() as u32) << 16) | OP_EXTENSION);
+                out.extend(name);
+            }
+            added_preamble = true;
+        }
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strings_round_trip() {
+        for s in ["", "abc", "abcd", "SPV_EXT_mesh_shader"] {
+            let w = encode(s);
+            assert_eq!(w.len(), s.len() / 4 + 1);
+            assert_eq!(string(&w), s);
+        }
+        assert_eq!(key("in.var.COLOR0"), "COLOR0");
+        assert_eq!(key("out.var.COLOR0"), "COLOR0");
+        assert_eq!(key("COLOR0"), "COLOR0");
+    }
+
+    fn words(bytes: &[u8]) -> Vec<u32> {
+        bytes
+            .chunks_exact(4)
+            .map(|w| u32::from_le_bytes(w.try_into().unwrap()))
+            .collect()
+    }
+
+    #[test]
+    fn a_pixel_input_moves_to_the_per_primitive_output_of_its_name() {
+        let mesh = words(include_bytes!("../tests/shaders/prims.ms.spv"));
+        let pixel = words(include_bytes!("../tests/shaders/prims.ps.spv"));
+        let linked = per_primitive(&mesh, &pixel).unwrap();
+        let code = instructions(&linked).unwrap();
+        let i = Interface::of(&code);
+        let id = |name: &str| *i.names.iter().find(|(_, n)| n.as_str() == name).unwrap().0;
+        let color = id("in.var.COLOR0");
+        assert_eq!(i.decoration(color, LOCATION), Some(Some(16)));
+        assert!(i.decoration(color, PER_PRIMITIVE).is_some());
+        // The per-vertex input stays where it was.
+        let shade = id("in.var.TEXCOORD0");
+        assert_eq!(i.decoration(shade, LOCATION), Some(Some(0)));
+        assert!(i.decoration(shade, PER_PRIMITIVE).is_none());
+        assert!(
+            code.iter()
+                .any(|&(op, w)| op == OP_CAPABILITY && w[1] == CAPABILITY_MESH)
+        );
+        assert!(
+            code.iter()
+                .any(|&(op, w)| op == OP_EXTENSION && string(&w[1..]) == EXTENSION)
+        );
+        assert_eq!(
+            linked.len(),
+            pixel.len() + 3 + 2 + 1 + encode(EXTENSION).len()
+        );
+        // Linked again: nothing more to add.
+        let again = per_primitive(&mesh, &linked).unwrap();
+        assert_eq!(again, linked);
+        // A mesh program with no per-primitive outputs links nothing.
+        let plain = words(include_bytes!("../tests/shaders/triangle.ms.spv"));
+        assert!(per_primitive(&plain, &pixel).is_none());
+    }
+
+    #[test]
+    fn modules_that_cannot_be_read_are_left_alone() {
+        assert!(per_primitive(&[], &[]).is_none());
+        assert!(per_primitive(&[0x0723_0203, 0, 0, 0, 0, 0], &[]).is_none());
+    }
+}

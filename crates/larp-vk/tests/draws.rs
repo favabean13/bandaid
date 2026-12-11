@@ -286,3 +286,43 @@ fn a_mesh_program_draws_as_the_vertex_one_does() {
     assert!(!d.pipeline_cache_data().unwrap().is_empty());
     common::no_validation_errors(&d);
 }
+
+#[test]
+fn a_pixel_program_reads_a_mesh_programs_per_primitive_outputs() {
+    let Some(mut s) = setup() else { return };
+    if !s.d.caps.mesh_shader {
+        eprintln!("skipped: the device has no mesh programs");
+        return;
+    }
+    let rgba8 = s.target.desc.format;
+    // The mesh program writes each triangle's color per primitive at Location 16; the pixel
+    // program reads it as an ordinary input at Location 1 (the pipeline links them).
+    let pipeline = Pipeline::graphics(
+        &s.d,
+        &s.root,
+        &GraphicsDesc {
+            mesh: Some(code(include_bytes!("shaders/prims.ms.spv"))),
+            pixel: Some(code(include_bytes!("shaders/prims.ps.spv"))),
+            targets: &[rgba8],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let user = ring(&s.d, &[([1.0, 0.0, 0.0, 1.0], 0.5)]);
+    s.list.set_targets(&[Some(&s.rtv)], None);
+    s.whole_viewport();
+    s.list.bind(&pipeline, &s.heaps);
+    s.list.set_root(&user, 0, &[], &[], &[]).unwrap();
+    s.list.draw_mesh(1, 1, 1);
+    let (d, texels) = s.finish();
+    let pic = picture(&texels);
+    assert_eq!(at(&texels, 0, 0), RED, "\n{pic}");
+    assert_eq!(at(&texels, 7, 7), GREEN, "\n{pic}");
+    assert_eq!(texels.iter().filter(|&&t| t == RED).count(), 28, "\n{pic}");
+    assert_eq!(
+        texels.iter().filter(|&&t| t == GREEN).count(),
+        36,
+        "\n{pic}"
+    );
+    common::no_validation_errors(&d);
+}

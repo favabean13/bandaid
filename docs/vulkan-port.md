@@ -84,7 +84,7 @@ replacement programs:
 - stage inputs and outputs: `Location` = the signature register, `Component` = its first column;
   pixel targets at `Location` = the target number; a mesh program's per-primitive outputs at
   `Location` 16 + register, `PerPrimitiveEXT`. A pixel program behind a mesh program must read those
-  inputs `PerPrimitiveEXT` too: the host patches that decoration when it links the pair (not done yet).
+  inputs `PerPrimitiveEXT` too: the host links the pair by name (`larp_vk`'s `link.rs`).
 
 ## How it is built, in order
 
@@ -220,5 +220,23 @@ GPU). From milestone 3 on, each needs Windows, a GPU and the game to check.
     device; three textures in one heap keeping their own texels through copies; the budget on
     lavapipe. The layer's buffer heaps (`heaps.rs`) are its own code over placed buffers, which
     `larp-vk` has.
+  - the rest of the list's D3D12 operations `larp-gpu` calls:
+    - copies between textures (`List::copy_image`, `copy_resource`), with depth or stencil to
+      and from color through a buffer of the list's own;
+    - resolves (`List::resolve`) in the format named, an sRGB resolve averaging linear values
+      as on D3D12;
+    - `WriteBufferImmediate` (`List::write_immediate`);
+    - markers and events as `VK_EXT_debug_utils` labels (`List::marker`, `begin_event`,
+      `end_event`; `Device::set_name`), on wherever the loader has the extension;
+    - reserved buffers and their tile mappings (`Buffer::reserved`, `Queue::map_tiles`: 64 KiB
+      tiles, `Caps::sparse_buffers` and `sparse_strict` for tiers 1 and 2).
+
+    *Checked* by readback under validation: depth to color and back, BC1 blocks to 8-byte
+    texels, four-sample edges resolved both ways, and a heap's tile remapped elsewhere in a
+    reserved buffer bringing its bytes.
+  - mesh pipelines link a pixel program's inputs to the mesh program's per-primitive outputs by
+    name (`link.rs`): each moves to the output's `Location` and is decorated `PerPrimitiveEXT`,
+    as D3D12's links by semantic. *Checked:* two triangles colored per primitive; with the link
+    off the test fails.
   - Next: `larp-gpu` on it, which needs Windows and the game to check.
 - [ ] 6-8.

@@ -30,6 +30,7 @@ mod error;
 mod fence;
 pub mod format;
 mod indirect;
+mod link;
 mod list;
 mod marks;
 mod memory;

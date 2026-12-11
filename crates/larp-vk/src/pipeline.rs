@@ -346,11 +346,20 @@ impl Pipeline {
             device,
             made: Vec::new(),
         };
+        // A pixel program behind a mesh program reads its per-primitive outputs as such.
+        let linked = match (desc.mesh, desc.pixel) {
+            (Some(m), Some(p)) => crate::link::per_primitive(m.spirv, p.spirv),
+            _ => None,
+        };
+        let pixel = desc.pixel.map(|p| ShaderCode {
+            spirv: linked.as_deref().unwrap_or(p.spirv),
+            ..p
+        });
         let programs = [
             (vk::ShaderStageFlags::VERTEX, desc.vertex),
             (vk::ShaderStageFlags::MESH_EXT, desc.mesh),
             (vk::ShaderStageFlags::GEOMETRY, desc.geometry),
-            (vk::ShaderStageFlags::FRAGMENT, desc.pixel),
+            (vk::ShaderStageFlags::FRAGMENT, pixel),
         ];
         let mut sizes = Vec::new();
         let mut stages = Vec::new();
