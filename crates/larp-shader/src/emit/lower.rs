@@ -15007,6 +15007,8 @@ mod int_image_load_tests {
     std::thread_local! {
         /// LDS the test program gets, in 512-byte blocks.
         static LDS_BLOCKS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+        /// The test program is a pixel program writing its result to target 0.
+        static PIXEL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         /// The test program has a sampler table (and two root constants, not four).
         static SAMPLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
@@ -15037,7 +15039,13 @@ mod int_image_load_tests {
         }
         words.extend_from_slice(&load);
         words.extend_from_slice(body);
-        words.extend_from_slice(&buffer_store_dword(0, 8, 0));
+        let pixel = PIXEL.get();
+        if pixel {
+            // exp mrt0 v0, v0, v0, v0 done vm
+            words.extend_from_slice(&[0xF800_0000 | 1 << 12 | 1 << 11 | 0xF, 0]);
+        } else {
+            words.extend_from_slice(&buffer_store_dword(0, 8, 0));
+        }
         words.push(S_ENDPGM);
 
         let mut native = NativeProgram {
@@ -15099,6 +15107,29 @@ mod int_image_load_tests {
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
             postfx: Vec::new(),
         };
+        let mut outputs = Vec::new();
+        if pixel {
+            native.stage = HwStage::Ps;
+            // v0, v1: the perspective barycentrics at the pixel's center
+            native.io = StageIo::Ps {
+                inputs: Vec::new(),
+                input_addr: 2,
+                db_shader_control: 0,
+                patches: Vec::new(),
+            };
+            outputs.push(crate::emit::container::SigElement {
+                name: "SV_Target".into(),
+                index: 0,
+                kind: 16,
+                comp: 9,
+                interp: 0,
+                row: Some(0),
+                col: 0,
+                cols: 4,
+                usage: 0xF,
+                half: false,
+            });
+        }
         if sampled {
             native.layout.push(RootParam {
                 root: RootType::Table,
@@ -15132,7 +15163,7 @@ mod int_image_load_tests {
             io: &stage_io,
             res: &res,
             inputs: Vec::new(),
-            outputs: Vec::new(),
+            outputs,
             prims: Vec::new(),
             mesh_stride: 0,
         })
@@ -15421,8 +15452,9 @@ mod int_image_load_tests {
         assert!(failed.is_empty(), "{}", failed.join("\n"));
     }
 
-    /// Every VALU, VOPC, SALU, MUBUF, DS and MIMG opcode, alone after an image load: where
-    /// DXIL takes it, the SPIR-V path takes it too and writes a module `spirv-val` accepts.
+    /// Every VALU, VOPC, SALU, MUBUF, DS and MIMG opcode, alone after an image load in a compute
+    /// and in a pixel program: where DXIL takes it, the SPIR-V path takes it too and writes a
+    /// module `spirv-val` accepts.
     #[test]
     fn every_op_writes_spirv_where_dxil_does() {
         let mut bodies: Vec<(String, Vec<u32>)> = Vec::new();
@@ -15501,39 +15533,43 @@ mod int_image_load_tests {
         let mut failed = Vec::new();
         let mut taken = 0;
         let load = image_load_2d(5, 1, 16, 1);
-        for (n, (name, body)) in bodies.iter().enumerate() {
-            SAMPLED.set(n >= plain);
-            if try_lower_image_load_cs_with(load, body).is_err() {
-                continue;
-            }
-            taken += 1;
-            let words = match super::with_spirv(|| try_lower_image_load_cs_with(load, body))
-                .map(|l| l.spirv)
-            {
-                Err(e) => {
-                    failed.push(format!("{name}: {e}"));
+        'stages: for pixel in [false, true] {
+            PIXEL.set(pixel);
+            let stage = if pixel { "ps" } else { "cs" };
+            for (n, (name, body)) in bodies.iter().enumerate() {
+                SAMPLED.set(n >= plain);
+                if try_lower_image_load_cs_with(load, body).is_err() {
                     continue;
                 }
-                Ok(None) => {
-                    failed.push(format!("{name}: no SPIR-V"));
-                    continue;
+                taken += 1;
+                let words = match super::with_spirv(|| try_lower_image_load_cs_with(load, body))
+                    .map(|l| l.spirv)
+                {
+                    Ok(Some(Ok(w))) => w,
+                    Ok(None) => {
+                        failed.push(format!("{stage} {name}: no SPIR-V"));
+                        continue;
+                    }
+                    Err(e) | Ok(Some(Err(e))) => {
+                        failed.push(format!("{stage} {name}: {e}"));
+                        continue;
+                    }
+                };
+                if let Ok(dir) = std::env::var("LARP_SPIRV_DUMP") {
+                    let path = format!("{dir}/{stage}_{}.spv", name.replace(' ', "_"));
+                    std::fs::write(path, crate::emit::spirv::bytes(&words)).unwrap();
                 }
-                Ok(Some(Err(e))) => {
-                    failed.push(format!("{name}: {e}"));
-                    continue;
+                match crate::emit::spirv::validate(&words) {
+                    None => break 'stages,
+                    Some(Ok(())) => {}
+                    Some(Err(e)) => {
+                        let first = e.lines().next().unwrap_or("");
+                        failed.push(format!("{stage} {name}: {first}"));
+                    }
                 }
-                Ok(Some(Ok(w))) => w,
-            };
-            if let Ok(dir) = std::env::var("LARP_SPIRV_DUMP") {
-                let path = format!("{dir}/{}.spv", name.replace(' ', "_"));
-                std::fs::write(path, crate::emit::spirv::bytes(&words)).unwrap();
-            }
-            match crate::emit::spirv::validate(&words) {
-                None => break,
-                Some(Ok(())) => {}
-                Some(Err(e)) => failed.push(format!("{name}: {}", e.lines().next().unwrap_or(""))),
             }
         }
+        PIXEL.set(false);
         LDS_BLOCKS.set(0);
         SAMPLED.set(false);
         assert!(failed.is_empty(), "{taken} taken by DXIL\n{}", failed.join("\n"));
