@@ -1720,6 +1720,102 @@ impl Cx<'_> {
         Ok(self.e(op::COMPOSITE_CONSTRUCT, vt, &ids))
     }
 
+    /// Whether the first `n` of `vals` are offsets known only when the program runs.
+    fn offsets_dynamic(&self, vals: &[V], n: u32) -> bool {
+        vals[..n as usize]
+            .iter()
+            .any(|&x| !self.is_undef(x) && self.int(x).is_none())
+    }
+
+    /// The first `n` of the `total` components of `v` (of `scalar`s).
+    fn prefix(&mut self, v: u32, scalar: u32, total: u32, n: u32) -> u32 {
+        if n == total {
+            v
+        } else if n == 1 {
+            self.ea(op::COMPOSITE_EXTRACT, scalar, vec![A::Id(v), A::Lit(0)])
+        } else {
+            let vt = self.b.ty_vector(scalar, n);
+            let mut args = vec![A::Id(v), A::Id(v)];
+            args.extend((0..n).map(A::Lit));
+            self.ea(op::VECTOR_SHUFFLE, vt, args)
+        }
+    }
+
+    /// The level of detail gradients `dx` and `dy` select on `image` (as the card computes it,
+    /// from the longer of the two in texels of level 0).
+    fn grad_level(&mut self, image: u32, img: &Img, dx: u32, dy: u32) -> u32 {
+        self.b.capability(cap::IMAGE_QUERY);
+        let (f, u) = (self.f32t(), self.u32t());
+        let n = img.coords - u32::from(img.arrayed);
+        let zero = self.cu(0);
+        let size = self.size_at(image, img, zero);
+        let size = self.prefix(size, u, img.coords, n);
+        let ft = if n == 1 { f } else { self.b.ty_vector(f, n) };
+        let size = self.e(op::CONVERT_U_TO_F, ft, &[size]);
+        let sx = self.e(op::F_MUL, ft, &[dx, size]);
+        let sy = self.e(op::F_MUL, ft, &[dy, size]);
+        let lx = self.x(glsl::LENGTH, f, &[sx]);
+        let ly = self.x(glsl::LENGTH, f, &[sy]);
+        let rho = self.x(glsl::F_MAX, f, &[lx, ly]);
+        self.x(glsl::LOG2, f, &[rho])
+    }
+
+    /// `ImageQuerySizeLod` of a sampled image that is no cube: one component per coordinate.
+    fn size_at(&mut self, image: u32, img: &Img, level: u32) -> u32 {
+        let u = self.u32t();
+        let st = if img.coords == 1 { u } else { self.b.ty_vector(u, img.coords) };
+        self.e(op::IMAGE_QUERY_SIZE_LOD, st, &[image, level])
+    }
+
+    /// `coord` moved by the texel offsets `offs` of the level nearest `level`, within the
+    /// image's levels.
+    fn offset_coord(
+        &mut self,
+        image: u32,
+        img: &Img,
+        coord: u32,
+        offs: &[V],
+        level: u32,
+    ) -> Result<u32, String> {
+        self.b.capability(cap::IMAGE_QUERY);
+        let (f, u, i) = (self.f32t(), self.u32t(), self.b.ty_sint(32));
+        let near = self.x(glsl::ROUND_EVEN, f, &[level]);
+        let fz = self.cf(0.0);
+        let near = self.x(glsl::F_MAX, f, &[near, fz]);
+        let near = self.e(op::CONVERT_F_TO_U, u, &[near]);
+        let levels = self.e(op::IMAGE_QUERY_LEVELS, u, &[image]);
+        let one = self.cu(1);
+        let top = self.e(op::I_SUB, u, &[levels, one]);
+        let near = self.x(glsl::U_MIN, u, &[near, top]);
+        let size = self.size_at(image, img, near);
+        let mut coord = coord;
+        for (k, &o) in offs[..img.offsets as usize].iter().enumerate() {
+            if self.is_undef(o) || self.int(o) == Some(0) {
+                continue;
+            }
+            let k = k as u32;
+            let sk = if img.coords == 1 {
+                size
+            } else {
+                self.ea(op::COMPOSITE_EXTRACT, u, vec![A::Id(size), A::Lit(k)])
+            };
+            let sk = self.e(op::CONVERT_U_TO_F, f, &[sk]);
+            let o = self.id(o)?;
+            let o = self.e(op::BITCAST, i, &[o]);
+            let o = self.e(op::CONVERT_S_TO_F, f, &[o]);
+            let d = self.e(op::F_DIV, f, &[o, sk]);
+            if img.coords == 1 {
+                coord = self.e(op::F_ADD, f, &[coord, d]);
+            } else {
+                let ck = self.ea(op::COMPOSITE_EXTRACT, f, vec![A::Id(coord), A::Lit(k)]);
+                let ck = self.e(op::F_ADD, f, &[ck, d]);
+                let vt = self.b.ty_vector(f, img.coords);
+                coord = self.ea(op::COMPOSITE_INSERT, vt, vec![A::Id(ck), A::Id(coord), A::Lit(k)]);
+            }
+        }
+        Ok(coord)
+    }
+
     /// Image operands for offsets: constant ones as `ConstOffset`, others as `Offset`.
     fn offsets(
         &mut self,
@@ -1818,15 +1914,19 @@ impl Cx<'_> {
 
     fn sample(&mut self, v: V, code: u32, a: &[V]) -> Result<(), String> {
         let h = self.handle(a[0])?;
+        if matches!(code, 64 | 65) && Self::img(&h)?.dim == 2 {
+            return Err("a comparison sample of a 3D image".into());
+        }
         let (image, it, img, num) = self.image(&h)?;
         let s = self.sampler(a[1])?;
         let sit = self.b.ty_sampled_image(it);
         let si = self.e(op::SAMPLED_IMAGE, sit, &[image, s]);
         self.nonuniform(&h, si);
         let f = self.f32t();
-        let coord = self.vector(f, &a[2..6], img.coords)?;
+        let mut coord = self.vector(f, &a[2..6], img.coords)?;
         let mut mask = 0u32;
         let mut ops: Vec<A> = Vec::new();
+        let mut grads = None;
         let rest = &a[9..];
         let dref = matches!(code, 64 | 65);
         let (opc, dref_id) = match code {
@@ -1848,6 +1948,7 @@ impl Cx<'_> {
                 let dy = self.vector(f, &rest[3..6], n)?;
                 ops.push(A::Id(dx));
                 ops.push(A::Id(dy));
+                grads = Some((dx, dy));
                 (op::IMAGE_SAMPLE_EXPLICIT_LOD, None)
             }
             64 => (op::IMAGE_SAMPLE_DREF_IMPLICIT_LOD, Some(self.id(rest[0])?)),
@@ -1858,7 +1959,34 @@ impl Cx<'_> {
                 (op::IMAGE_SAMPLE_DREF_EXPLICIT_LOD, Some(self.id(rest[0])?))
             }
         };
-        self.offsets(&a[6..9], img.offsets, &mut mask, &mut ops)?;
+        let offs = &a[6..9];
+        if self.offsets_dynamic(offs, img.offsets) {
+            // Vulkan takes offsets known only when the program runs on gathers alone (before
+            // VK_KHR_maintenance8): they move the coordinates by whole texels of the level
+            // sampled instead (the nearer level, where two are filtered).
+            let level = match (code, grads) {
+                (62, _) => self.id(rest[0])?,
+                (65, _) => self.cf(0.0),
+                (_, Some((dx, dy))) => self.grad_level(image, &img, dx, dy),
+                _ => {
+                    self.b.capability(cap::IMAGE_QUERY);
+                    let n = img.coords - u32::from(img.arrayed);
+                    let c = self.prefix(coord, f, img.coords, n);
+                    let v2 = self.b.ty_vector(f, 2);
+                    let q = self.e(op::IMAGE_QUERY_LOD, v2, &[si, c]);
+                    let l = self.ea(op::COMPOSITE_EXTRACT, f, vec![A::Id(q), A::Lit(0)]);
+                    if code == 61 {
+                        let bias = self.id(rest[0])?;
+                        self.e(op::F_ADD, f, &[l, bias])
+                    } else {
+                        l
+                    }
+                }
+            };
+            coord = self.offset_coord(image, &img, coord, offs, level)?;
+        } else {
+            self.offsets(offs, img.offsets, &mut mask, &mut ops)?;
+        }
         // the minimum level of detail (clamp), where given
         let clamp = match code {
             60 => rest.first(),
@@ -2175,6 +2303,9 @@ impl Cx<'_> {
 
     fn gather(&mut self, v: V, code: u32, a: &[V]) -> Result<(), String> {
         let h = self.handle(a[0])?;
+        if !matches!(Self::img(&h)?.dim, 1 | 3) {
+            return Err("a gather from an image that is not 2D or a cube".into());
+        }
         let (image, it, img, num) = self.image(&h)?;
         let s = self.sampler(a[1])?;
         let sit = self.b.ty_sampled_image(it);

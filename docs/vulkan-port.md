@@ -130,11 +130,15 @@ GPU). From milestone 3 on, each needs Windows, a GPU and the game to check.
     Vulkan's differ (saturating float-to-integer conversion with NaN as 0, `firstbithigh` from the
     top, bit-field widths and offsets masked to 5 bits, vertex and instance numbers less their base,
     `SV_Position.w` as 1/w, `discard` as demote-to-helper, `GetAttributeAtVertex` through
-    `SPV_KHR_fragment_shader_barycentric`). Float adds and multiplies are `NoContraction` (D3D does
-    not fuse them; `LARP_SPIRV_CONTRACT=1` lets the driver).
+    `SPV_KHR_fragment_shader_barycentric`, sample offsets known only at run time folded into the
+    coordinates in texels of the level sampled, as Vulkan takes such offsets on gathers alone, and
+    images that atomics address declared `R32ui`/`R32i`/`R32f`/`R64ui`/`R64i`). Float adds and
+    multiplies are `NoContraction` (D3D does not fuse them; `LARP_SPIRV_CONTRACT=1` lets the
+    driver).
   - Entry points: `emit::translate_spirv` and `translate_quad_masked_spirv` (a `HostShader` whose
     `spirv` holds the module), `rect_list_gs_spirv`.
-  - Checks: the `int_image_load_tests` programs through the whole translator; programs of every
+  - Checks: the `int_image_load_tests` programs through the whole translator, among them every
+    VALU, VOPC, SALU, MUBUF, DS and MIMG opcode alone (716 programs DXIL takes); programs of every
     stage (vertex, pixel, compute, mesh, geometry) and every operation family built on the emitter
     directly; all pass `spirv-val --target-env vulkan1.3 --scalar-block-layout`.
   - Next: with the game's shader book, `LARP_BOOK=<file> cargo test -p larp-shader --release

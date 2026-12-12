@@ -15007,6 +15007,8 @@ mod int_image_load_tests {
     std::thread_local! {
         /// LDS the test program gets, in 512-byte blocks.
         static LDS_BLOCKS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+        /// The test program has a sampler table (and two root constants, not four).
+        static SAMPLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
     fn emit_image_load_cs_with(load: [u32; 2], body: &[u32]) -> Vec<u8> {
@@ -15021,9 +15023,15 @@ mod int_image_load_tests {
         // s0..s3: root constants -> v1..v4 (v1,v2 = 2D coords, v3 = mip/aux, v4 = aux2)
         // s4: UAV output table -> s[8:11]
         // s6: SRV image table  -> s[16:23]
+        // With SAMPLED: s0, s1 constants; s2: sampler table -> s[24:27]
+        let sampled = SAMPLED.get();
         let mut words = vec![s_mov_b32(5, 0x80), s_mov_b32(7, 0x80)];
         words.extend_from_slice(&s_load_dwordx4(8, 4));
         words.extend_from_slice(&s_load_dwordx8(16, 6));
+        if sampled {
+            words.push(s_mov_b32(3, 0x80));
+            words.extend_from_slice(&s_load_dwordx4(24, 2));
+        }
         for i in 0..4u8 {
             words.push(vop1(0x001, i + 1, i as u16));
         }
@@ -15032,7 +15040,7 @@ mod int_image_load_tests {
         words.extend_from_slice(&buffer_store_dword(0, 8, 0));
         words.push(S_ENDPGM);
 
-        let native = NativeProgram {
+        let mut native = NativeProgram {
             stage: HwStage::Cs,
             wave64: false,
             vgprs: 8,
@@ -15040,7 +15048,7 @@ mod int_image_load_tests {
                 RootParam {
                     root: RootType::Constants,
                     table_offset_dwords: 0,
-                    sgprs: 4,
+                    sgprs: if sampled { 2 } else { 4 },
                     base_register: 0,
                     user_data: 0,
                     slot: 0,
@@ -15091,6 +15099,26 @@ mod int_image_load_tests {
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
             postfx: Vec::new(),
         };
+        if sampled {
+            native.layout.push(RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 2,
+                slot: 3,
+            });
+            native.used.push(UsedResource {
+                kind: ResourceType::Sampler,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 2,
+                slot: 3,
+            });
+        }
         let p = ir::build(&native.code, native.wave64, native.vgprs)
             .map_err(|e| format!("ir::build: {e:?}"))?;
         let st = structure::structure(&p).map_err(|e| format!("structure: {e:?}"))?;
@@ -15452,10 +15480,29 @@ mod int_image_load_tests {
             }
         }
         LDS_BLOCKS.set(1);
+        let plain = bodies.len();
+        // MIMG samples: as above, with the sampler at s[24:27]
+        for op in 0x20..0x80u32 {
+            for dim in [0u32, 1, 2, 3, 5] {
+                // D3D12 and Vulkan have no gather from 1D or 3D images, and no comparison
+                // sample of a 3D image (the SPIR-V path refuses them)
+                let gather = (0x40..0x60).contains(&op);
+                let compare = op < 0x40 && op & 0x08 != 0;
+                if gather && matches!(dim, 0 | 2) || compare && dim == 2 {
+                    continue;
+                }
+                for dmask in [1u32, 0xF] {
+                    let m = [0x3C << 26 | op << 18 | dmask << 8 | dim << 3, 6 << 21 | 4 << 16 | 5 << 8 | 1];
+                    let name = format!("mimg {op:#x} dim {dim} dmask {dmask:#x} sampled");
+                    bodies.push((name, vec![m[0], m[1], vop1(0x001, 0, 256 + 5)]));
+                }
+            }
+        }
         let mut failed = Vec::new();
         let mut taken = 0;
         let load = image_load_2d(5, 1, 16, 1);
-        for (name, body) in &bodies {
+        for (n, (name, body)) in bodies.iter().enumerate() {
+            SAMPLED.set(n >= plain);
             if try_lower_image_load_cs_with(load, body).is_err() {
                 continue;
             }
@@ -15477,6 +15524,10 @@ mod int_image_load_tests {
                 }
                 Ok(Some(Ok(w))) => w,
             };
+            if let Ok(dir) = std::env::var("LARP_SPIRV_DUMP") {
+                let path = format!("{dir}/{}.spv", name.replace(' ', "_"));
+                std::fs::write(path, crate::emit::spirv::bytes(&words)).unwrap();
+            }
             match crate::emit::spirv::validate(&words) {
                 None => break,
                 Some(Ok(())) => {}
@@ -15484,6 +15535,7 @@ mod int_image_load_tests {
             }
         }
         LDS_BLOCKS.set(0);
+        SAMPLED.set(false);
         assert!(failed.is_empty(), "{taken} taken by DXIL\n{}", failed.join("\n"));
     }
 }

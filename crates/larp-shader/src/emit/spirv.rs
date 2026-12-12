@@ -432,6 +432,7 @@ pub mod glsl {
     pub const U_MAX: u32 = 41;
     pub const S_MAX: u32 = 42;
     pub const F_CLAMP: u32 = 43;
+    pub const LENGTH: u32 = 66;
     pub const TAN: u32 = 15;
     pub const ASIN: u32 = 16;
     pub const ACOS: u32 = 17;
