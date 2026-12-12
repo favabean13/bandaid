@@ -1,6 +1,6 @@
 //! Builds Dear ImGui 1.93.1 (ocornut, MIT; LICENSE.txt beside its sources) from `third-party/imgui-1.93.1` of this
-//! workspace (or `LARP_IMGUI_SRC`): its core, its DX12 renderer, and the layer's own parts in `cpp/` (the
-//! DirectWrite font loader, the menu, the bridge to Rust).
+//! workspace (or `LARP_IMGUI_SRC`): its core, and the layer's own parts in `cpp/` (the DirectWrite font loader,
+//! the menu, the bridge to Rust and the frame handed to `larp-vk`'s renderer).
 
 use std::path::{Path, PathBuf};
 
@@ -29,7 +29,6 @@ fn main() {
             root.join("imgui_draw.cpp"),
             root.join("imgui_tables.cpp"),
             root.join("imgui_widgets.cpp"),
-            root.join("backends").join("imgui_impl_dx12.cpp"),
             own.join("dwrite_loader.cpp"),
             own.join("menu.cpp"),
             own.join("bridge.cpp"),
@@ -41,7 +40,5 @@ fn main() {
         build.define("LARP_IMGUI_ASSERTS", None);
     }
     build.compile("larp_imgui");
-    for lib in ["d3d12", "dxgi", "dwrite", "d3dcompiler"] {
-        println!("cargo:rustc-link-lib={lib}");
-    }
+    println!("cargo:rustc-link-lib=dwrite");
 }

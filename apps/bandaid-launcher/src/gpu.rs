@@ -1,27 +1,28 @@
-//! The window's drawing: a D3D12 device, a flip-model swap chain, and `larp_imgui::Ui` (the in-game menu's own
-//! drawing) recording into each back buffer over a cleared backdrop. One frame in flight: each frame waits for the
-//! card, which for a launcher's few frames costs nothing.
+//! The window's drawing: a Vulkan device and a flip-model swap chain through `larp-d3d` (the
+//! D3D12 and DXGI interfaces over `larp-vk`), and `larp_imgui::Ui` (the in-game menu's own
+//! drawing) drawn by `larp-vk`'s renderer into each back buffer over a cleared backdrop. One
+//! frame in flight: each frame waits for the card, which for a launcher's few frames costs
+//! nothing.
 
+use larp_d3d::*;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
-use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
-use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::*;
-use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
-use windows::core::{Interface, Result};
+use larp_d3d::Interface;
+use windows::core::Result;
 
 const BUFFERS: u32 = 2;
 pub const FORMAT: DXGI_FORMAT = DXGI_FORMAT_R8G8B8A8_UNORM;
 
 pub struct Gpu {
-    // The drawing first: it is dropped before the device it was made on.
     ui: larp_imgui::Ui,
+    renderer: larp_vk::Ui,
     device: ID3D12Device,
     queue: ID3D12CommandQueue,
     swap: IDXGISwapChain3,
     rtv: ID3D12DescriptorHeap,
     rtv_step: usize,
-    buffers: Vec<ID3D12Resource>,
+    /// The back buffers, and a view of each that the renderer draws into.
+    buffers: Vec<(ID3D12Resource, larp_vk::ImageView)>,
     alloc: ID3D12CommandAllocator,
     list: ID3D12GraphicsCommandList,
     fence: ID3D12Fence,
@@ -45,6 +46,11 @@ fn transition(resource: &ID3D12Resource, before: D3D12_RESOURCE_STATES, after: D
             }),
         },
     }
+}
+
+/// A failure of `larp-vk`'s, as the window's errors are.
+fn vk_error(e: larp_vk::Error) -> windows::core::Error {
+    windows::core::Error::new(windows::core::HRESULT(0x8000_4005u32 as i32), e.to_string())
 }
 
 impl Gpu {
@@ -84,10 +90,11 @@ impl Gpu {
             list.Close()?;
             let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
             let event = CreateEventW(None, false, false, None)?;
-            // SAFETY: the device lives in `Gpu` beside the drawing, which is dropped first.
-            let ui = larp_imgui::Ui::new(device.as_raw(), BUFFERS).ok_or_else(windows::core::Error::empty)?;
+            let ui = larp_imgui::Ui::new().ok_or_else(windows::core::Error::empty)?;
+            let renderer = larp_vk::Ui::new(device.vk(), BUFFERS).map_err(vk_error)?;
             let mut gpu = Self {
                 ui,
+                renderer,
                 device,
                 queue,
                 swap,
@@ -115,7 +122,9 @@ impl Gpu {
                 let b: ID3D12Resource = self.swap.GetBuffer(i)?;
                 let h = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start.ptr + i as usize * self.rtv_step };
                 self.device.CreateRenderTargetView(&b, None, h);
-                self.buffers.push(b);
+                let texture = b.vk_texture().ok_or_else(windows::core::Error::empty)?;
+                let view = larp_vk::ImageView::whole(texture, 0, larp_vk::ViewUse::Target).map_err(vk_error)?;
+                self.buffers.push((b, view));
             }
         }
         Ok(())
@@ -156,18 +165,20 @@ impl Gpu {
         now: f64,
         backdrop: [f32; 4],
     ) -> Result<()> {
-        self.ui.frame_keyed(Some(menu), Some(keys), None, self.width, self.height, scale, now, FORMAT.0 as u32);
+        self.ui.frame_keyed(Some(menu), Some(keys), None, self.width, self.height, scale, now);
         unsafe {
             let i = self.swap.GetCurrentBackBufferIndex() as usize;
-            let back = self.buffers[i].clone();
+            let (back, view) = &self.buffers[i];
             let h = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.rtv.GetCPUDescriptorHandleForHeapStart().ptr + i * self.rtv_step };
             self.alloc.Reset()?;
             self.list.Reset(&self.alloc, None)?;
-            self.list.ResourceBarrier(&[transition(&back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+            self.list.ResourceBarrier(&[transition(back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
             self.list.ClearRenderTargetView(h, &backdrop, None);
-            // SAFETY: the list is open; the back buffer is a render target of the frame's size and format.
-            self.ui.record(self.list.as_raw(), back.as_raw());
-            self.list.ResourceBarrier(&[transition(&back, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT)]);
+            let (ui, renderer) = (&mut self.ui, &mut self.renderer);
+            if let Some(Err(e)) = self.list.with_vk(|l| ui.record(renderer, l, view)) {
+                return Err(vk_error(e));
+            }
+            self.list.ResourceBarrier(&[transition(back, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT)]);
             self.list.Close()?;
             self.queue.ExecuteCommandLists(&[Some(self.list.cast()?)]);
             self.swap.Present(1, DXGI_PRESENT(0)).ok()?;

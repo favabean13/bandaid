@@ -1,13 +1,17 @@
-//! The menu on a Vulkan device (feature `vulkan`): the same drawing, built by the same C++
-//! (fonts, menu, panels), handed to `larp_vk::Ui` in place of ImGui's DX12 backend
-//! (`cpp/draw_data.cpp`).
+//! The menu on a Vulkan device: the drawing built by the C++ (fonts, menu, panels), handed to
+//! `larp_vk::Ui` (`cpp/draw_data.cpp`); and previews, drawn on a device of their own.
 
 use std::ffi::c_void;
-use std::ptr::{NonNull, null, null_mut};
+use std::ptr::{null, null_mut};
+use std::sync::Arc;
+use std::time::Duration;
 
-use larp_vk::{ImageView, List, UiCommand, UiFormat, UiFrame, UiList, UiVertex};
+use larp_vk::{
+    Barrier, Buffer, Device, DeviceOptions, Fence, Footprint, HeapKind, Image, ImageDesc,
+    ImageView, List, QueueKind, State, UiCommand, UiFormat, UiFrame, UiList, UiVertex, ViewUse, vk,
+};
 
-use crate::{INTER, Ui, ffi};
+use crate::{Keys, MenuView, PanelView, Ui, ffi};
 
 /// `LarpDrawCommand`.
 #[repr(C)]
@@ -117,20 +121,11 @@ unsafe fn slice<'a, T>(p: *const T, len: i32) -> &'a [T] {
 }
 
 impl Ui {
-    /// The drawing for a Vulkan device: built as for D3D12 ([`Ui::frame`], whose `format` it
-    /// does not use), drawn by [`Ui::record_vulkan`].
-    pub fn new_vulkan(frames: u32) -> Option<Self> {
-        // SAFETY: no device (the drawing makes no D3D12 objects); the font's bytes are static.
-        let ui =
-            unsafe { ffi::larp_ui_new(null_mut(), frames as i32, INTER.as_ptr(), INTER.len()) };
-        NonNull::new(ui).map(Self)
-    }
-
     /// Draws the frame built last into `list` over `target` (in the render-target state) with
     /// `renderer` (made on the list's device with as many frames in flight as the drawing):
     /// ImGui's texture requests first, then its draw lists. Starts the renderer's next frame,
     /// whose last use must have finished. False if there was nothing to draw.
-    pub fn record_vulkan(
+    pub fn record(
         &mut self,
         renderer: &mut larp_vk::Ui,
         list: &mut List,
@@ -225,4 +220,143 @@ impl Ui {
         }
         Ok(true)
     }
+}
+
+/// Pictures of the menu (and `panel` at every step) on a device of its own (RGBA, `width` x
+/// `height` each): `steps` the menus (`None`: closed) at their times in seconds, the steps marked
+/// kept read back, in order. Over `background` (RGBA), else a plain gradient. None where the
+/// system has no Vulkan device.
+pub fn preview(
+    steps: &[(Option<&MenuView>, f64, bool)],
+    panel: Option<&PanelView>,
+    width: u32,
+    height: u32,
+    background: Option<&[u8]>,
+) -> Vec<Vec<u8>> {
+    preview_keyed(steps, None, panel, width, height, background)
+}
+
+/// [`preview`] with `keys` in place of the game's.
+pub fn preview_keyed(
+    steps: &[(Option<&MenuView>, f64, bool)],
+    keys: Option<&Keys>,
+    panel: Option<&PanelView>,
+    width: u32,
+    height: u32,
+    background: Option<&[u8]>,
+) -> Vec<Vec<u8>> {
+    let device = match Device::new(&DeviceOptions::headless()) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("larp-imgui preview: no Vulkan device ({e})");
+            return Vec::new();
+        }
+    };
+    draw_preview(&device, steps, keys, panel, (width, height), background).unwrap_or_else(|e| {
+        eprintln!("larp-imgui preview: {e}");
+        Vec::new()
+    })
+}
+
+fn unmapped() -> larp_vk::Error {
+    larp_vk::Error::Other("a host-visible buffer is not mapped".to_owned())
+}
+
+fn draw_preview(
+    device: &Arc<Device>,
+    steps: &[(Option<&MenuView>, f64, bool)],
+    keys: Option<&Keys>,
+    panel: Option<&PanelView>,
+    (width, height): (u32, u32),
+    background: Option<&[u8]>,
+) -> larp_vk::Result<Vec<Vec<u8>>> {
+    let Some(mut ui) = Ui::new() else {
+        return Ok(Vec::new());
+    };
+    let mut renderer = larp_vk::Ui::new(device, 2)?;
+    let target = Image::committed(
+        device,
+        ImageDesc {
+            dim: vk::ImageType::TYPE_2D,
+            format: vk::Format::R8G8B8A8_UNORM,
+            width,
+            height,
+            depth_or_layers: 1,
+            mips: 1,
+            samples: vk::SampleCountFlags::TYPE_1,
+            render_target: true,
+            depth_stencil: false,
+            unordered_access: false,
+            shader_resource: false,
+        },
+    )?;
+    let view = ImageView::whole(&target, 0, ViewUse::Target)?;
+    let size = width as usize * height as usize * 4;
+    let upload = Buffer::committed(device, HeapKind::Upload, size as u64)?;
+    let readback = Buffer::committed(device, HeapKind::Readback, size as u64)?;
+    {
+        // SAFETY: a new buffer no queue has yet.
+        let bytes = unsafe { upload.mapped() }.ok_or_else(unmapped)?;
+        match background.filter(|b| b.len() == size) {
+            Some(b) => bytes[..size].copy_from_slice(b),
+            None => {
+                for (i, px) in bytes[..size].chunks_exact_mut(4).enumerate() {
+                    let (x, y) = ((i as u32 % width) as u64, (i as u32 / width) as u64);
+                    let (w, h) = (u64::from(width), u64::from(height));
+                    px.copy_from_slice(&[
+                        (40 + 60 * x / w) as u8,
+                        60,
+                        (70 + 50 * y / h) as u8,
+                        255,
+                    ]);
+                }
+            }
+        }
+    }
+    let footprint = Footprint {
+        offset: 0,
+        row_pitch: width * 4,
+        width,
+        height,
+        depth: 1,
+    };
+    let whole = (0, 0, vk::ImageAspectFlags::COLOR);
+    let mut list = List::new(device, QueueKind::Graphics)?;
+    let done = Fence::new(device, 0)?;
+    let mut pictures = Vec::new();
+    let image = |before, after| Barrier::Image {
+        image: &target,
+        before,
+        after,
+        mips: None,
+        layers: None,
+    };
+    for &(menu, time, keep) in steps {
+        ui.frame_keyed(menu, keys, panel, width, height, 0.0, time);
+        if !keep {
+            continue;
+        }
+        list.begin()?;
+        list.barrier(&[image(State::Undefined, State::CopyDest)]);
+        list.copy_buffer_to_image(&target, whole, vk::Offset3D::default(), &upload, footprint)?;
+        list.barrier(&[image(State::CopyDest, State::RenderTarget)]);
+        ui.record(&mut renderer, &mut list, &view)?;
+        list.barrier(&[image(State::RenderTarget, State::CopySource)]);
+        list.copy_image_to_buffer(
+            &readback,
+            footprint,
+            &target,
+            whole,
+            vk::Offset3D::default(),
+        )?;
+        list.end()?;
+        let value = pictures.len() as u64 + 1;
+        device
+            .queue(QueueKind::Graphics)
+            .submit(device, &[list.raw], &[], &[(&done, value)])?;
+        done.wait(value, Some(Duration::from_secs(30)))?;
+        // SAFETY: the copy has finished and nothing else maps the buffer.
+        pictures.push(unsafe { readback.mapped() }.ok_or_else(unmapped)?[..size].to_vec());
+    }
+    Ok(pictures)
 }

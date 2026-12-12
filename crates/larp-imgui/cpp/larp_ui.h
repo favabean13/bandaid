@@ -104,26 +104,22 @@ enum {
 
 typedef struct LarpUi LarpUi;
 
-// The drawing for one device: `device` an ID3D12Device* (NULL: for Vulkan, below), `inter` the Inter variable font's bytes (kept alive by
-// the caller for the drawing's life). NULL if it cannot be made.
-LarpUi* larp_ui_new(void* device, int32_t frames_in_flight, const uint8_t* inter, size_t inter_len);
+// A drawing: `inter` the Inter variable font's bytes (kept alive by the caller for the drawing's life). NULL if it
+// cannot be made.
+LarpUi* larp_ui_new(const uint8_t* inter, size_t inter_len);
 void larp_ui_free(LarpUi* ui);
-// The next frame of `width` x `height` pixels at `now` seconds, for a target of DXGI format `format`: `menu` NULL
+// The next frame of `width` x `height` pixels at `now` seconds: `menu` NULL
 // while the menu is closed, `panel` NULL with no panel shown; the menu at `scale` (the screen's: its DPI over 96 times
 // how much the frame is stretched into the window), or 0 for whole steps of the frame's height. 1 if there is
 // something to draw (the menu, or its fade as it closes, or the panel). `keys` NULL: the game's keys.
 int32_t larp_ui_frame(LarpUi* ui, const LarpMenu* menu, const LarpPanel* panel, float width, float height, float scale,
-                      double now, uint32_t format, const LarpKeys* keys);
+                      double now, const LarpKeys* keys);
 // What lies at (x, y) in the menu drawn last: LARP_HIT_*, with its index.
 int32_t larp_ui_hit(float x, float y, int32_t* index);
-// Records the frame's drawing into `list` (an ID3D12GraphicsCommandList*), over `target` (an ID3D12Resource* in
-// the render target state, of the frame's format). 1 when recorded.
-int32_t larp_ui_record(LarpUi* ui, void* list, void* target);
 
-// ---- Vulkan: the frame handed to larp-vk's renderer (draw_data.cpp) in place of ImGui's DX12 backend ----------
-// A drawing made with `device` NULL draws for Vulkan: larp_ui_frame builds the frame as for D3D12 (its `format`
-// unused), then larp_ui_activate makes its context current and the calls below hand over what ImGui asks of its
-// renderer: textures to make, update and destroy, and the frame's draw lists.
+// ---- the frame handed to larp-vk's renderer (draw_data.cpp) ---------------------------------------------------
+// larp_ui_frame builds the frame, then larp_ui_activate makes its context current and the calls below hand over
+// what ImGui asks of its renderer: textures to make, update and destroy, and the frame's draw lists.
 
 typedef struct LarpDrawVertex {
     float pos[2];
@@ -177,12 +173,6 @@ int32_t larp_ui_draw_frame(LarpDrawFrame* frame);
 void larp_ui_draw_lists(LarpDrawList* lists, LarpDrawCommand* commands);
 // For draw_data.cpp's backend: the renderer's flags on the current context.
 void larp_ui_vulkan_backend(void);
-
-// Previews (tests): pictures of the menu drawn on a device of their own over `background` (RGBA, or NULL), each
-// `menu[i]` at `times[i]` seconds, the ones with `keep[i]` read into `out` (RGBA, one picture after another).
-int32_t larp_ui_preview(const LarpMenu* const* menus, const LarpPanel* const* panels, const double* times, const uint8_t* keep, int32_t count,
-                        uint32_t width, uint32_t height, const uint8_t* background, const uint8_t* inter,
-                        size_t inter_len, uint8_t* out, const LarpKeys* keys);
 
 #ifdef __cplusplus
 }

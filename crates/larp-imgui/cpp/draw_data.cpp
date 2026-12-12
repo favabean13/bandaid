@@ -1,6 +1,6 @@
-// The frame ImGui built, handed to larp-vk's renderer (larp_vk::Ui) in place of ImGui's DX12 backend: the textures
+// The frame ImGui built, handed to larp-vk's renderer (larp_vk::Ui): the textures
 // ImGui asks its renderer to make, update and destroy (ImGuiBackendFlags_RendererHasTextures), and its draw lists.
-// ImGui alone: no Windows or D3D12 headers.
+// ImGui alone: no Windows headers.
 #include <string.h>
 
 #include "imgui.h"

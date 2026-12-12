@@ -97,7 +97,9 @@ dependencies = [
 name = "bandaid-launcher"
 version = "0.1.0"
 dependencies = [
+ "larp-d3d",
  "larp-imgui",
+ "larp-vk",
  "windows",
 ]
 

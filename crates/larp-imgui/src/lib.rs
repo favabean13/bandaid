@@ -1,24 +1,21 @@
 //! The layer's Dear ImGui drawing: the settings menu over the frame (`cpp/menu.cpp`), with slanted tabs between the
-//! shoulder buttons' caps, its rows' light, switches and value pickers, all animated. Dear ImGui (ocornut, MIT) and
-//! its DX12 renderer are built from `third-party/imgui-1.93.1`; text is drawn with DirectWrite from Inter (Rasmus
-//! Andersson, SIL OFL 1.1, `third-party/inter-4.1`, built in) and Windows' Bahnschrift.
+//! shoulder buttons' caps, its rows' light, switches and value pickers, all animated. Dear ImGui (ocornut, MIT) is
+//! built from `third-party/imgui-1.93.1`; text is drawn with DirectWrite from Inter (Rasmus Andersson, SIL OFL 1.1,
+//! `third-party/inter-4.1`, built in) and Windows' Bahnschrift.
 //!
-//! [`Ui`] draws on the layer's device into the present's command list; [`preview`] draws pictures on a device of
-//! its own, for the tests and for looking at the menu without the title. With the feature `vulkan`, a drawing made
-//! by `Ui::new_vulkan` is drawn by `larp_vk::Ui` instead of ImGui's DX12 renderer (`Ui::record_vulkan`,
-//! `cpp/draw_data.cpp`).
+//! [`Ui`] builds the frames; `larp_vk::Ui` draws them into a list ([`Ui::record`], `cpp/draw_data.cpp`).
+//! [`preview`] draws pictures on a device of its own, for the tests and for looking at the menu without the title.
 
-use std::ffi::{CString, c_char, c_void};
+use std::ffi::{CString, c_char};
 use std::ptr::NonNull;
 
 /// Inter's variable font (every weight).
 static INTER: &[u8] = include_bytes!("../../../third-party/inter-4.1/InterVariable.ttf");
 
-#[cfg(feature = "vulkan")]
 mod vulkan;
 
 mod ffi {
-    use std::ffi::{c_char, c_void};
+    use std::ffi::c_char;
 
     #[repr(C)]
     pub struct Row {
@@ -92,7 +89,7 @@ mod ffi {
     }
 
     unsafe extern "C" {
-        pub fn larp_ui_new(device: *mut c_void, frames: i32, inter: *const u8, inter_len: usize) -> *mut LarpUi;
+        pub fn larp_ui_new(inter: *const u8, inter_len: usize) -> *mut LarpUi;
         pub fn larp_ui_free(ui: *mut LarpUi);
         pub fn larp_ui_frame(
             ui: *mut LarpUi,
@@ -102,25 +99,9 @@ mod ffi {
             height: f32,
             scale: f32,
             now: f64,
-            format: u32,
             keys: *const Keys,
         ) -> i32;
         pub fn larp_ui_hit(x: f32, y: f32, index: *mut i32) -> i32;
-        pub fn larp_ui_record(ui: *mut LarpUi, list: *mut c_void, target: *mut c_void) -> i32;
-        pub fn larp_ui_preview(
-            menus: *const *const Menu,
-            panels: *const *const Panel,
-            times: *const f64,
-            keep: *const u8,
-            count: i32,
-            width: u32,
-            height: u32,
-            background: *const u8,
-            inter: *const u8,
-            inter_len: usize,
-            out: *mut u8,
-            keys: *const Keys,
-        ) -> i32;
     }
 }
 
@@ -274,7 +255,11 @@ impl PanelFfi {
             texts: texts.as_ptr(),
             text_count: texts.len() as i32,
         };
-        Box::new(Self { _strings: strings, _texts: texts, panel })
+        Box::new(Self {
+            _strings: strings,
+            _texts: texts,
+            panel,
+        })
     }
 }
 
@@ -326,7 +311,13 @@ impl Ffi {
                 if r.default {
                     flags |= 64;
                 }
-                ffi::Row { label: keep(&r.label), value: keep(&r.value), index: r.index as i32, count: r.count as i32, flags }
+                ffi::Row {
+                    label: keep(&r.label),
+                    value: keep(&r.value),
+                    index: r.index as i32,
+                    count: r.count as i32,
+                    flags,
+                }
             })
             .collect();
         let menu = ffi::Menu {
@@ -349,7 +340,12 @@ impl Ffi {
             note: keep(&v.note),
             editing: i32::from(v.editing),
         };
-        Box::new(Self { _strings: strings, _tabs: tabs, _rows: rows, menu })
+        Box::new(Self {
+            _strings: strings,
+            _tabs: tabs,
+            _rows: rows,
+            menu,
+        })
     }
 }
 
@@ -387,8 +383,12 @@ impl KeysFfi {
             strings.push(cs);
             p
         };
-        let (corner_key, corner_text) =
-            v.corner.as_ref().map_or((std::ptr::null(), std::ptr::null()), |(k, t)| (keep(k), keep(t)));
+        let (corner_key, corner_text) = v
+            .corner
+            .as_ref()
+            .map_or((std::ptr::null(), std::ptr::null()), |(k, t)| {
+                (keep(k), keep(t))
+            });
         let hints: Vec<ffi::Hint> = v
             .hints
             .iter()
@@ -397,18 +397,30 @@ impl KeysFfi {
                 for (slot, k) in keys.iter_mut().zip(&h.keys) {
                     *slot = keep(k);
                 }
-                ffi::Hint { keys, key_count: h.keys.len().min(3) as i32, text: keep(&h.text) }
+                ffi::Hint {
+                    keys,
+                    key_count: h.keys.len().min(3) as i32,
+                    text: keep(&h.text),
+                }
             })
             .collect();
         let keys = ffi::Keys {
             corner_key,
             corner_text,
-            hints: if hints.is_empty() { std::ptr::null() } else { hints.as_ptr() },
+            hints: if hints.is_empty() {
+                std::ptr::null()
+            } else {
+                hints.as_ptr()
+            },
             hint_count: hints.len() as i32,
             about_lines: v.about_lines as i32,
             fill: i32::from(v.fill),
         };
-        Box::new(Self { _strings: strings, _hints: hints, keys })
+        Box::new(Self {
+            _strings: strings,
+            _hints: hints,
+            keys,
+        })
     }
 }
 
@@ -457,18 +469,15 @@ pub struct Ui(NonNull<ffi::LarpUi>);
 unsafe impl Send for Ui {}
 
 impl Ui {
-    /// The drawing for `device` (an `ID3D12Device*`) with `frames` frames in flight at most.
-    ///
-    /// # Safety
-    /// `device` is a live `ID3D12Device`; it outlives the drawing.
-    pub unsafe fn new(device: *mut c_void, frames: u32) -> Option<Self> {
-        let ui = unsafe { ffi::larp_ui_new(device, frames as i32, INTER.as_ptr(), INTER.len()) };
+    /// A drawing; `None` without its fonts.
+    pub fn new() -> Option<Self> {
+        // SAFETY: the font's bytes are static.
+        let ui = unsafe { ffi::larp_ui_new(INTER.as_ptr(), INTER.len()) };
         NonNull::new(ui).map(Self)
     }
 
-    /// Builds the next frame, `width` x `height` pixels of DXGI format `format`, at `now` seconds (any steady
-    /// clock): `menu` `None` while the menu is closed. True if there is something to record (the menu, or its
-    /// fade as it closes).
+    /// Builds the next frame, `width` x `height` pixels, at `now` seconds (any steady clock): `menu` `None` while
+    /// the menu is closed. True if there is something to record (the menu, or its fade as it closes).
     pub fn frame(
         &mut self,
         menu: Option<&MenuView>,
@@ -477,9 +486,8 @@ impl Ui {
         height: u32,
         scale: f32,
         now: f64,
-        format: u32,
     ) -> bool {
-        self.frame_keyed(menu, None, panel, width, height, scale, now, format)
+        self.frame_keyed(menu, None, panel, width, height, scale, now)
     }
 
     /// [`Ui::frame`] with `keys` in place of the game's (`None`: the game's).
@@ -493,25 +501,31 @@ impl Ui {
         height: u32,
         scale: f32,
         now: f64,
-        format: u32,
     ) -> bool {
         let f = menu.map(Ffi::new);
-        let p = f.as_ref().map_or(std::ptr::null(), |f| &f.menu as *const ffi::Menu);
+        let p = f
+            .as_ref()
+            .map_or(std::ptr::null(), |f| &f.menu as *const ffi::Menu);
         let g = panel.map(PanelFfi::new);
-        let q = g.as_ref().map_or(std::ptr::null(), |g| &g.panel as *const ffi::Panel);
+        let q = g
+            .as_ref()
+            .map_or(std::ptr::null(), |g| &g.panel as *const ffi::Panel);
         let h = keys.map(KeysFfi::new);
-        let k = h.as_ref().map_or(std::ptr::null(), |h| &h.keys as *const ffi::Keys);
-        unsafe { ffi::larp_ui_frame(self.0.as_ptr(), p, q, width as f32, height as f32, scale, now, format, k) != 0 }
-    }
-
-    /// Records the frame built last into `list` (an `ID3D12GraphicsCommandList*`) over `target` (an
-    /// `ID3D12Resource*` in the render-target state, of the frame's format). Sets the list's render target and
-    /// descriptor heaps.
-    ///
-    /// # Safety
-    /// `list` is open for recording and `target` a live texture of the frame's size and format.
-    pub unsafe fn record(&mut self, list: *mut c_void, target: *mut c_void) -> bool {
-        unsafe { ffi::larp_ui_record(self.0.as_ptr(), list, target) != 0 }
+        let k = h
+            .as_ref()
+            .map_or(std::ptr::null(), |h| &h.keys as *const ffi::Keys);
+        unsafe {
+            ffi::larp_ui_frame(
+                self.0.as_ptr(),
+                p,
+                q,
+                width as f32,
+                height as f32,
+                scale,
+                now,
+                k,
+            ) != 0
+        }
     }
 }
 
@@ -521,67 +535,21 @@ impl Drop for Ui {
     }
 }
 
-/// Pictures of the menu (and `panel` at every step) on a device of its own (RGBA, `width` x `height` each): `steps` the menus (`None`:
-/// closed) at their times in seconds, the steps marked kept read back, in order. Over `background` (RGBA), else a
-/// plain gradient.
-pub fn preview(
-    steps: &[(Option<&MenuView>, f64, bool)],
-    panel: Option<&PanelView>,
-    width: u32,
-    height: u32,
-    background: Option<&[u8]>,
-) -> Vec<Vec<u8>> {
-    preview_keyed(steps, None, panel, width, height, background)
-}
-
-/// [`preview`] with `keys` in place of the game's.
-pub fn preview_keyed(
-    steps: &[(Option<&MenuView>, f64, bool)],
-    keys: Option<&Keys>,
-    panel: Option<&PanelView>,
-    width: u32,
-    height: u32,
-    background: Option<&[u8]>,
-) -> Vec<Vec<u8>> {
-    let keys = keys.map(KeysFfi::new);
-    let k = keys.as_ref().map_or(std::ptr::null(), |h| &h.keys as *const ffi::Keys);
-    let panel = panel.map(PanelFfi::new);
-    let panels: Vec<*const ffi::Panel> =
-        steps.iter().map(|_| panel.as_ref().map_or(std::ptr::null(), |p| &p.panel as *const ffi::Panel)).collect();
-    let ffis: Vec<Option<Box<Ffi>>> = steps.iter().map(|s| s.0.map(Ffi::new)).collect();
-    let menus: Vec<*const ffi::Menu> =
-        ffis.iter().map(|f| f.as_ref().map_or(std::ptr::null(), |f| &f.menu as *const ffi::Menu)).collect();
-    let times: Vec<f64> = steps.iter().map(|s| s.1).collect();
-    let keep: Vec<u8> = steps.iter().map(|s| u8::from(s.2)).collect();
-    let kept = keep.iter().filter(|&&k| k != 0).count();
-    let size = width as usize * height as usize * 4;
-    let mut out = vec![0u8; size * kept];
-    let back = background.filter(|b| b.len() == size).map_or(std::ptr::null(), <[u8]>::as_ptr);
-    let n = unsafe {
-        ffi::larp_ui_preview(
-            menus.as_ptr(),
-            panels.as_ptr(),
-            times.as_ptr(),
-            keep.as_ptr(),
-            steps.len() as i32,
-            width,
-            height,
-            back,
-            INTER.as_ptr(),
-            INTER.len(),
-            out.as_mut_ptr(),
-            k,
-        )
-    };
-    out.chunks(size).take(n.max(0) as usize).map(<[u8]>::to_vec).collect()
-}
+pub use vulkan::{preview, preview_keyed};
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn row(label: &str, value: &str, index: u32, count: u32) -> MenuRow {
-        MenuRow { label: label.into(), value: value.into(), index, count, default: index == 1, ..MenuRow::default() }
+        MenuRow {
+            label: label.into(),
+            value: value.into(),
+            index,
+            count,
+            default: index == 1,
+            ..MenuRow::default()
+        }
     }
 
     fn sample(page: usize, cursor: usize, editing: bool) -> MenuView {
@@ -595,8 +563,23 @@ mod tests {
             row("Frame generator", "Default", 1, 3),
             row("Reflex", "On", 3, 4),
             row("Texture detail", "Full", 2, 4),
-            MenuRow { label: "First person".into(), value: "Off".into(), index: 2, count: 3, kind: Kind::Switch(false), ..MenuRow::default() },
-            MenuRow { label: "Motion blur".into(), value: "On".into(), index: 3, count: 3, kind: Kind::Switch(true), later: true, ..MenuRow::default() },
+            MenuRow {
+                label: "First person".into(),
+                value: "Off".into(),
+                index: 2,
+                count: 3,
+                kind: Kind::Switch(false),
+                ..MenuRow::default()
+            },
+            MenuRow {
+                label: "Motion blur".into(),
+                value: "On".into(),
+                index: 3,
+                count: 3,
+                kind: Kind::Switch(true),
+                later: true,
+                ..MenuRow::default()
+            },
             row("Gamma", "Default", 1, 8),
         ];
         rows[3].later = true;
@@ -644,10 +627,15 @@ mod tests {
     /// is drawn under it): settled, mid-way through opening, a tab change, a cursor move and a value being chosen.
     #[test]
     fn menu_preview() {
-        let Some(dir) = std::env::var_os("LARP_IMGUI_PREVIEW").map(std::path::PathBuf::from) else { return };
+        let Some(dir) = std::env::var_os("LARP_IMGUI_PREVIEW").map(std::path::PathBuf::from) else {
+            return;
+        };
         let (w, h) = std::env::var("LARP_IMGUI_SIZE")
             .ok()
-            .and_then(|s| s.split_once('x').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?))))
+            .and_then(|s| {
+                s.split_once('x')
+                    .and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)))
+            })
             .unwrap_or((2560u32, 1440u32));
         let background = std::fs::read(dir.join("background.rgba")).ok();
         let a = sample(0, 2, false);
@@ -666,14 +654,25 @@ mod tests {
         let fps = 60.0;
         let mut steps: Vec<(Option<&MenuView>, f64, bool)> = Vec::new();
         let mut t = 0.0;
-        let mut run = |steps: &mut Vec<(Option<&MenuView>, f64, bool)>, m: Option<&'static MenuView>, frames: u32, keep_at: &[u32]| {
+        let mut run = |steps: &mut Vec<(Option<&MenuView>, f64, bool)>,
+                       m: Option<&'static MenuView>,
+                       frames: u32,
+                       keep_at: &[u32]| {
             for i in 0..frames {
                 t += 1.0 / fps;
                 steps.push((m, t, keep_at.contains(&i)));
             }
         };
         let leak = |m: MenuView| -> &'static MenuView { Box::leak(Box::new(m)) };
-        let (a, b, c, d, e, f, g) = (leak(a), leak(b), leak(c), leak(d), leak(e), leak(f), leak(g));
+        let (a, b, c, d, e, f, g) = (
+            leak(a),
+            leak(b),
+            leak(c),
+            leak(d),
+            leak(e),
+            leak(f),
+            leak(g),
+        );
         run(&mut steps, Some(a), 40, &[4, 39]); // opening, settled
         run(&mut steps, Some(b), 30, &[3, 29]); // the tab light on its way, settled on the second page
         run(&mut steps, Some(a), 30, &[]);
@@ -683,9 +682,27 @@ mod tests {
         run(&mut steps, Some(f), 20, &[]);
         run(&mut steps, Some(g), 20, &[3, 19]); // a switch turned on
         run(&mut steps, None, 20, &[3]); // closing
-        let names = ["01-opening", "02-open", "03-tab-moving", "04-page-2", "05-row-moving", "06-row", "07-editing", "08-value-sliding", "09-value-set", "10-knob-moving", "11-switch-on", "12-closing"];
+        let names = [
+            "01-opening",
+            "02-open",
+            "03-tab-moving",
+            "04-page-2",
+            "05-row-moving",
+            "06-row",
+            "07-editing",
+            "08-value-sliding",
+            "09-value-set",
+            "10-knob-moving",
+            "11-switch-on",
+            "12-closing",
+        ];
         let pictures = preview(&steps, None, w, h, background.as_deref());
-        assert_eq!(pictures.len(), names.len(), "the preview drew {} pictures", pictures.len());
+        assert_eq!(
+            pictures.len(),
+            names.len(),
+            "the preview drew {} pictures",
+            pictures.len()
+        );
         std::fs::create_dir_all(&dir).unwrap();
         for (p, name) in pictures.iter().zip(names) {
             bmp(&dir.join(format!("{name}.bmp")), w, h, p);
@@ -695,7 +712,9 @@ mod tests {
     /// `LARP_IMGUI_PREVIEW=<folder>`: `text-<variant>.bmp`, the default (Segoe UI, hinted) and the ways of rasterizing `VARIANTS` names.
     #[test]
     fn text_trials() {
-        let Some(dir) = std::env::var_os("LARP_IMGUI_PREVIEW").map(std::path::PathBuf::from) else { return };
+        let Some(dir) = std::env::var_os("LARP_IMGUI_PREVIEW").map(std::path::PathBuf::from) else {
+            return;
+        };
         const VARIANTS: &[(&str, &[(&str, &str)])] = &[
             ("default", &[]),
             ("natural", &[("LARP_UI_TEXT", "natural")]),
@@ -706,20 +725,74 @@ mod tests {
         let dim = 128 | 138 << 8 | 152 << 16 | 0xFF << 24;
         let white = 238 | 241 << 8 | 246 << 16 | 0xFF << 24;
         let mut texts = vec![
-            PanelText { text: "58".into(), x: 12.0, baseline: 40.0, cap: 20.0, rgba: white, font: Font::Head, align: Align::Left },
-            PanelText { text: "fps".into(), x: 5.0, baseline: 40.0, cap: 10.0, rgba: dim, font: Font::Bold, align: Align::After },
-            PanelText { text: "17.2 ms".into(), x: 288.0, baseline: 40.0, cap: 10.0, rgba: blue, font: Font::Bold, align: Align::Right },
+            PanelText {
+                text: "58".into(),
+                x: 12.0,
+                baseline: 40.0,
+                cap: 20.0,
+                rgba: white,
+                font: Font::Head,
+                align: Align::Left,
+            },
+            PanelText {
+                text: "fps".into(),
+                x: 5.0,
+                baseline: 40.0,
+                cap: 10.0,
+                rgba: dim,
+                font: Font::Bold,
+                align: Align::After,
+            },
+            PanelText {
+                text: "17.2 ms".into(),
+                x: 288.0,
+                baseline: 40.0,
+                cap: 10.0,
+                rgba: blue,
+                font: Font::Bold,
+                align: Align::Right,
+            },
         ];
-        for (i, (label, value)) in
-            [("1% low", "44 fps   22.7 ms"), ("0.1% low", "31 fps   32.3 ms"), ("GPU", "71%  3 MB/frame  0.6 ms"), ("CPU", "16.1 ms"), ("GPU idle", "15.6 ms"), ("VRAM", "7.1 / 9.0 / 9.4 GB"), ("pipelines", "14858")]
-                .iter()
-                .enumerate()
+        for (i, (label, value)) in [
+            ("1% low", "44 fps   22.7 ms"),
+            ("0.1% low", "31 fps   32.3 ms"),
+            ("GPU", "71%  3 MB/frame  0.6 ms"),
+            ("CPU", "16.1 ms"),
+            ("GPU idle", "15.6 ms"),
+            ("VRAM", "7.1 / 9.0 / 9.4 GB"),
+            ("pipelines", "14858"),
+        ]
+        .iter()
+        .enumerate()
         {
             let base = 64.0 + i as f32 * 17.0;
-            texts.push(PanelText { text: (*label).into(), x: 12.0, baseline: base, cap: 10.0, rgba: dim, font: Font::Bold, align: Align::Left });
-            texts.push(PanelText { text: (*value).into(), x: 288.0, baseline: base, cap: 10.0, rgba: blue, font: Font::Bold, align: Align::Right });
+            texts.push(PanelText {
+                text: (*label).into(),
+                x: 12.0,
+                baseline: base,
+                cap: 10.0,
+                rgba: dim,
+                font: Font::Bold,
+                align: Align::Left,
+            });
+            texts.push(PanelText {
+                text: (*value).into(),
+                x: 288.0,
+                baseline: base,
+                cap: 10.0,
+                rgba: blue,
+                font: Font::Bold,
+                align: Align::Right,
+            });
         }
-        let view = PanelView { x0: 0.0, y0: 0.0, x1: 300.0, y1: 200.0, rects: Vec::new(), texts };
+        let view = PanelView {
+            x0: 0.0,
+            y0: 0.0,
+            x1: 300.0,
+            y1: 200.0,
+            rects: Vec::new(),
+            texts,
+        };
         std::fs::create_dir_all(&dir).unwrap();
         for (name, vars) in VARIANTS {
             for key in ["LARP_UI_TEXT", "LARP_UI_TEXT_CONTRAST"] {

@@ -91,7 +91,7 @@ pub(crate) fn record(
     let mut ui = UI.lock().unwrap_or_else(|e| e.into_inner());
     if ui.is_none() {
         let renderer = larp_vk::Ui::new(device.vk(), FRAMES).inspect_err(|e| tracing::warn!(error = %e, "overlay: no ImGui renderer"));
-        *ui = larp_imgui::Ui::new_vulkan(FRAMES).zip(renderer.ok());
+        *ui = larp_imgui::Ui::new().zip(renderer.ok());
         if ui.is_none() {
             tracing::warn!("overlay: the ImGui menu could not start; the text menu is shown");
             FAILED.store(true, Ordering::Relaxed);
@@ -102,7 +102,7 @@ pub(crate) fn record(
     let Some((ui, renderer)) = ui.as_mut() else { return };
     let menu = MENU.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let corner = if takes_corner(format) { corner(width, height) } else { None };
-    if !ui.frame(menu.as_ref(), corner.as_ref(), width, height, super::copy::menu_scale(height), now, format.0 as u32) {
+    if !ui.frame(menu.as_ref(), corner.as_ref(), width, height, super::copy::menu_scale(height), now) {
         // Faded out: nothing to draw until the next show (not one made since the menu was read).
         let waiting = MENU.lock().unwrap_or_else(|e| e.into_inner());
         if waiting.is_none() {
@@ -118,7 +118,7 @@ pub(crate) fn record(
     let drawn = back.vk_texture().map(|texture| {
         let view = larp_vk::ImageView::whole(texture, 0, larp_vk::ViewUse::Target)?;
         list.with_vk(|l| {
-            let drawn = ui.record_vulkan(renderer, l, &view);
+            let drawn = ui.record(renderer, l, &view);
             l.keep_view(view);
             drawn
         })
