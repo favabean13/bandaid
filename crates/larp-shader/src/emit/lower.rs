@@ -15500,6 +15500,37 @@ mod int_image_load_tests {
             m[1] |= 2 << 29;
             bodies.push((format!("vop3 {op:#x} abs neg clamp"), m.to_vec()));
         }
+        // DPP16, DPP8 and SDWA forms of a move, a float add, an integer add and a conversion,
+        // source v5
+        let ops: [(&str, fn(u16) -> u32); 4] = [
+            ("v_mov_b32", |src| vop1(0x001, 0, src)),
+            ("v_cvt_f32_u32", |src| vop1(0x006, 0, src)),
+            ("v_add_f32", |src| vop2(0x03, 0, 3, src)),
+            ("v_add_nc_u32", |src| vop2(0x25, 0, 3, src)),
+        ];
+        for (op, inst) in ops {
+            // quad_perm (identity, broadcast, reverse, swap pairs), row_shl, row_shr and row_ror
+            // by 1 and 15, row_mirror, row_half_mirror, row_share and row_xmask of 0 and 15
+            let dpp_ctrls = [0xE4, 0x00, 0x1B, 0xB1, 0x101, 0x10F, 0x111, 0x11F, 0x121, 0x12F]
+                .into_iter()
+                .chain([0x140, 0x141, 0x150, 0x15F, 0x160, 0x16F]);
+            for ctrl in dpp_ctrls {
+                for (row_mask, bound) in [(0xF, 0), (0xF, 1), (0x5, 0)] {
+                    let dpp = 5 | ctrl << 8 | bound << 19 | 0xF << 24 | row_mask << 28;
+                    bodies.push((format!("{op} dpp {ctrl:#x} row {row_mask:#x} bc {bound}"), vec![inst(0xFA), dpp]));
+                }
+            }
+            for sel in [0u32, 0o76543210, 0o01234567, 0o77777777, 0o10325476] {
+                bodies.push((format!("{op} dpp8 {sel:#o}"), vec![inst(0xE9), 5 | sel << 8]));
+            }
+            for (dst_sel, dst_unused, src0_sel, sext) in
+                [(6, 0, 0, 0), (0, 1, 1, 1), (4, 2, 5, 0), (5, 0, 4, 1), (1, 0, 2, 0)]
+            {
+                let sdwa = 5 | dst_sel << 8 | dst_unused << 11 | src0_sel << 16 | sext << 19 | 6 << 24;
+                let name = format!("{op} sdwa dst {dst_sel} {dst_unused} src {src0_sel} sext {sext}");
+                bodies.push((name, vec![inst(0xF9), sdwa]));
+            }
+        }
         // VOPC into VCC, then v_cndmask_b32 v0, v3, v5, vcc
         for op in 0..0x100u32 {
             let vopc = 0x7C00_0000 | op << 17 | 3 << 9 | (256 + 5);
