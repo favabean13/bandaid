@@ -58,6 +58,16 @@ const fn image_sample_2d(op: u32, vdata: u8, vaddr: u8) -> [u32; 2] {
     ]
 }
 
+/// A 2D `image_atomic*` returning the texel before (glc) into `vdata`, which holds the operand;
+/// the texel's coordinates from `vaddr` on, the image at s[16:23].
+const fn image_atomic_2d(op: u32, vdata: u8, vaddr: u8) -> [u32; 2] {
+    [
+        0x3C << 26 | op << 18 | 1 << 13 | 1 << 12 | 1 << 8 | 1 << 3,
+        4 << 16 | (vdata as u32) << 8 | vaddr as u32,
+    ]
+}
+
+const IMAGE_ATOMIC_ADD: u32 = 0x11;
 const IMAGE_SAMPLE_L_O: u32 = 0x34;
 const IMAGE_SAMPLE_LZ_O: u32 = 0x37;
 const V_MOV_B32: u16 = 0x001;
@@ -229,9 +239,9 @@ fn a_translated_compute_program_adds_and_stores() {
     common::no_validation_errors(&d);
 }
 
-/// One thread sampling: root constants in s0 and s1, the sampler table in s2, the UAV table in
-/// s4, the SRV table in s6.
-fn sampling_program(body: &[u32]) -> NativeProgram {
+/// One thread: root constants in s0 and s1, the UAV table in s4, a table of an image `view`
+/// (SRV or UAV) in s6, and with an SRV the sampler table in s2.
+fn image_program(view: ResourceType, body: &[u32]) -> NativeProgram {
     let mut words = vec![s_mov_b32(3, 0x80), s_mov_b32(5, 0x80), s_mov_b32(7, 0x80)];
     words.extend_from_slice(&s_load_dwordx4(8, 4));
     words.extend_from_slice(&s_load_dwordx8(16, 6));
@@ -273,11 +283,12 @@ fn sampling_program(body: &[u32]) -> NativeProgram {
             table(6, 2),
             table(2, 3),
         ],
-        used: vec![
+        used: [
             used(ResourceType::Uav, 4, 4, 1),
-            used(ResourceType::Srv, 8, 6, 2),
+            used(view, 8, 6, 2),
             used(ResourceType::Sampler, 4, 2, 3),
-        ],
+        ][..if view == ResourceType::Srv { 3 } else { 2 }]
+            .to_vec(),
         io: StageIo::Cs(ComputeIo {
             rsrc2: 7 << 1,
             threads: [1, 1, 1],
@@ -309,7 +320,8 @@ fn translated_samples_take_offsets_known_at_run_time() {
         body.extend_from_slice(&buffer_store_dword(v, 8, 4 * k as u16));
     }
     let shader =
-        larp_shader::emit::translate_native_spirv(&sampling_program(&body)).expect("translates");
+        larp_shader::emit::translate_native_spirv(&image_program(ResourceType::Srv, &body))
+            .expect("translates");
     let Some(d) = common::device() else { return };
 
     // an 8x1 R32_FLOAT texture of two levels: 10, 20 .. 80, then 100 .. 400
@@ -334,19 +346,79 @@ fn translated_samples_take_offsets_known_at_run_time() {
     let level1: Vec<u32> = (1..=4).map(|n| (100.0 * n as f32).to_bits()).collect();
     let texels = upload(&d, &[level0, vec![0; 120], level1].concat(), 1024);
     let srv = ImageView::whole(&texture, 0, ViewUse::Sampled).unwrap();
-    let sampler = d
-        .sampler(&SamplerDesc {
-            filter: 0,
-            ..Default::default()
-        })
-        .unwrap();
+    let sampler = SamplerDesc {
+        filter: 0,
+        ..Default::default()
+    };
+    // u at the first texel's center, the offset 2
+    let constants = [0.0625f32.to_bits(), 2];
+    let out = run_image_program(
+        &d,
+        &shader,
+        View::Sampled(srv.raw),
+        Some(&sampler),
+        constants,
+        |list| {
+            list.barrier(&[Barrier::Image {
+                image: &texture,
+                before: State::Undefined,
+                after: State::CopyDest,
+                mips: None,
+                layers: None,
+            }]);
+            for (mip, offset, width) in [(0, 0, 8), (1, 512, 4)] {
+                let footprint = Footprint {
+                    offset,
+                    row_pitch: 256,
+                    width,
+                    height: 1,
+                    depth: 1,
+                };
+                let at = vk::Offset3D::default();
+                list.copy_buffer_to_image(
+                    &texture,
+                    (mip, 0, vk::ImageAspectFlags::COLOR),
+                    at,
+                    &texels,
+                    footprint,
+                )
+                .unwrap();
+            }
+            list.barrier(&[Barrier::Image {
+                image: &texture,
+                before: State::CopyDest,
+                after: State::ShaderResource,
+                mips: None,
+                layers: None,
+            }]);
+        },
+    );
+    let got: Vec<f32> = out[..3].iter().map(|&w| f32::from_bits(w)).collect();
+    assert_eq!(
+        got,
+        [30.0, 300.0, 30.0],
+        "level 0 and 1 two texels on, and the constant offset"
+    );
+    common::no_validation_errors(&d);
+}
 
-    let heaps = DescriptorHeaps::new(&d, 4096, 16).unwrap();
-    let out = Buffer::committed(&d, HeapKind::Readback, 256).unwrap();
+/// Runs `shader` (of [`image_program`]) once: `prepare` records what comes first, the image
+/// table holds `view` and the sampler table the sampler of `sampler`, the root constants are
+/// `constants`. The words the program wrote.
+fn run_image_program(
+    d: &Arc<larp_vk::Device>,
+    shader: &larp_shader::emit::HostShader,
+    view: View,
+    sampler: Option<&SamplerDesc>,
+    constants: [u32; 2],
+    prepare: impl FnOnce(&mut List),
+) -> Vec<u32> {
+    let heaps = DescriptorHeaps::new(d, 4096, 16).unwrap();
+    let out = Buffer::committed(d, HeapKind::Readback, 256).unwrap();
     // SAFETY: the buffer is new; no queue has it yet.
     unsafe { out.mapped() }.unwrap().fill(0xEE);
     const OUT_SLOT: u32 = 7;
-    const TEXTURE_SLOT: u32 = 9;
+    const IMAGE_SLOT: u32 = 9;
     const SAMPLER_SLOT: u32 = 3;
     heaps.write_view(
         OUT_SLOT,
@@ -356,17 +428,17 @@ fn translated_samples_take_offsets_known_at_run_time() {
             range: 256,
         },
     );
-    heaps.write_view(TEXTURE_SLOT, View::Sampled(srv.raw));
-    heaps.write_sampler(SAMPLER_SLOT, sampler);
-    // the UAV table's list at byte 0, the SRV table's at byte 16
-    let tables = upload(&d, &[OUT_SLOT, 0, 0, 0, TEXTURE_SLOT], 256);
-    let shifts = upload(&d, &[], 4096 * 4);
+    heaps.write_view(IMAGE_SLOT, view);
+    if let Some(desc) = sampler {
+        heaps.write_sampler(SAMPLER_SLOT, d.sampler(desc).unwrap());
+    }
+    // the UAV table's list at byte 0, the image table's at byte 16
+    let tables = upload(d, &[OUT_SLOT, 0, 0, 0, IMAGE_SLOT], 256);
+    let shifts = upload(d, &[], 4096 * 4);
     let mut user = vec![0u32; shader.user_data_dwords() as usize];
     for u in &shader.user_data {
         user[u.index as usize] = match (u.slot, u.dword) {
-            // u at the first texel's center, the offset 2
-            (0, 0) => 0.0625f32.to_bits(),
-            (0, 1) => 2,
+            (0, k @ 0..2) => constants[k as usize],
             (0, _) | (1, _) => 0,
             (2, _) => 16 * 8,
             // a sampler table: its first descriptor's index times 16
@@ -374,7 +446,7 @@ fn translated_samples_take_offsets_known_at_run_time() {
             other => panic!("user data of an unknown parameter {other:?}"),
         };
     }
-    let ring = upload(&d, &user, 4096);
+    let ring = upload(d, &user, 4096);
     let srvs: Vec<_> = shader
         .root_srvs
         .iter()
@@ -391,43 +463,12 @@ fn translated_samples_take_offsets_known_at_run_time() {
         cbvs: shader.root_cbvs.clone(),
         ..Default::default()
     };
-    let root = Arc::new(RootLayout::new(&d, &heaps, shape).unwrap());
-    let pipeline = Pipeline::compute(&d, &root, &shader.spirv, None).unwrap();
+    let root = Arc::new(RootLayout::new(d, &heaps, shape).unwrap());
+    let pipeline = Pipeline::compute(d, &root, &shader.spirv, None).unwrap();
 
-    let mut list = List::new(&d, QueueKind::Graphics).unwrap();
+    let mut list = List::new(d, QueueKind::Graphics).unwrap();
     list.begin().unwrap();
-    list.barrier(&[Barrier::Image {
-        image: &texture,
-        before: State::Undefined,
-        after: State::CopyDest,
-        mips: None,
-        layers: None,
-    }]);
-    for (mip, offset, width) in [(0, 0, 8), (1, 512, 4)] {
-        let footprint = Footprint {
-            offset,
-            row_pitch: 256,
-            width,
-            height: 1,
-            depth: 1,
-        };
-        let at = vk::Offset3D::default();
-        list.copy_buffer_to_image(
-            &texture,
-            (mip, 0, vk::ImageAspectFlags::COLOR),
-            at,
-            &texels,
-            footprint,
-        )
-        .unwrap();
-    }
-    list.barrier(&[Barrier::Image {
-        image: &texture,
-        before: State::CopyDest,
-        after: State::ShaderResource,
-        mips: None,
-        layers: None,
-    }]);
+    prepare(&mut list);
     list.bind(&pipeline, &heaps);
     list.set_root(&ring, 0, &[], &srvs, &[]).unwrap();
     list.dispatch(1, 1, 1);
@@ -437,19 +478,90 @@ fn translated_samples_take_offsets_known_at_run_time() {
         after: State::Common,
     }]);
     list.end().unwrap();
-    let done = Fence::new(&d, 0).unwrap();
+    let done = Fence::new(d, 0).unwrap();
     d.queue(QueueKind::Graphics)
-        .submit(&d, &[list.raw], &[], &[(&done, 1)])
+        .submit(d, &[list.raw], &[], &[(&done, 1)])
         .unwrap();
     assert!(done.wait(1, Some(Duration::from_secs(30))).unwrap());
-    let got: Vec<f32> = words(&out)[..3]
-        .iter()
-        .map(|&w| f32::from_bits(w))
-        .collect();
+    words(&out)
+}
+
+/// Image atomics address an image declared with the format Vulkan wants of them (`R32ui` here):
+/// each returns the texel before it, and the image keeps their sum.
+#[test]
+fn translated_image_atomics_add() {
+    // v1, v2: texel (1, 0); v5 = 5 then 7 added there, the values before back in v5 and v6
+    let mut body = vec![
+        vop1(V_MOV_B32, 1, 128 + 1),
+        vop1(V_MOV_B32, 2, 128),
+        vop1(V_MOV_B32, 5, 0),
+        vop1(V_MOV_B32, 6, 1),
+    ];
+    body.extend_from_slice(&image_atomic_2d(IMAGE_ATOMIC_ADD, 5, 1));
+    body.extend_from_slice(&image_atomic_2d(IMAGE_ATOMIC_ADD, 6, 1));
+    // image_load v7, v[1:2]: the sum
+    body.extend_from_slice(&[0x3C << 26 | 1 << 12 | 1 << 8 | 1 << 3, 4 << 16 | 7 << 8 | 1]);
+    for (k, v) in [5u8, 6, 7].into_iter().enumerate() {
+        body.extend_from_slice(&buffer_store_dword(v, 8, 4 * k as u16));
+    }
+    let shader =
+        larp_shader::emit::translate_native_spirv(&image_program(ResourceType::Uav, &body))
+            .expect("translates");
+    let Some(d) = common::device() else { return };
+    let texture = Image::committed(
+        &d,
+        ImageDesc {
+            dim: vk::ImageType::TYPE_2D,
+            format: vk::Format::R32_UINT,
+            width: 4,
+            height: 1,
+            depth_or_layers: 1,
+            mips: 1,
+            samples: vk::SampleCountFlags::TYPE_1,
+            render_target: false,
+            depth_stencil: false,
+            unordered_access: true,
+            shader_resource: false,
+        },
+    )
+    .unwrap();
+    let uav = ImageView::whole(&texture, 0, ViewUse::Storage).unwrap();
+    let texels = upload(&d, &[100, 200, 300, 400], 256);
+    let out = run_image_program(&d, &shader, View::Storage(uav.raw), None, [5, 7], |list| {
+        list.barrier(&[Barrier::Image {
+            image: &texture,
+            before: State::Undefined,
+            after: State::CopyDest,
+            mips: None,
+            layers: None,
+        }]);
+        let footprint = Footprint {
+            offset: 0,
+            row_pitch: 256,
+            width: 4,
+            height: 1,
+            depth: 1,
+        };
+        list.copy_buffer_to_image(
+            &texture,
+            (0, 0, vk::ImageAspectFlags::COLOR),
+            vk::Offset3D::default(),
+            &texels,
+            footprint,
+        )
+        .unwrap();
+        list.barrier(&[Barrier::Image {
+            image: &texture,
+            before: State::CopyDest,
+            after: State::UnorderedAccess,
+            mips: None,
+            layers: None,
+        }]);
+    });
     assert_eq!(
-        got,
-        [30.0, 300.0, 30.0],
-        "level 0 and 1 two texels on, and the constant offset"
+        out[..3],
+        [200, 205, 212],
+        "the values before each add, then the sum"
     );
     common::no_validation_errors(&d);
 }
