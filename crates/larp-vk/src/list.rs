@@ -1206,6 +1206,12 @@ impl List {
         true
     }
 
+    /// Keeps `view` until the list is reset (its last run has finished): for a view made for
+    /// one recording.
+    pub fn keep_view(&mut self, view: ImageView) {
+        self.temporary_views.push(view);
+    }
+
     /// Lets a vendor's library record into the list (NGX's evaluation, AMD's FidelityFX
     /// dispatches, Streamline's tagged work): `record` gets the command buffer, with no rendering
     /// pass open. What it binds and sets is its own, as on D3D12: afterwards the list has no

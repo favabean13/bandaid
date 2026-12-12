@@ -1,6 +1,6 @@
 //! bandaid's launcher: a window drawn like the in-game settings menu (F10), with the same drawing
 //! (`larp-imgui`: its code, fonts, colours and widgets). Its pages set the game's program (`game-dir.txt`, as
-//! `scripts\configure.ps1` writes it), show the D3D12 runtime (and run `scripts\agility.ps1`), set
+//! `scripts\configure.ps1` writes it), show whether the system has Vulkan, set
 //! `options.ini` (as `scripts\launch.ps1` reads and checks it; only the value lines change), and start the game
 //! as `series-x.cmd` and `series-s.cmd` do: `scripts\launch.ps1` in a console of its own.
 //!
@@ -48,7 +48,6 @@ use windows::core::{HSTRING, w};
 
 /// Messages to the window: the game's launch ended, a script ended (both with the exit code in `wParam`).
 const WM_GAME_ENDED: u32 = WM_APP + 1;
-const WM_SCRIPT_ENDED: u32 = WM_APP + 2;
 
 /// The window's client size at 96 DPI: the menu's panel (1080 wide) at scale 1, edge to edge (`Keys::fill`).
 const BASE_W: f32 = 1080.0;
@@ -133,10 +132,10 @@ struct Paths {
     ini: PathBuf,
     game_file: PathBuf,
     exe: PathBuf,
-    runtime: [PathBuf; 2],
+    /// The Vulkan loader, which the graphics driver installs.
+    runtime: PathBuf,
     log: PathBuf,
     launch: PathBuf,
-    agility: PathBuf,
 }
 
 /// The MFG Unlocker's DLL where bandaid.exe (`exe`) looks for it (`apps/larp/src/mfg.rs` `find`, in its order),
@@ -176,10 +175,11 @@ impl Paths {
             ini: root.join("options.ini"),
             game_file: root.join("game-dir.txt"),
             exe: release.join("bandaid.exe"),
-            runtime: [release.join("D3D12").join("D3D12Core.dll"), release.join("D3D12").join("d3d12SDKLayers.dll")],
+            runtime: PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()))
+                .join("System32")
+                .join("vulkan-1.dll"),
             log: root.join("logs").join("play.log"),
             launch: scripts.join("launch.ps1"),
-            agility: scripts.join("agility.ps1"),
             root,
         }
     }
@@ -264,9 +264,8 @@ struct App {
     folders: [Option<String>; 4],
     /// A line for the help area, and its colour.
     note: Option<(String, Tone)>,
-    /// The game started from here is running; a script (agility.ps1) is running.
+    /// The game started from here is running.
     game_running: bool,
-    script_running: bool,
     quit: bool,
     minimise: bool,
 }
@@ -297,7 +296,6 @@ impl App {
             folders,
             note: None,
             game_running: false,
-            script_running: false,
             quit: false,
             minimise: false,
         };
@@ -319,7 +317,7 @@ impl App {
     }
 
     fn runtime_ready(&self) -> bool {
-        self.paths.runtime.iter().all(|p| p.is_file())
+        self.paths.runtime.is_file()
     }
 
     /// Why the game cannot start as things stand, or the program it starts.
@@ -328,7 +326,7 @@ impl App {
             return Err("bandaid.exe is not built (cargo build --release -p larp)".into());
         }
         if !self.runtime_ready() {
-            return Err("the D3D12 runtime is missing (GAME page)".into());
+            return Err("the system has no Vulkan: install the graphics driver (GAME page)".into());
         }
         let named = read_game(&self.paths.game_file).ok_or("no game chosen (GAME page)")?;
         let program = resolve_game(&named)?;
@@ -503,24 +501,18 @@ impl App {
         }
     }
 
-    fn fetch_runtime(&mut self, owner: HWND) {
-        if self.script_running {
-            return;
-        }
-        let line = format!("{} & pause", sys::powershell(&self.paths.agility, &[]));
-        match sys::start(&line, &self.paths.root, owner, WM_SCRIPT_ENDED) {
-            Ok(()) => {
-                self.script_running = true;
-                self.set_note("agility.ps1 is running in its own window.", Tone::Now);
-            }
-            Err(e) => self.set_note(format!("Could not start agility.ps1: {e}"), Tone::Fixed),
+    fn runtime_note(&mut self) {
+        if self.runtime_ready() {
+            self.set_note("Vulkan is there.", Tone::Now);
+        } else {
+            self.set_note("No vulkan-1.dll in System32: install the graphics card's driver.", Tone::Fixed);
         }
     }
 
     fn activate(&mut self, item: Item, owner: HWND) {
         match item {
             Item::Program => self.browse_program(owner),
-            Item::Runtime => self.fetch_runtime(owner),
+            Item::Runtime => self.runtime_note(),
             Item::FrameRate | Item::Resolution | Item::DisplayMode | Item::Monitor | Item::Priority | Item::DsTriggers | Item::DsLightbar | Item::StreamBudget | Item::WarmUp | Item::MfgUnlocker | Item::Extra(_) | Item::SkipIntro => self.step(item, 1, owner),
             Item::Folder(i) => self.browse_folder(i, owner),
             Item::PlayX => self.launch(false, owner),
@@ -583,13 +575,13 @@ impl App {
             }
             Item::Runtime => {
                 let ready = self.runtime_ready();
-                let value = if self.script_running { "Fetching\u{2026}" } else if ready { "Ready" } else { "Missing" };
+                let value = if ready { "Ready" } else { "Missing" };
                 RowView {
-                    row: MenuRow { label: "D3D12 runtime".into(), value: value.into(), kind: Kind::Action, fixed: !ready, ..Default::default() },
-                    about: "Microsoft's D3D12 Agility SDK runtime 1.620.2 (D3D12Core.dll, d3d12SDKLayers.dll) in target\\release\\D3D12, beside bandaid.exe; without it the game stops at its start. Enter runs scripts\\agility.ps1, which downloads it from nuget.org and checks each file's SHA-256 and Microsoft signature; safe to run again.".into(),
-                    effect: if ready { "Ready: both files are in place.".into() } else { "Missing: the game cannot start without it.".into() },
+                    row: MenuRow { label: "Vulkan".into(), value: value.into(), kind: Kind::Action, fixed: !ready, ..Default::default() },
+                    about: "bandaid draws with Vulkan: the loader, vulkan-1.dll in System32, comes with the graphics card's driver (NVIDIA, AMD or Intel). Nothing else is needed.".into(),
+                    effect: if ready { "Ready: the driver installed it.".into() } else { "Missing: the game cannot start without it; install the graphics driver.".into() },
                     tone: if ready { Tone::Now } else { Tone::Fixed },
-                    hints: page_keys(vec![(vec!["A", "Enter"], "Fetch".into(), Act::Activate)]),
+                    hints: page_keys(vec![(vec!["A", "Enter"], "Check".into(), Act::Activate)]),
                 }
             }
             Item::FrameRate | Item::Resolution | Item::DisplayMode | Item::Monitor | Item::Priority | Item::DsTriggers | Item::DsLightbar | Item::StreamBudget | Item::WarmUp | Item::MfgUnlocker | Item::Extra(_) => {
@@ -789,7 +781,6 @@ enum Ev {
     Paint,
     Focus(bool),
     GameEnded(u32),
-    ScriptEnded,
 }
 
 thread_local! {
@@ -860,10 +851,6 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
             WM_GAME_ENDED => {
                 push(Ev::GameEnded(wp.0 as u32));
-                LRESULT(0)
-            }
-            WM_SCRIPT_ENDED => {
-                push(Ev::ScriptEnded);
                 LRESULT(0)
             }
             WM_DESTROY => {
@@ -1150,14 +1137,6 @@ fn run() -> windows::core::Result<()> {
                         app.ini = ini::Ini::load(&app.paths.ini);
                         let _ = ShowWindow(hwnd, SW_RESTORE);
                         let _ = SetForegroundWindow(hwnd);
-                    }
-                    Ev::ScriptEnded => {
-                        app.script_running = false;
-                        if app.runtime_ready() {
-                            app.set_note("The D3D12 runtime is in place.", Tone::Now);
-                        } else {
-                            app.set_note("agility.ps1 did not put the runtime in place: see its window.", Tone::Fixed);
-                        }
                     }
                 }
                 // A note belongs to the row it was made on.

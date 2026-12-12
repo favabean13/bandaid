@@ -1363,7 +1363,7 @@ pub(crate) fn log(frames: f64) {
     crate::barriers::stats::report(frames);
     crate::passes::report(frames);
     crate::rootsize::report(frames);
-    crate::pipeline::blobs_report();
+    crate::pipeline::cache_report();
     crate::pipeline::live_quads_report();
     crate::draw::input_report(frames);
     crate::shadow::kept_report(frames);

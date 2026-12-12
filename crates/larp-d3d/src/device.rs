@@ -214,6 +214,16 @@ pub fn ask_extensions(instance: &[&std::ffi::CStr], device: &[&std::ffi::CStr]) 
     }
 }
 
+/// The pipeline cache's data the next device made starts from ([`use_pipeline_cache`]).
+static PIPELINE_CACHE: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
+
+/// Has the next device made start its pipeline cache from `data` (what
+/// `larp_vk::Device::pipeline_cache_data` gave in an earlier run; the driver takes nothing of
+/// another card's or driver's). Call before `D3D12CreateDevice`.
+pub fn use_pipeline_cache(data: Vec<u8>) {
+    *PIPELINE_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = data;
+}
+
 pub fn device_options() -> larp_vk::DeviceOptions {
     #[cfg(windows)]
     let mut o = larp_vk::DeviceOptions::for_display(raw_window_handle::RawDisplayHandle::Windows(
@@ -227,6 +237,7 @@ pub fn device_options() -> larp_vk::DeviceOptions {
     let asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
     o.extra_instance_extensions.extend(asked.0.iter().cloned());
     o.extra_device_extensions.extend(asked.1.iter().cloned());
+    o.pipeline_cache = std::mem::take(&mut *PIPELINE_CACHE.lock().unwrap_or_else(|e| e.into_inner()));
     o
 }
 

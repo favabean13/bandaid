@@ -5,7 +5,7 @@ use windows::Win32::Foundation::{E_ABORT, E_INVALIDARG};
 use super::{Fallback, with_rect_fallback};
 
 /// What a creation does: made, refused by the host, or passed over
-/// because its blob is on disk (`super::super::blobs::unless_on_disk`).
+/// because the saved cache holds it (`super::super::cache::unless_on_disk`).
 #[derive(Clone, Copy)]
 enum Outcome {
     Made,
@@ -16,7 +16,7 @@ enum Outcome {
 /// Runs [`with_rect_fallback`] with creations that end as `outcomes`, in
 /// order; returns how it ended, the stages asked for, and the retries.
 fn run(gs: bool, outcomes: &[Outcome]) -> (Fallback<u32>, Vec<bool>, u32) {
-    // Like `super::super::blobs::passed_over`: about the last creation.
+    // Like `super::super::cache::passed_over`: about the last creation.
     let passed = Cell::new(false);
     let asked = RefCell::new(Vec::new());
     let retries = Cell::new(0);

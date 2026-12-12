@@ -618,7 +618,7 @@ pub(crate) fn making() -> u64 {
 /// translation and the driver's compile), and queued and not made yet.
 pub(crate) fn host_counts() -> [u64; 4] {
     use std::sync::atomic::Ordering::Relaxed;
-    [blobs::MADE.load(Relaxed), blobs::LOADED.load(Relaxed), make::making_now(), make::waiting()]
+    [cache::MADE.load(Relaxed), cache::LOADED.load(Relaxed), make::making_now(), make::waiting()]
 }
 
 /// Draws and dispatches dropped since the last [`take_drops`], by reason
@@ -947,7 +947,7 @@ static FUNCTIONS: Table<24> = {
     Table(f)
 };
 
-mod blobs;
+mod cache;
 mod created;
 pub(crate) mod host;
 mod make;
@@ -956,16 +956,16 @@ pub(crate) use make::skip_report;
 /// bandaid (`LARP_PIPE_SKIP=wide`): the draw about to ask for its pipeline is inside an occlusion query.
 pub(crate) use make::set_query_open as make_set_query_open;
 
-/// Has the blobs' writer append to the lists of the title's creations
-/// (`blobs::save_soon`); called by the host's sweep.
+/// Has the pipeline cache's writer append to the lists of the title's creations, and save the cache
+/// (`cache::save_soon`); called by the host's sweep.
 pub(crate) fn save_lists_soon() {
-    blobs::save_soon();
+    cache::save_soon();
 }
 
 /// The pipelines' part of the report when the host device is removed
-/// (`blobs::removal_note`).
+/// (`cache::removal_note`).
 pub(crate) fn removal_note() -> String {
-    blobs::removal_note()
+    cache::removal_note()
 }
 
 /// `dump` prints every thread's stack (`larp_loader::dump_stacks`); the
@@ -979,11 +979,11 @@ pub fn stacks_at_stall(dump: fn()) {
 /// creates, in `dir` (a folder of the cache) across runs.
 /// The pipeline cache folder, if there is one.
 pub(crate) fn cache_dir() -> Option<&'static std::path::PathBuf> {
-    blobs::dir()
+    cache::dir()
 }
 
 pub fn use_pipeline_cache(dir: std::path::PathBuf) {
-    blobs::use_pipeline_cache(dir);
+    cache::use_pipeline_cache(dir);
 }
 
 /// The title's watchdog heartbeat is at `at` (`larp_loader::watchdog_heartbeat`):
@@ -1004,23 +1004,23 @@ pub fn wait_until_all_made() {
     make::wait_until_all_made();
 }
 
-/// Before the host device is made (`blobs::prepare_host`).
+/// Before the host device is made (`cache::prepare_host`).
 pub(crate) fn prepare_host() {
-    blobs::prepare_host();
+    cache::prepare_host();
 }
 
-/// At the end of a run: the pipelines' blobs still queued are written
-/// (`blobs::end`), and the title's creations the lists on disk lack
+/// At the end of a run: the pipeline cache is saved with what the run compiled
+/// (`cache::end`), and the title's creations the lists on disk lack
 /// (`created::save`).
 pub fn save_pipeline_cache() {
-    blobs::end();
-    blobs::save_created();
+    cache::end();
+    cache::save_created();
 }
 
-/// The diagnostics report's line of the pipeline blobs (`blobs::report`).
+/// The diagnostics report's line of the pipeline cache (`cache::report`).
 #[cfg(feature = "diagnostics")]
-pub(crate) fn blobs_report() {
-    blobs::report();
+pub(crate) fn cache_report() {
+    cache::report();
 }
 
 /// Pixel programs translated (or taken from the cache) whose killed lanes go on with their

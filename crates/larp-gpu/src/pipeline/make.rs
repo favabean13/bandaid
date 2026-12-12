@@ -14,10 +14,10 @@
 //! asks for it ahead of the queue and waits ([`ready`]).
 //!
 //! A graphics pipeline made before any draw asked for it is released as
-//! soon as it is made ([`Pending::make`]): what its making leaves is its
-//! cached blob on disk (`super::blobs`), compiled if the host had none or
-//! refused the one it had, and the first draw with it makes it again from
-//! that blob, in milliseconds, on the thread that asks ([`claim`]). Kept
+//! soon as it is made ([`Pending::make`]): what its making leaves is the
+//! driver's code in the device's pipeline cache, saved for the next run
+//! (`super::cache`), and the first draw with it makes it again from that
+//! cache, in milliseconds, on the thread that asks ([`claim`]). Kept
 //! alive, each of the 95,000 held its own cache of the driver's code and
 //! its SPIR-V in the host's memory for the whole run (11.7 GB resident in
 //! one run, the size of the blobs on disk), for the few thousand a
@@ -133,19 +133,18 @@ impl Pending {
                 made
             }
         };
-        // A graphics pipeline nothing has asked for is made only for its
-        // blob (released below), so not at all when its blob is there
-        // already (`super::blobs::unless_on_disk`): at a start after the
-        // first, the listed ones were all read and created from their blobs
-        // and released again, 102,687 in 43 to 47 s of the menu's hold
-        // (two runs: 17 GB of blobs read). A draw asking for it
-        // since makes it now; one asking later finds it released.
+        // A graphics pipeline nothing has asked for is made only to warm the
+        // pipeline cache (released below), so not at all when the saved cache
+        // holds it already (`super::cache::unless_on_disk`): at a start after
+        // the first, making the listed ones again took 43 to 47 s of the
+        // menu's hold. A draw asking for it since makes it now; one asking
+        // later finds it released.
         // bandaid (hederbrian, larpcity/larp d241fd198, as larp-dilih 1.2.3 carries it): a quad mask
         // variant is kept once made, as a compute pipeline is: released after the menu's warming, each was made
         // again at its first draw and drawn whole with its base pipeline until then (dithered clouds flickering).
         let quad = self.base.is_some();
         let warming = !self.computes() && !quad && self.asked.load(Ordering::Relaxed) == u64::MAX;
-        let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
+        let (mut made, passed) = super::cache::unless_on_disk(warming, host);
         if passed {
             let released = {
                 let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -638,7 +637,7 @@ static EPISODE: Mutex<Option<Episode>> = Mutex::new(None);
 
 /// Library loads and compiles so far.
 fn made_so_far() -> u64 {
-    super::blobs::MADE.load(Ordering::Relaxed) + super::blobs::LOADED.load(Ordering::Relaxed)
+    super::cache::MADE.load(Ordering::Relaxed) + super::cache::LOADED.load(Ordering::Relaxed)
 }
 
 /// Episodes under a second, and their milliseconds (said in the
@@ -1649,7 +1648,7 @@ static PEAK: AtomicU64 = AtomicU64::new(0);
 /// The workers ran out of work: the "host pipelines: all made" line, after
 /// a batch of 10 or more.
 fn say_drained() {
-    use super::blobs::{LOADED, MADE};
+    use super::cache::{LOADED, MADE};
     if PEAK.swap(0, Ordering::Relaxed) >= 10 {
         tracing::debug!(
             made = MADE.load(Ordering::Relaxed),
@@ -1658,7 +1657,7 @@ fn say_drained() {
             kept_for_draws = KEPT_FOR_DRAWS.load(Ordering::Relaxed),
             kept_compute = KEPT_COMPUTE.load(Ordering::Relaxed),
             released_unasked = RELEASED.load(Ordering::Relaxed),
-            not_made_blob_on_disk = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
+            not_made_held_by_cache = super::cache::PASSED_OVER.load(Ordering::Relaxed),
             lasting_waits_kept = KEPT[0].load(Ordering::Relaxed),
             lasting_waits_lost = KEPT[1].load(Ordering::Relaxed),
             lasting_wait_ms = KEPT_MS.load(Ordering::Relaxed),

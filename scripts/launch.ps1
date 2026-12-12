@@ -13,8 +13,9 @@ $here = Split-Path -Parent $PSScriptRoot
 $exe = Join-Path $PSScriptRoot 'bandaid.exe'
 if (-not (Test-Path $exe)) { $exe = Join-Path $here 'target\release\bandaid.exe' }
 if (-not (Test-Path $exe)) { throw "no $exe`: build it first (cargo build --release -p larp)" }
-$core = Join-Path (Split-Path -Parent $exe) 'D3D12\D3D12Core.dll'
-if (-not (Test-Path $core)) { throw "no ${core}: run configure.cmd (it puts the D3D12 runtime there, scripts\agility.ps1)" }
+# bandaid draws with Vulkan: its loader comes with the graphics driver.
+$vulkan = Join-Path $env:SystemRoot 'System32\vulkan-1.dll'
+if (-not (Test-Path $vulkan)) { throw "no ${vulkan}: install the graphics card's driver (NVIDIA, AMD or Intel)" }
 
 $gameFile = Join-Path $here 'game-dir.txt'
 if (-not (Test-Path $gameFile)) { throw 'no game-dir.txt: run configure.cmd first' }

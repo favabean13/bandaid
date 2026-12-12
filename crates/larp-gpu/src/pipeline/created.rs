@@ -236,7 +236,7 @@ fn save_used() {
 /// shaders, if this run has not seen the key. Nothing is kept without a
 /// cache folder.
 pub(crate) fn note(key: &str, record: &Record, shaders: &[Arc<Shader>]) {
-    if super::blobs::dir().is_none() {
+    if super::cache::dir().is_none() {
         return;
     }
     let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
@@ -253,7 +253,7 @@ pub(crate) fn note(key: &str, record: &Record, shaders: &[Arc<Shader>]) {
 
 /// A draw asked for the quad mask variant of the pipeline with `key`.
 pub(crate) fn note_quad(key: &str) {
-    if super::blobs::dir().is_none() {
+    if super::cache::dir().is_none() {
         return;
     }
     let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
@@ -311,7 +311,7 @@ fn append(path: &Path, whole: u64, tag: &[u8; 8], bodies: &[(String, Vec<u8>)]) 
 /// again.
 pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
     save_used();
-    let dir = super::blobs::dir()?;
+    let dir = super::cache::dir()?;
     // Held over the writes: one save at a time.
     let mut disk = DISK.lock().unwrap_or_else(|e| e.into_inner());
     let (fresh, fresh_shaders, fresh_quads) = {
@@ -404,14 +404,14 @@ fn parse_shaders(bytes: &[u8]) -> (HashMap<String, Vec<u8>>, u64) {
 /// The container of every shader a listed creation names, by its hash as
 /// logged; empty with no cache folder or no file.
 pub(crate) fn containers() -> HashMap<String, Vec<u8>> {
-    let Some(dir) = super::blobs::dir() else { return HashMap::new() };
+    let Some(dir) = super::cache::dir() else { return HashMap::new() };
     parse_shaders(&std::fs::read(dir.join(SHADERS_FILE)).unwrap_or_default()).0
 }
 
 /// The keys of the pipelines a draw of some run asked a quad mask variant
 /// of.
 pub(crate) fn quads() -> HashSet<String> {
-    let Some(dir) = super::blobs::dir() else { return HashSet::new() };
+    let Some(dir) = super::cache::dir() else { return HashSet::new() };
     let listed = std::fs::read_to_string(dir.join(QUADS_FILE)).unwrap_or_default();
     listed.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect()
 }
@@ -557,6 +557,6 @@ fn parse(bytes: &[u8]) -> (Vec<Listed>, u64) {
 /// Every creation the file holds; empty with no cache
 /// folder or no file.
 pub(crate) fn list() -> Vec<Listed> {
-    let Some(dir) = super::blobs::dir() else { return Vec::new() };
+    let Some(dir) = super::cache::dir() else { return Vec::new() };
     parse(&std::fs::read(dir.join(FILE)).unwrap_or_default()).0
 }

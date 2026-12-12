@@ -10,7 +10,6 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use larp_d3d::*;
-use larp_d3d::Interface;
 
 pub use larp_imgui::{Kind, MenuRow, MenuView, Tone};
 
@@ -38,7 +37,8 @@ static MENU: Mutex<Option<MenuView>> = Mutex::new(None);
 static DRAWING: AtomicBool = AtomicBool::new(false);
 /// The drawing could not start (no font, no device objects): the text panel from then on.
 static FAILED: AtomicBool = AtomicBool::new(false);
-static UI: Mutex<Option<larp_imgui::Ui>> = Mutex::new(None);
+/// The drawing, and larp-vk's renderer of it on the host device.
+static UI: Mutex<Option<(larp_imgui::Ui, larp_vk::Ui)>> = Mutex::new(None);
 
 /// Shows `menu` from the next present on.
 pub fn show(menu: MenuView) {
@@ -90,8 +90,8 @@ pub(crate) fn record(
     let now = START.get_or_init(std::time::Instant::now).elapsed().as_secs_f64();
     let mut ui = UI.lock().unwrap_or_else(|e| e.into_inner());
     if ui.is_none() {
-        // SAFETY: the host's device, which lives as long as the process.
-        *ui = unsafe { larp_imgui::Ui::new(device.as_raw(), FRAMES) };
+        let renderer = larp_vk::Ui::new(device.vk(), FRAMES).inspect_err(|e| tracing::warn!(error = %e, "overlay: no ImGui renderer"));
+        *ui = larp_imgui::Ui::new_vulkan(FRAMES).zip(renderer.ok());
         if ui.is_none() {
             tracing::warn!("overlay: the ImGui menu could not start; the text menu is shown");
             FAILED.store(true, Ordering::Relaxed);
@@ -99,7 +99,7 @@ pub(crate) fn record(
             return;
         }
     }
-    let Some(ui) = ui.as_mut() else { return };
+    let Some((ui, renderer)) = ui.as_mut() else { return };
     let menu = MENU.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let corner = if takes_corner(format) { corner(width, height) } else { None };
     if !ui.frame(menu.as_ref(), corner.as_ref(), width, height, super::copy::menu_scale(height), now, format.0 as u32) {
@@ -115,8 +115,21 @@ pub(crate) fn record(
         unsafe { list.ResourceBarrier(&[crate::host::transition(back, from, next)]) };
     };
     to(D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET);
-    // SAFETY: the list is open; the back buffer is in the render-target state, of the frame's size and format.
-    unsafe { ui.record(list.as_raw(), back.as_raw()) };
+    let drawn = back.vk_texture().map(|texture| {
+        let view = larp_vk::ImageView::whole(texture, 0, larp_vk::ViewUse::Target)?;
+        list.with_vk(|l| {
+            let drawn = ui.record_vulkan(renderer, l, &view);
+            l.keep_view(view);
+            drawn
+        })
+        .unwrap_or(Ok(false))
+    });
+    if let Some(Err(e)) = drawn {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Ordering::Relaxed) {
+            tracing::warn!(error = %e, "overlay: the ImGui menu was not drawn (said once)");
+        }
+    }
     to(D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST);
 }
 

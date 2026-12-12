@@ -259,7 +259,7 @@ impl GraphicsState {
     }
 
     /// Everything the state holds, as text: part of a pipeline's name in
-    /// its blob on disk and of the key a title pipeline has across runs.
+    /// the pipeline cache and of the key a title pipeline has across runs.
     pub(crate) fn describe(&self) -> String {
         let inputs: Vec<String> = self
             .inputs
@@ -575,7 +575,7 @@ pub(crate) struct HostPipeline {
 enum Fallback<T> {
     /// Made, with the rectangle geometry stage if the `bool`.
     Made(T, bool),
-    /// Its blob is on disk: not made now (`super::blobs::unless_on_disk`),
+    /// The saved cache holds it: not made now (`super::cache::unless_on_disk`),
     /// and not refused.
     PassedOver,
     /// The host refused it.
@@ -630,7 +630,7 @@ impl HostPipeline {
         let _zone = larp_tracy::zone!("host pipeline", "{shaders:?}");
         // For the report when the host device is removed: what this thread
         // has on disk from here on.
-        super::blobs::label(format!("{shaders:?}"));
+        super::cache::label(format!("{shaders:?}"));
         let find = |stage| shaders.iter().find(|s| s.stage == stage);
         let compute = match shaders {
             [cs] if cs.stage == "compute" => Some(cs),
@@ -823,7 +823,7 @@ impl HostPipeline {
                 return None;
             }
         };
-        // Only names the cached blobs from here on.
+        // Only names the pipelines from here on (`super::cache::name`).
         root_blob.extend(places);
         let code = |i: usize| {
             stages.get(i).and_then(|&(s, _, quad)| translation(s, quad)).map_or(
@@ -841,18 +841,15 @@ impl HostPipeline {
                 CS: code(0),
                 ..Default::default()
             };
-            let name = super::blobs::name("compute", &root_blob, &[&code_bytes(&code(0))], "");
+            let name = super::cache::name("compute", &root_blob, &[&code_bytes(&code(0))], "");
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
-            let made = super::blobs::pipeline(
+            let made = super::cache::pipeline(
                 &name,
                 "compute",
-                // SAFETY: the description points at live data; the cached
-                // blob outlives the call.
-                |cached| unsafe {
-                    host.device.par_made(7).CreateComputePipelineState(&*with_cached(&desc, cached, |d, c| d.CachedPSO = c))
-                },
+                // SAFETY: the description points at live data.
+                || unsafe { host.device.par_made(7).CreateComputePipelineState(&desc) },
             );
             let pso = match made {
                 Ok(pso) => pso,
@@ -905,7 +902,7 @@ impl HostPipeline {
         let state = if quad { format!("{} quad mask", g.describe()) } else { g.describe() };
         if mesh.is_some() {
             // "triangles": the stream names its topology (`mesh_pipeline`).
-            let name = super::blobs::name(
+            let name = super::cache::name(
                 "mesh triangles",
                 &root_blob,
                 &[&code_bytes(&code(0)), &code_bytes(&code(1))],
@@ -916,8 +913,8 @@ impl HostPipeline {
             tracing::trace!(?shaders, "host pipeline: creating");
             let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, sample_mask, depth_bounds, &name) {
                 Ok(pso) => pso,
-                // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
-                Err(_) if super::blobs::passed_over() => return None,
+                // The saved cache holds it: not made now (`super::cache::unless_on_disk`).
+                Err(_) if super::cache::passed_over() => return None,
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host mesh pipeline: refused");
                     host.log_messages();
@@ -992,13 +989,13 @@ impl HostPipeline {
         // A pipeline with the geometry stage has a name of its own on
         // disk; the others keep theirs.
         let name = |gs: Option<&Vec<u32>>| match gs {
-            Some(gs) => super::blobs::name(
+            Some(gs) => super::cache::name(
                 "graphics rectangles",
                 &root_blob,
                 &[&code_bytes(&code(0)), &code_bytes(&code(1)), crate::pipeline::bytes(gs)],
                 &state,
             ),
-            None => super::blobs::name(
+            None => super::cache::name(
                 "graphics",
                 &root_blob,
                 &[&code_bytes(&code(0)), &code_bytes(&code(1))],
@@ -1009,14 +1006,11 @@ impl HostPipeline {
             if depth_bounds {
                 return graphics_depth_bounds_pipeline(&host.device, &root, desc, g.depth1(), name);
             }
-            super::blobs::pipeline(
+            super::cache::pipeline(
                 name,
                 "graphics",
-                // SAFETY: the description points at live data; the cached
-                // blob outlives the call.
-                |cached| unsafe {
-                    host.device.par_made(7).CreateGraphicsPipelineState(&*with_cached(desc, cached, |d, c| d.CachedPSO = c))
-                },
+                // SAFETY: the description points at live data.
+                || unsafe { host.device.par_made(7).CreateGraphicsPipelineState(desc) },
             )
         };
         // Before the host compiles it: a crash in the driver's compiler
@@ -1030,7 +1024,7 @@ impl HostPipeline {
                 }
                 make(&desc, &name(rect_gs.as_ref().filter(|_| with_gs)))
             },
-            super::blobs::passed_over,
+            super::cache::passed_over,
             || {
                 tracing::warn!(?shaders, "host pipeline: refused with the rectangle geometry stage, made again without it");
                 host.log_messages();
@@ -1043,7 +1037,7 @@ impl HostPipeline {
                 }
                 pso
             }
-            // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
+            // The saved cache holds it: not made now (`super::cache::unless_on_disk`).
             Fallback::PassedOver => return None,
             Fallback::Refused(e) => {
                 tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
@@ -1109,29 +1103,6 @@ impl HostPipeline {
     }
 }
 
-/// The host's cached pipeline in `cached` (none: an empty one), as a
-/// description or a stream gives it at creation (`pipeline::blobs`).
-fn cached_pso(cached: Option<&[u8]>) -> D3D12_CACHED_PIPELINE_STATE {
-    cached.map_or(D3D12_CACHED_PIPELINE_STATE::default(), |bytes| D3D12_CACHED_PIPELINE_STATE {
-        pCachedBlob: bytes.as_ptr().cast(),
-        CachedBlobSizeInBytes: bytes.len(),
-    })
-}
-
-/// A copy of `desc` with `cached` set in it by `set` (`pipeline::blobs`).
-/// Bit for bit, and never dropped: the description's root signature is a
-/// borrowed pointer that neither copy releases.
-fn with_cached<D>(
-    desc: &D,
-    cached: Option<&[u8]>,
-    set: impl FnOnce(&mut D, D3D12_CACHED_PIPELINE_STATE),
-) -> std::mem::ManuallyDrop<D> {
-    // SAFETY: a plain description; the copy is never dropped (above).
-    let mut copy = std::mem::ManuallyDrop::new(unsafe { std::ptr::read(desc) });
-    set(&mut copy, cached_pso(cached));
-    copy
-}
-
 /// A stream subobject: its type, then its description, pointer-aligned.
 #[repr(C, align(8))]
 struct Sub<T>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE, T);
@@ -1143,40 +1114,13 @@ fn stream_pipeline<S>(
     kind: &str,
 ) -> windows::core::Result<ID3D12PipelineState> {
     use larp_d3d::Interface;
-    /// The stream with a cached pipeline after its subobjects
-    /// (`pipeline::blobs`).
-    #[repr(C)]
-    struct Cached<S> {
-        stream: std::mem::ManuallyDrop<S>,
-        cached: Sub<D3D12_CACHED_PIPELINE_STATE>,
-    }
     let desc = D3D12_PIPELINE_STATE_STREAM_DESC {
         SizeInBytes: size_of::<S>(),
         pPipelineStateSubobjectStream: std::ptr::from_mut(stream).cast(),
     };
     let device = device.cast::<ID3D12Device2>()?;
-    super::blobs::pipeline(
-        name,
-        kind,
-        |cached| match cached {
-            // SAFETY: the stream holds whole subobjects pointing at live data.
-            None => unsafe { device.par_made(7).CreatePipelineState(&desc) },
-            Some(_) => {
-                let mut with = Cached {
-                    // SAFETY: subobjects of plain data and borrowed
-                    // pointers, copied bit for bit and never dropped.
-                    stream: std::mem::ManuallyDrop::new(unsafe { std::ptr::read(&*stream) }),
-                    cached: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO, cached_pso(cached)),
-                };
-                let desc = D3D12_PIPELINE_STATE_STREAM_DESC {
-                    SizeInBytes: size_of::<Cached<S>>(),
-                    pPipelineStateSubobjectStream: std::ptr::from_mut(&mut with).cast(),
-                };
-                // SAFETY: as above; the cached blob outlives the call.
-                unsafe { device.par_made(7).CreatePipelineState(&desc) }
-            }
-        },
-    )
+    // SAFETY: the stream holds whole subobjects pointing at live data.
+    super::cache::pipeline(name, kind, || unsafe { device.par_made(7).CreatePipelineState(&desc) })
 }
 
 /// A graphics pipeline enabling the depth bounds test: `D3D12_GRAPHICS_PIPELINE_STATE_DESC`

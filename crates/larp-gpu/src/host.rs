@@ -2034,10 +2034,8 @@ pub(crate) fn host() -> Option<&'static Host> {
 }
 
 fn create() -> windows::core::Result<Host> {
-    // Before the device: vkd3d-proton reads its options when it is made.
+    // Before the device: it starts its pipeline cache from the saved one.
     crate::pipeline::prepare_host();
-    // And PIX's capture libraries hook its making.
-    crate::pix::load();
     // And NVIDIA's Aftermath takes no device made before it was enabled.
     #[cfg(feature = "aftermath")]
     crate::aftermath::enable();

@@ -36,7 +36,6 @@ mod askwhy;
 mod texheap;
 mod barriers;
 mod byteviews;
-mod pix;
 mod made;
 mod heaps;
 mod sparse;
