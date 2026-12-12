@@ -292,5 +292,8 @@ GPU). From milestone 3 on, each needs Windows, a GPU and the game to check.
     through `larp_vk::Ui` only (the menu preview on a headless device), the launcher's window
     through `larp-d3d`, and `larp translate --pipelines` makes its pipelines from SPIR-V through
     `larp-d3d` (`LARP_SOFTWARE=1` on a software device; a test makes one on lavapipe).
+    *Checked:* `bandaid.exe`, `bandaid-launcher.exe` and `larp-gpu`'s tests build and link for
+    `x86_64-pc-windows-gnu` with MinGW, the C++ included, and neither program imports `d3d12.dll`
+    or `dxgi.dll` (Vulkan's loader is opened at run time). Not run: Wine cannot run them here.
   - Next: the game on Windows 11 (an NVIDIA, AMD or Intel card with a Vulkan 1.3 driver), with
     `larp translate --pipelines` over the game's shaders first.
