@@ -23,6 +23,7 @@ pub mod op {
     pub const UNDEF: u16 = 1;
     pub const NAME: u16 = 5;
     pub const MEMBER_NAME: u16 = 6;
+    pub const MODULE_PROCESSED: u16 = 330;
     pub const EXTENSION: u16 = 10;
     pub const EXT_INST_IMPORT: u16 = 11;
     pub const EXT_INST: u16 = 12;
@@ -482,6 +483,8 @@ pub struct Builder {
     entry_points: Vec<u32>,
     modes: Vec<u32>,
     names: Vec<u32>,
+    /// `OpModuleProcessed`, after the names.
+    processed: Vec<u32>,
     annotations: Vec<u32>,
     /// Types, constants and global variables, in the order they were made (each may only use
     /// earlier ones).
@@ -545,6 +548,12 @@ impl Builder {
         let mut ops = vec![id];
         ops.extend(string(name));
         inst(&mut self.names, op::NAME, &ops);
+    }
+
+    /// An `OpModuleProcessed` note: what a host reads of the module that SPIR-V has no
+    /// instruction for (`larp.wave_size=<n>`, `larp_d3d::reflect`).
+    pub fn processed(&mut self, note: &str) {
+        inst(&mut self.processed, op::MODULE_PROCESSED, &string(note));
     }
 
     pub fn decorate(&mut self, id: u32, decoration: u32, literals: &[u32]) {
@@ -802,6 +811,7 @@ impl Builder {
         out.extend(&self.entry_points);
         out.extend(&self.modes);
         out.extend(&self.names);
+        out.extend(&self.processed);
         out.extend(&self.annotations);
         out.extend(&self.globals);
         out.extend(&self.functions);

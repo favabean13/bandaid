@@ -72,6 +72,9 @@ pub(crate) struct Interface<'a> {
     pub user_data_bytes: u32,
     /// ForceEarlyDepthStencil.
     pub early_depth: bool,
+    /// The lanes of a wave the program was translated for (D3D12's `WaveSize`), which the
+    /// host asks of the pipeline: written as `OpModuleProcessed "larp.wave_size=<n>"`.
+    pub wave_size: Option<u32>,
 }
 
 /// Where a resource handle reads.
@@ -3244,6 +3247,9 @@ impl Cx<'_> {
             }
         };
         self.b.entry_point(model, main, "main", &interface);
+        if let Some(n) = self.io.wave_size {
+            self.b.processed(&format!("larp.wave_size={n}"));
+        }
         match self.io.stage {
             Stage::Pixel => {
                 self.b
@@ -3644,7 +3650,12 @@ mod tests {
         let args = [raw, s.m.i32(0), byte, iu, iu, lb];
         let _ = s.op(b, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &args);
         s.m.terminate(b, Term::Ret);
-        check("group_memory_cs", &s.finish_spirv().unwrap());
+        // translated for 32-lane waves: the host reads it from a note (`larp_d3d::reflect`)
+        s.wave_size = Some(32);
+        let words = s.finish_spirv().unwrap();
+        check("group_memory_cs", &words);
+        let bytes = spirv::bytes(&words);
+        assert!(bytes.windows(18).any(|w| w == b"larp.wave_size=32\0"), "no wave size note");
     }
 
     /// A vertex program reading attributes and its vertex and instance numbers.

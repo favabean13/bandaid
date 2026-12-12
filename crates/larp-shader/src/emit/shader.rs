@@ -780,6 +780,7 @@ impl Shader {
             threads: self.host_threads(),
             user_data_bytes: ud_size,
             early_depth: self.flags & flags::EARLY_DEPTH != 0,
+            wave_size: self.wave_size,
         };
         convert(&self.m, &io)
     }
