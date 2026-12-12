@@ -562,6 +562,12 @@ pub fn translate_native_spirv(native: &NativeProgram) -> Result<HostShader, Shad
     })
 }
 
+/// Runs `f` with every program emitted in it written as SPIR-V for a Vulkan host
+/// ([`translate_spirv`]), as [`emit`] and the stubs of [`host`] are.
+pub fn for_vulkan<R>(f: impl FnOnce() -> R) -> R {
+    lower::with_spirv(f)
+}
+
 /// [`translate_quad_masked`] for a Vulkan host ([`translate_spirv`]).
 pub fn translate_quad_masked_spirv(container: &[u8]) -> Result<HostShader, ShaderError> {
     lower::with_spirv(|| translate_quad_masked(container))

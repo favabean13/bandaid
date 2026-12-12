@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::Result;
@@ -164,7 +164,9 @@ impl Tally {
 /// The optional checks after emission, one set per thread.
 struct Checks {
     validator: Option<Validator>,
-    host: Option<(Host, emit::HostShader)>,
+    /// The device every thread makes pipelines on, and the pixel stub vertex programs are
+    /// drawn with.
+    host: Option<Arc<(Host, emit::HostShader)>>,
 }
 
 pub fn run(
@@ -182,6 +184,10 @@ pub fn run(
     if let Some(n) = std::env::var("LARP_HOST_MAX_WAVE").ok().and_then(|v| v.parse().ok()) {
         larp_shader::emit::set_host_max_wave(n);
     }
+    // The validator reads DXIL; pipelines are made from SPIR-V, as the layer makes them.
+    if validate && pipelines {
+        anyhow::bail!("--validate checks DXIL and --pipelines SPIR-V: run them one at a time");
+    }
     let dll = validate.then(Validator::default_path).flatten();
     if validate {
         Validator::load(dll.as_deref()).map_err(anyhow::Error::msg)?;
@@ -191,9 +197,13 @@ pub fn run(
                 .map_or("dxil.dll".into(), |p| p.display().to_string())
         );
     }
-    if pipelines {
-        Host::new().map_err(anyhow::Error::msg)?;
-    }
+    let host = if pipelines {
+        let h = Host::new().map_err(anyhow::Error::msg)?;
+        println!("host         {}", h.device.vk().name());
+        Some(Arc::new((h, host::stub_ps())))
+    } else {
+        None
+    };
     let threads =
         jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
     let seen = Mutex::new(HashSet::new());
@@ -227,12 +237,11 @@ pub fn run(
                             validator: validate
                                 .then(|| Validator::load(dll.as_deref()).ok())
                                 .flatten(),
-                            host: pipelines
-                                .then(|| Host::new().ok().map(|h| (h, host::stub_ps())))
-                                .flatten(),
+                            host: host.clone(),
                         };
                         while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
-                            translate(job, entry.path(), &seen, &mut t, &mut checks);
+                            let mut one = || translate(job, entry.path(), &seen, &mut t, &mut checks);
+                            if pipelines { emit::for_vulkan(one) } else { one() }
                         }
                         lock(&total).merge(t);
                     });
@@ -587,7 +596,7 @@ fn check(
             &shader.dxil,
         );
     }
-    if let Some((h, stub_ps)) = &checks.host {
+    if let Some((h, stub_ps)) = checks.host.as_deref() {
         let made = match shader.stage {
             HwStage::Vs => h.pipeline(&shader, stub_ps).map(drop),
             HwStage::Cs => h.compute_pipeline(&shader).map(drop),

@@ -83,7 +83,8 @@ enum Command {
         /// else the newest Windows SDK's).
         #[arg(long)]
         validate: bool,
-        /// Also create a host D3D12 pipeline for each emitted shader.
+        /// Also create a host pipeline for each emitted shader, on Vulkan as the layer makes
+        /// it (`LARP_SOFTWARE=1`: on a software device too).
         #[arg(long)]
         pipelines: bool,
         /// Print one line per program and outcome.

@@ -1,28 +1,16 @@
-//! Host D3D12 checks for emitted shaders: pipeline creation.
+//! Host checks for emitted shaders: pipeline creation on Vulkan, through the D3D12 calls
+//! `larp-gpu` makes (`larp-d3d`), so a translation is checked as the layer would bind it.
+//! Shaders are checked as SPIR-V: translate inside [`super::for_vulkan`].
 
 use std::ffi::CString;
 
-use windows::Win32::Graphics::Direct3D::*;
-use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::*;
-use windows::Win32::Graphics::Dxgi::*;
-use windows::core::{Interface, PCSTR};
+use larp_d3d::*;
 
 use super::HostShader;
 use super::container::SigElement;
-use crate::dxbc::{Container, FourCC};
 
 pub struct Host {
     pub device: ID3D12Device,
-}
-
-/// What the stage declares that a pipeline must match.
-fn sig(dxil: &[u8], fourcc: FourCC) -> Result<Vec<SigElement>, String> {
-    let c = Container::parse(dxil).map_err(|e| e.to_string())?;
-    match c.part(fourcc) {
-        Some(p) => super::signature(p.data).map_err(|e| e.to_string()),
-        None => Ok(Vec::new()),
-    }
 }
 
 fn format(e: &SigElement) -> DXGI_FORMAT {
@@ -57,67 +45,41 @@ fn target_format(e: &SigElement) -> DXGI_FORMAT {
     }
 }
 
-fn err(e: windows::core::Error) -> String {
-    e.message().to_string()
+fn err(e: impl std::fmt::Display) -> String {
+    e.to_string()
+}
+
+/// A program's SPIR-V words as the bytes a pipeline takes.
+fn code(s: &HostShader) -> Result<D3D12_SHADER_BYTECODE, String> {
+    if s.spirv.is_empty() {
+        return Err("no SPIR-V (translate inside `emit::for_vulkan`)".to_owned());
+    }
+    Ok(D3D12_SHADER_BYTECODE {
+        pShaderBytecode: s.spirv.as_ptr().cast(),
+        BytecodeLength: s.spirv.len() * 4,
+    })
 }
 
 impl Host {
-    /// The default adapter, or WARP with `LARP_WARP=1`.
+    /// The default Vulkan device. A software device (lavapipe and the like) is refused unless
+    /// `LARP_SOFTWARE=1`: it takes pipelines no card would.
     pub fn new() -> Result<Self, String> {
-        let warp = std::env::var("LARP_WARP").is_ok_and(|v| v == "1");
-        // SAFETY: plain D3D12/DXGI calls with valid out pointers.
-        unsafe {
-            // `LARP_D3D12_DEBUG`: the debug layer, whose messages a
-            // refused pipeline's error then carries.
-            if std::env::var_os("LARP_D3D12_DEBUG").is_some() {
-                let mut debug: Option<ID3D12Debug> = None;
-                if D3D12GetDebugInterface(&mut debug).is_ok()
-                    && let Some(debug) = debug
-                {
-                    debug.EnableDebugLayer();
-                }
-            }
-            let mut device: Option<ID3D12Device> = None;
-            if warp {
-                let factory: IDXGIFactory4 =
-                    CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(err)?;
-                let adapter: IDXGIAdapter = factory.EnumWarpAdapter().map_err(err)?;
-                D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
-            } else {
-                D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
-                // A machine without a graphics card gives the software
-                // adapter as its default device: that is no hardware
-                // device, and is refused as where there is none.
-                if let Some(made) = &device {
-                    let factory: IDXGIFactory4 =
-                        CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(err)?;
-                    if let Ok(adapter) = factory.EnumAdapterByLuid::<IDXGIAdapter1>(made.GetAdapterLuid())
-                        && let Ok(desc) = adapter.GetDesc1()
-                        && (desc.Flags & 2 != 0 || (desc.VendorId == 0x1414 && desc.DeviceId == 0x8c))
-                    {
-                        return Err("the default device is the software adapter".to_owned());
-                    }
-                }
-            }
-            let device = device.ok_or("no device")?;
-            let mut sm = D3D12_FEATURE_DATA_SHADER_MODEL {
-                HighestShaderModel: D3D_SHADER_MODEL_6_6,
-            };
-            device
-                .CheckFeatureSupport(
-                    D3D12_FEATURE_SHADER_MODEL,
-                    (&raw mut sm).cast(),
-                    size_of_val(&sm) as u32,
-                )
-                .map_err(err)?;
-            if sm.HighestShaderModel.0 < D3D_SHADER_MODEL_6_6.0 {
-                return Err(format!(
-                    "the device supports SM {:#x} only",
-                    sm.HighestShaderModel.0
-                ));
-            }
-            Ok(Host { device })
+        Self::with_software(std::env::var("LARP_SOFTWARE").is_ok_and(|v| v == "1"))
+    }
+
+    /// [`Host::new`], a software device allowed or not.
+    pub fn with_software(software: bool) -> Result<Self, String> {
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: a valid out pointer.
+        unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.map_err(err)?;
+        let device = device.ok_or("no device")?;
+        if device.vk().props.device_type == larp_vk::vk::PhysicalDeviceType::CPU && !software {
+            return Err(format!(
+                "the default device is a software one ({}); LARP_SOFTWARE=1 checks on it all the same",
+                device.vk().name()
+            ));
         }
+        Ok(Host { device })
     }
 
     /// The root signature translated shaders expect: user data per stage
@@ -220,16 +182,9 @@ impl Host {
         // SAFETY: the description points at live arrays.
         unsafe {
             let mut blob = None;
-            let mut error = None;
-            D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut error))
-                .map_err(err)?;
+            D3D12SerializeVersionedRootSignature(&desc, &mut blob, None).map_err(err)?;
             let blob: ID3DBlob = blob.ok_or("no root signature blob")?;
-            let bytes = std::slice::from_raw_parts(
-                blob.GetBufferPointer().cast::<u8>(),
-                blob.GetBufferSize(),
-            );
-            let root: ID3D12RootSignature = self.device.CreateRootSignature(0, bytes).map_err(err)?;
-            Ok(root)
+            self.device.CreateRootSignature(0, blob.bytes()).map_err(err)
         }
     }
 
@@ -239,54 +194,24 @@ impl Host {
         cs: &HostShader,
     ) -> Result<(ID3D12RootSignature, ID3D12PipelineState), String> {
         let root = self.root_signature_for(&[(cs, D3D12_SHADER_VISIBILITY_ALL)])?;
-        let pso = self.compute_pipeline_with(&root, &cs.dxil)?;
+        let pso = self.compute_pipeline_with(&root, cs)?;
         Ok((root, pso))
     }
 
     pub fn compute_pipeline_with(
         &self,
         root: &ID3D12RootSignature,
-        cs: &[u8],
+        cs: &HostShader,
     ) -> Result<ID3D12PipelineState, String> {
         let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
             // SAFETY: a borrowed pointer the descriptor never releases.
             pRootSignature: unsafe { std::mem::transmute_copy(root) },
-            CS: D3D12_SHADER_BYTECODE {
-                pShaderBytecode: cs.as_ptr().cast(),
-                BytecodeLength: cs.len(),
-            },
+            CS: code(cs)?,
             ..Default::default()
         };
         let _zone = larp_tracy::zone!("pipeline: create (compute)");
         // SAFETY: the description points at live data.
-        unsafe { self.device.CreateComputePipelineState(&desc) }.map_err(|e| self.explained(e))
-    }
-
-    /// The error with the debug layer's messages since the last call, if
-    /// the layer is on (`LARP_D3D12_DEBUG`).
-    fn explained(&self, e: windows::core::Error) -> String {
-        let mut text = err(e);
-        let Ok(queue) = self.device.cast::<ID3D12InfoQueue>() else {
-            return text;
-        };
-        // SAFETY: each message is read into a buffer of the size the queue
-        // asks for, aligned for the message header.
-        unsafe {
-            for i in 0..queue.GetNumStoredMessages() {
-                let mut len = 0usize;
-                let _ = queue.GetMessage(i, None, &mut len);
-                let mut buffer = vec![0u64; len.div_ceil(8)];
-                let message = buffer.as_mut_ptr().cast::<D3D12_MESSAGE>();
-                if queue.GetMessage(i, Some(message), &mut len).is_ok() {
-                    let m = &*message;
-                    let bytes = std::slice::from_raw_parts(m.pDescription, m.DescriptionByteLength.saturating_sub(1));
-                    text.push_str(" | ");
-                    text.push_str(&String::from_utf8_lossy(bytes));
-                }
-            }
-            queue.ClearStoredMessages();
-        }
-        text
+        unsafe { self.device.CreateComputePipelineState(&desc) }.map_err(err)
     }
 
     /// A graphics pipeline from a vertex and a pixel shader, with float or
@@ -297,7 +222,7 @@ impl Host {
         ps: &HostShader,
     ) -> Result<(ID3D12RootSignature, ID3D12PipelineState), String> {
         let root = self.root_signature(vs, ps)?;
-        let pso = self.pipeline_with(&root, &vs.dxil, &ps.dxil)?;
+        let pso = self.pipeline_with(&root, vs, ps)?;
         Ok((root, pso))
     }
 
@@ -306,10 +231,10 @@ impl Host {
     pub fn pipeline_with(
         &self,
         root: &ID3D12RootSignature,
-        vs: &[u8],
-        ps: &[u8],
+        vs: &HostShader,
+        ps: &HostShader,
     ) -> Result<ID3D12PipelineState, String> {
-        let inputs = sig(vs, FourCC::ISG1)?;
+        let inputs = &vs.signature.inputs;
         let names: Vec<CString> = inputs
             .iter()
             .map(|e| CString::new(e.name.clone()).unwrap())
@@ -328,18 +253,12 @@ impl Host {
                 InstanceDataStepRate: 0,
             })
             .collect();
-        let outputs = sig(ps, FourCC::OSG1)?;
+        let outputs = &ps.signature.outputs;
         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             // SAFETY: a borrowed pointer the descriptor never releases.
             pRootSignature: unsafe { std::mem::transmute_copy(root) },
-            VS: D3D12_SHADER_BYTECODE {
-                pShaderBytecode: vs.as_ptr().cast(),
-                BytecodeLength: vs.len(),
-            },
-            PS: D3D12_SHADER_BYTECODE {
-                pShaderBytecode: ps.as_ptr().cast(),
-                BytecodeLength: ps.len(),
-            },
+            VS: code(vs)?,
+            PS: code(ps)?,
             SampleMask: u32::MAX,
             RasterizerState: D3D12_RASTERIZER_DESC {
                 FillMode: D3D12_FILL_MODE_SOLID,
@@ -393,7 +312,7 @@ impl Host {
             (ms, D3D12_SHADER_VISIBILITY_MESH),
             (ps, D3D12_SHADER_VISIBILITY_PIXEL),
         ])?;
-        let pso = self.mesh_pipeline_with(&root, &ms.dxil, &ps.dxil)?;
+        let pso = self.mesh_pipeline_with(&root, ms, ps)?;
         Ok((root, pso))
     }
 
@@ -402,8 +321,8 @@ impl Host {
     pub fn mesh_pipeline_with(
         &self,
         root: &ID3D12RootSignature,
-        ms: &[u8],
-        ps: &[u8],
+        ms: &HostShader,
+        ps: &HostShader,
     ) -> Result<ID3D12PipelineState, String> {
         /// A stream subobject: its type, then its description, pointer-aligned.
         #[repr(C, align(8))]
@@ -421,7 +340,7 @@ impl Host {
             dsv: Sub<DXGI_FORMAT>,
             samples: Sub<DXGI_SAMPLE_DESC>,
         }
-        let outputs = sig(ps, FourCC::OSG1)?;
+        let outputs = &ps.signature.outputs;
         let mut blend = D3D12_BLEND_DESC::default();
         for rt in &mut blend.RenderTarget {
             rt.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
@@ -444,17 +363,13 @@ impl Host {
             dsv = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
             depth.StencilEnable = true.into();
         }
-        let code = |b: &[u8]| D3D12_SHADER_BYTECODE {
-            pShaderBytecode: b.as_ptr().cast(),
-            BytecodeLength: b.len(),
-        };
         let mut stream = Stream {
             root: Sub(
                 D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE,
                 root.as_raw(),
             ),
-            ms: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, code(ms)),
-            ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, code(ps)),
+            ms: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, code(ms)?),
+            ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, code(ps)?),
             blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, blend),
             mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, u32::MAX),
             raster: Sub(
@@ -487,18 +402,19 @@ impl Host {
             SizeInBytes: size_of::<Stream>(),
             pPipelineStateSubobjectStream: (&raw mut stream).cast(),
         };
-        let device: ID3D12Device2 = self.device.cast().map_err(err)?;
         let _zone = larp_tracy::zone!("pipeline: create (mesh)");
         // SAFETY: the stream points at live data and outlives the call.
-        unsafe { device.CreatePipelineState(&desc) }.map_err(err)
+        unsafe { self.device.CreatePipelineState(&desc) }.map_err(err)
     }
 }
 
 /// A vertex shader that feeds `ps`'s inputs (zeros) and a position.
 pub fn stub_vs(ps: &HostShader) -> Result<HostShader, String> {
-    let inputs = sig(&ps.dxil, FourCC::ISG1)?;
-    let mut outputs: Vec<SigElement> = inputs
-        .into_iter()
+    let mut outputs: Vec<SigElement> = ps
+        .signature
+        .inputs
+        .iter()
+        .cloned()
         .filter(|e| matches!(e.kind, 0 | 3 | 6 | 7))
         .collect();
     if !outputs.iter().any(|e| e.kind == 3) {
@@ -521,7 +437,7 @@ pub fn stub_vs(ps: &HostShader) -> Result<HostShader, String> {
             half: false,
         });
     }
-    Ok(stub(false, outputs))
+    Ok(super::for_vulkan(|| stub(false, outputs)))
 }
 
 /// A pixel shader that reads nothing and writes target 0.
@@ -538,7 +454,7 @@ pub fn stub_ps() -> HostShader {
         usage: 0,
         half: false,
     };
-    stub(true, vec![target])
+    super::for_vulkan(|| stub(true, vec![target]))
 }
 
 fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
@@ -594,5 +510,23 @@ fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
         lds_meetings: [0; 2],
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The stubs make a graphics pipeline on whatever device there is (lavapipe in CI).
+    #[test]
+    fn stub_pipeline() {
+        let host = match Host::with_software(true) {
+            Ok(h) => h,
+            Err(e) => return eprintln!("no Vulkan device, skipped: {e}"),
+        };
+        let ps = stub_ps();
+        assert!(ps.dxil.is_empty() && !ps.spirv.is_empty());
+        let vs = stub_vs(&ps).unwrap();
+        host.pipeline(&vs, &ps).unwrap();
     }
 }

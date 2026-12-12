@@ -509,9 +509,10 @@ name = "larp-shader"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "larp-d3d",
  "larp-tracy",
+ "larp-vk",
  "thiserror",
- "windows",
  "windows-sys",
  "zlib-rs",
 ]
