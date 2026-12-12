@@ -123,13 +123,12 @@ pub fn status() -> String {
     }
 }
 
-/// Where the calls go: Streamline's where it is set up
-/// (`crate::streamline`: DLSS frame generation needs Reflex to go through
-/// it), else the swap chain's (`larp_d3d::latency`).
+/// Where the calls go: Streamline's where Skodar set it up (its DLSS frame
+/// generation needs Reflex to go through it), else the swap chain's
+/// (`larp_vk::latency`).
 #[derive(Clone, Copy)]
 enum Backend {
     Vulkan,
-    Streamline,
     /// Streamline's Reflex and PCL as Skodar loaded them (`crate::skodar`).
     Skodar,
 }
@@ -143,9 +142,6 @@ fn api() -> Option<Backend> {
     }
     if !ACTIVE.load(Relaxed) {
         return None;
-    }
-    if crate::streamline::active() {
-        return Some(Backend::Streamline);
     }
     if crate::skodar::reflex_ready() {
         return Some(Backend::Skodar);
@@ -170,22 +166,6 @@ fn give(wanted: u8) {
         return;
     }
     let on = wanted != Mode::Off as u8;
-    if crate::streamline::active() {
-        // Through Streamline, whose markers DLSS-G needs whatever the mode:
-        // they are given with the mode off too.
-        let given = crate::streamline::reflex_mode(u32::from(wanted));
-        if given {
-            tracing::info!(
-                mode = ?[Mode::Off, Mode::On, Mode::Boost][usize::from(wanted.min(2))],
-                "Reflex: through Streamline; the update thread sleeps before each game tick as it says"
-            );
-        } else {
-            tracing::warn!("Reflex: Streamline refused the mode; no sleep and no markers");
-        }
-        ACTIVE.store(given, Relaxed);
-        GIVEN.store(wanted, Relaxed);
-        return;
-    }
     if crate::skodar::reflex_ready() {
         // Through Skodar's Streamline, whose frame generation sees only its
         // own sleep and markers: given with the mode off too.
@@ -284,7 +264,6 @@ static REFUSED: AtomicU64 = AtomicU64::new(0);
 
 fn mark(api: Backend, frame: u64, kind: Kind) {
     let given = match api {
-        Backend::Streamline => crate::streamline::marker(kind as u32, frame),
         Backend::Skodar => crate::skodar::reflex_marker(kind as u32, frame) == 0,
         Backend::Vulkan => latency::marker(frame, kind.vulkan()),
     };
@@ -303,7 +282,6 @@ pub fn tick_begin() {
         let _zone = larp_tracy::zone!("Reflex: the driver's sleep before the game tick");
         let before = Instant::now();
         let slept_ok = match api {
-            Backend::Streamline => crate::streamline::reflex_sleep(frame),
             Backend::Skodar => crate::skodar::reflex_sleep(frame) == 0,
             Backend::Vulkan => latency::sleep(),
         };

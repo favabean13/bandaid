@@ -1,9 +1,8 @@
 //! Skodar: NVIDIA DLSS frame generation through NVIDIA Streamline, as its
 //! own frame generator beside the layer's others ([`crate::dlssfg`]), after
 //! the way Darner (a fork of the same base, GPL-3.0) drives it. Ported from
-//! the larp-framegen build; apart from 1.2.2's own Streamline backend
-//! ([`crate::streamline`], `LARP_FG_BACKEND=streamline`), which stays off
-//! while this one is chosen (only one of them loads Streamline).
+//! the larp-framegen build; also what `LARP_FG_BACKEND=streamline` asks for
+//! (1.2.2's own Streamline backend, which this one replaced).
 //!
 //! The difference to the layer's own DLSS frame generation is who shows the
 //! frames: here Streamline's swap chain does, at the driver's pace (with the
@@ -55,7 +54,7 @@ const VIEWPORT: u32 = 0;
 /// Skodar is the frame generator chosen at the start (`frame_generator =
 /// skodar`), and 1.2.2's own Streamline backend is not asked for.
 pub fn wanted() -> bool {
-    crate::dlssfg::skodar_asked() && !crate::streamline::asked()
+    crate::dlssfg::skodar_asked()
 }
 
 /// The folder of Streamline's files.
@@ -157,7 +156,6 @@ fn rtx_40_or_50() -> bool {
 fn choose_automatically() {
     if std::env::var_os("LARP_SKODAR_AUTO").is_some_and(|v| v == "0")
         || !crate::dlssfg::automatic_with_frames()
-        || crate::streamline::asked()
         || !folder().join(INTERPOSER).is_file()
         || !rtx_40_or_50()
     {
@@ -171,15 +169,13 @@ fn choose_automatically() {
 /// host device is made, which then loads Vulkan from Streamline's interposer. Fails soft: what is
 /// not there is logged and left off.
 pub(crate) fn init() {
+    // `LARP_FG_BACKEND=streamline` (the launcher's frame generation backend): Skodar.
+    if std::env::var("LARP_FG_BACKEND").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "streamline" | "sl")) {
+        crate::dlssfg::ask_generator(Some(5));
+    }
     choose_automatically();
     if !crate::dlssfg::skodar_asked() {
         let _ = MISSING.set("not chosen at the start (frame_generator = skodar in the settings, then a restart)".into());
-        return;
-    }
-    if crate::streamline::asked() {
-        let why = "LARP_FG_BACKEND=streamline asks for 1.2.2's own Streamline backend; only one of them can load Streamline";
-        tracing::warn!("Skodar: {why}; Skodar's frame generation is off for this run");
-        let _ = MISSING.set(why.into());
         return;
     }
     if let Err(why) = load_and_init() {
@@ -208,7 +204,7 @@ fn load_and_init() -> Result<(), String> {
     if !path.is_file() {
         return Err(format!("no {INTERPOSER} in {} (LARP_SKODAR_PATH)", dir.display()));
     }
-    crate::streamline::verify_signature(&path)?;
+    verify_signature(&path)?;
     let sl = match SL.get() {
         Some(sl) => sl,
         None => {
@@ -306,6 +302,72 @@ fn requirements(sl: &Sl, feature: u32) -> String {
 /// default one, or a discrete card beside an integrated default), by its LUID.
 fn default_adapter_luid() -> Option<larp_d3d::LUID> {
     crate::host::host_adapter_luid()
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Guid(u32, u16, u16, [u8; 8]);
+
+/// Checks the Authenticode signature of `path` (`WinVerifyTrust`, no
+/// prompt, no revocation lookup).
+fn verify_signature(path: &std::path::Path) -> Result<(), String> {
+    #[repr(C)]
+    struct FileInfo {
+        size: u32,
+        path: *const u16,
+        file: *mut c_void,
+        subject: *const Guid,
+    }
+    #[repr(C)]
+    struct TrustData {
+        size: u32,
+        policy_callback_data: *mut c_void,
+        sip_client_data: *mut c_void,
+        ui_choice: u32,
+        revocation_checks: u32,
+        union_choice: u32,
+        file: *mut FileInfo,
+        state_action: u32,
+        state_data: *mut c_void,
+        url_reference: *const u16,
+        provider_flags: u32,
+        ui_context: u32,
+        signature_settings: *mut c_void,
+    }
+    #[link(name = "wintrust")]
+    unsafe extern "system" {
+        fn WinVerifyTrust(window: *mut c_void, action: *const Guid, data: *mut TrustData) -> i32;
+    }
+    const GENERIC_VERIFY_V2: Guid = Guid(0x00aac56b, 0xcd44, 0x11d0, [0x8c, 0xc2, 0x00, 0xc0, 0x4f, 0xc2, 0x95, 0xee]);
+    let name = wide(path);
+    let mut file = FileInfo { size: size_of::<FileInfo>() as u32, path: name.as_ptr(), file: std::ptr::null_mut(), subject: std::ptr::null() };
+    let mut data = TrustData {
+        size: size_of::<TrustData>() as u32,
+        policy_callback_data: std::ptr::null_mut(),
+        sip_client_data: std::ptr::null_mut(),
+        ui_choice: 2,        // WTD_UI_NONE
+        revocation_checks: 0, // WTD_REVOKE_NONE
+        union_choice: 1,     // WTD_CHOICE_FILE
+        file: &mut file,
+        state_action: 1, // WTD_STATEACTION_VERIFY
+        state_data: std::ptr::null_mut(),
+        url_reference: std::ptr::null(),
+        provider_flags: 0x10, // WTD_REVOCATION_CHECK_NONE
+        ui_context: 0,
+        signature_settings: std::ptr::null_mut(),
+    };
+    // SAFETY: structures of the layouts `wintrust.h` gives, alive for the
+    // calls; the state is closed again.
+    let status = unsafe {
+        let status = WinVerifyTrust(std::ptr::null_mut(), &GENERIC_VERIFY_V2, &mut data);
+        data.state_action = 2; // WTD_STATEACTION_CLOSE
+        WinVerifyTrust(std::ptr::null_mut(), &GENERIC_VERIFY_V2, &mut data);
+        status
+    };
+    if status != 0 {
+        return Err(format!("{} is not validly signed (WinVerifyTrust {:#010x})", path.display(), status as u32));
+    }
+    Ok(())
 }
 
 fn wide(path: &Path) -> Vec<u16> {

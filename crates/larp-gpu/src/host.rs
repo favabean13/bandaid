@@ -2096,8 +2096,6 @@ fn create() -> windows::core::Result<Host> {
         };
         // The card's maker, before Streamline (`crate::vendor`).
         crate::vendor::at_device(&device);
-        // Before any swap chain is made (`LARP_FG_BACKEND=streamline`).
-        crate::streamline::init(&device);
         // Before anything else has a static sampler.
         crate::pipeline::samplers::prime(&device);
         enhanced_barriers(&device)?;
@@ -13732,12 +13730,7 @@ impl Host {
         self.log_video_memory("right before the swap chain is made");
         // SAFETY: plain object creation for our window.
         unsafe {
-            let mut factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
-            // With Streamline, its proxy: the swap chain made through it is
-            // Streamline's, which presents and paces DLSS-G's frames.
-            if let Some(proxy) = crate::streamline::upgrade_factory(&factory) {
-                factory = proxy;
-            }
+            let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
             // Presents that the screen's refresh does not hold, where the
             // system has them ([`TEARING`]).
             let mut tearing = windows::core::BOOL(0);

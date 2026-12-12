@@ -4,7 +4,7 @@
 //! presents by one triangle of the interface composite, the texture as it
 //! is before that draw is copied into one of our textures in front of it,
 //! and the present after the list's submission tags the frame with the
-//! copy. Mirrors the hudless capture of Streamline's own backend (`crate::streamline`).
+//! copy. After the hudless capture of 1.2.2's own Streamline backend.
 //!
 //! A copy is recorded by [`before_target_draw`], called from
 //! `crate::draw` before a draw into a single colour target with no
@@ -53,7 +53,7 @@ pub(crate) fn wanted() -> bool {
         }
     }
     // Streamline tags its own HUD-less colour (`crate::dlssfg` `streamline_frame`).
-    !OFF.load(Ordering::Relaxed) && crate::dlssfg::generated_each() != 0 && !crate::streamline::active()
+    !OFF.load(Ordering::Relaxed) && crate::dlssfg::generated_each() != 0
 }
 
 /// The host textures of the last presents (their addresses): the textures

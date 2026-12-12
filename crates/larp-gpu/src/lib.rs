@@ -144,7 +144,6 @@ mod postfx;
 pub(crate) mod hudless;
 mod mvfg;
 pub mod skodar;
-pub mod streamline;
 pub mod vendor;
 mod stall;
 pub mod streamed;

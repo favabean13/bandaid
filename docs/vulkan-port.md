@@ -197,7 +197,7 @@ GPU). From milestone 3 on, each needs Windows, a GPU and the game to check.
     extensions, the queue plan (unit-tested on several cards' families: lavapipe has one queue),
     and the structures' layouts against the headers'. Not checked here: the libraries themselves
     (they need an NVIDIA or AMD card). Their side in `larp-gpu` (`dlss.rs`, `ffx.rs`, `fsr.rs`,
-    `fsrfg.rs`, `dlssfg.rs`, `streamline.rs`) still takes D3D12 resources. On Vulkan:
+    `fsrfg.rs`, `dlssfg.rs`, `skodar.rs`) is on these paths (below, under 6-8). On Vulkan:
     - DLSS, ray reconstruction and DLSS frame generation: NGX's Vulkan exports. Paths are
       `wchar_t`, which is UTF-32 off Windows (`sdk::ngx::wide`). The parameter maps' table of
       virtual functions is ordered by the Itanium ABI on Linux, not MSVC's, so `dlss.rs`'s
@@ -283,8 +283,8 @@ GPU). From milestone 3 on, each needs Windows, a GPU and the game to check.
     Vulkan: its `vkCreateDevice` adds what its features need, its swap chain calls make and present
     the host's swap chain, and depth, motion vectors and the HUD-less colour are tagged as images
     with views (layout `GENERAL`). A device the interposer cannot make is made again with the
-    system's loader, Skodar off. Not checked on a card yet. 1.2.2's own Streamline backend
-    (`LARP_FG_BACKEND=streamline`) stays off.
+    system's loader, Skodar off. Not checked on a card yet. 1.2.2's own Streamline backend, which
+    did the same through D3D12 proxies, is gone: `LARP_FG_BACKEND=streamline` chooses Skodar.
   - Pipelines are kept between runs in a `VkPipelineCache` (`vulkan.cache`, with `vulkan.names`
     for warming), checked against the device's cache id and dropped whole when the card or driver
     changed. The D3D12 blob folders of earlier builds are named in the log as deletable.

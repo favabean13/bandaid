@@ -1,23 +1,23 @@
 //! Frame generation between the title's presented frames, by one of two
 //! generators: NVIDIA's DLSS frame generation, through NGX by default
 //! (the same core the upscaler uses, [`crate::dlss`]; nothing of NVIDIA's
-//! is linked) or through NVIDIA Streamline where `LARP_FG_BACKEND=streamline`
-//! asks for it ([`crate::streamline`]), or AMD's FSR frame generation
+//! is linked) or through NVIDIA Streamline as Skodar ([`crate::skodar`]),
+//! or AMD's FSR frame generation
 //! ([`crate::fsrfg`]). How many frames are generated to each of
 //! the title's (none, or one, two or three: 2x to 4x) and by which
 //! generator are asked for at any time ([`ask`], [`ask_generator`], from the
 //! layer's settings: at the start and from its menu), within what the
 //! generator offers ([`offered`]: DLSS up to three, FSR one); off until
-//! asked. Unless one is named, DLSS generates where NGX (or Streamline, when
-//! it is the backend) offers it, else FSR where AMD's runtime does. Either
+//! asked. Unless one is named, DLSS generates where NGX offers it, else FSR
+//! where AMD's runtime does. Either
 //! generator works with either of the layer's upscalers: both answer the
 //! title's upscaler dispatch, which gives frame generation its inputs.
 //!
-//! They differ in who shows the frames. With Streamline, Streamline does:
-//! the swap chain is its proxy, a frame's camera and inputs are given to it
-//! ([`streamline_frame`]) and the title's present, made as it always is,
-//! becomes the generated frames and the title's own, each shown at its time
-//! by Streamline's pacing. With NGX's DLSS and with FSR the layer does: the
+//! They differ in who shows the frames. With Skodar, Streamline does: a
+//! frame's camera and inputs are given to it ([`present_skodar`]) and the
+//! title's present, made as it always is, becomes the generated frames and
+//! the title's own, each shown at its time by Streamline's pacing. With NGX's
+//! DLSS and with FSR the layer does: the
 //! feature (NGX's, or the context AMD's runtime makes, [`crate::ffx`])
 //! writes into pictures of ours, and a thread of ours shows them (below).
 //! All need the same three things of each of the title's frames:
@@ -67,9 +67,6 @@
 //!   given to it with each evaluation (`DLSSG.MultiFrameCount`), not at its
 //!   making; our pictures are made again for the new count and its next
 //!   evaluation starts anew;
-//! - Streamline on, off, or from one count to another: it is given the new
-//!   options ([`crate::streamline::dlssg`]); it keeps its resources while
-//!   off;
 //! - from one generator to the other: the other's feature is made at the
 //!   next frame with inputs, and the one before goes once the lists that
 //!   named it have run; the generation starts anew.
@@ -144,8 +141,7 @@ const FSR_MOST: u32 = 1;
 /// What generates the frames.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Generator {
-    /// NVIDIA's, through NGX; or through Streamline
-    /// ([`crate::streamline`]), which then also shows the frames.
+    /// NVIDIA's, through NGX.
     Dlss,
     /// AMD's, through its FidelityFX runtime ([`crate::fsrfg`]).
     Fsr,
@@ -242,23 +238,9 @@ fn offered_by(generator: Generator) -> Result<u32, String> {
     found(generator).unwrap_or_else(|| Err(NO_UPSCALER.to_owned())).map(|most| most_now(generator, most))
 }
 
-/// The most frames DLSS generates to one of the title's as Streamline last
-/// said with its frame generation on (0: not said yet). [`prepare`] asks
-/// before the swap chain is made, when Streamline may not know.
-static DLSS_MOST: AtomicU32 = AtomicU32::new(0);
-
-/// `offered`, what [`prepare`] found for `generator`, or for DLSS what
-/// Streamline has said since.
-fn most_now(generator: Generator, offered: u32) -> u32 {
-    most_of(generator, offered, DLSS_MOST.load(Relaxed))
-}
-
-/// [`most_now`] with what Streamline said (`said`, 0: nothing).
-fn most_of(generator: Generator, offered: u32, said: u32) -> u32 {
-    match (generator, said) {
-        (Generator::Dlss, said) if said != 0 => said.min(MOST_GENERATED),
-        _ => offered.min(MOST_GENERATED),
-    }
+/// `offered`, what [`prepare`] found for `generator`, held to the layer's most.
+fn most_now(_generator: Generator, offered: u32) -> u32 {
+    offered.min(MOST_GENERATED)
 }
 
 /// The swap chain's back buffers for frame generation that shows up to
@@ -373,9 +355,6 @@ pub fn status() -> String {
         format!("{}: taken at the title's next present.", generator.name())
     } else {
         match generator {
-            Generator::Dlss if crate::streamline::active() => {
-                format!("DLSS generates {count} to each frame ({}x); Streamline shows and paces them.", count + 1)
-            }
             Generator::Dlss => format!("DLSS generates {count} to each frame ({}x).", count + 1),
             Generator::Fsr => format!("FSR generates {count} to each frame ({}x), by {}.", count + 1, fsr_version()),
             Generator::Mvfg => format!("MVFG generates {count} to each frame ({}x).", count + 1),
@@ -462,9 +441,8 @@ pub fn set_camera_source(source: fn() -> Option<Camera>) {
 }
 
 /// Asks each generator whether it is there, and keeps the answers for
-/// [`offered`]: NGX, once [`crate::dlss::prepare`] made it ready (or
-/// Streamline, set up when the host device was made, where it is the
-/// backend), and AMD's runtime, once [`crate::ffx::prepare`] loaded it.
+/// [`offered`]: NGX, once [`crate::dlss::prepare`] made it ready, and
+/// AMD's runtime, once [`crate::ffx::prepare`] loaded it.
 /// The lines to print: each generator's answer, and what frame generation
 /// starts with.
 pub fn prepare() -> Vec<String> {
@@ -516,10 +494,6 @@ fn available_dlss() -> Result<u32, String> {
     }
     if CAMERA_SOURCE.get().is_none() {
         return Err(NO_CAMERA_HOOK.to_owned());
-    }
-    if crate::streamline::active() {
-        // One until Streamline says more ([`DLSS_MOST`]).
-        return Ok(crate::streamline::dlssg_state().map_or(1, |(_, _, most)| most.clamp(1, MOST_GENERATED)));
     }
     let ngx = crate::dlss::ngx().ok_or("NGX is not ready (DLSS's line says why)")?;
     ngx.fg.clone().map(|most| most.clamp(1, MOST_GENERATED))
@@ -1089,28 +1063,12 @@ fn late_pacer_skips_only_superseded_generated_pictures() {
 #[cfg(test)]
 #[test]
 fn counts_are_held_to_what_the_card_generates() {
-    // NGX's or Streamline's most at the start: RTX 50 says 3 (or 5 with a
-    // 6x model; larp's most is 4x), RTX 40 says 1.
-    assert_eq!(most_of(Generator::Dlss, 3, 0), 3);
-    assert_eq!(most_of(Generator::Dlss, 1, 0), 1);
-    assert_eq!(most_of(Generator::Dlss, 5, 0), MOST_GENERATED);
-    // What Streamline said since wins, held to 4x.
-    assert_eq!(most_of(Generator::Dlss, 1, 5), MOST_GENERATED);
-    assert_eq!(most_of(Generator::Dlss, 3, 1), 1);
-    // FSR makes one, whatever was said of DLSS.
-    assert_eq!(most_of(Generator::Fsr, FSR_MOST, 5), FSR_MOST);
-    // 4x asked (3) of each: RTX 50 4x, RTX 40 2x, FSR 2x.
-    for (most, given) in [(3, 3), (1, 1)] {
-        assert_eq!(3.min(most_of(Generator::Dlss, most, 0)), given);
-    }
-    // The fallback is said where something is generated, less than asked.
-    assert_eq!(capped_key(Generator::Dlss, 3, 3), 0);
-    assert_eq!(capped_key(Generator::Dlss, 1, 1), 0);
-    assert_eq!(capped_key(Generator::Dlss, 3, 0), 0);
-    let rtx40 = capped_key(Generator::Dlss, 3, 1);
-    assert_ne!(rtx40, 0);
-    assert_ne!(rtx40, capped_key(Generator::Dlss, 2, 1));
-    assert_ne!(rtx40, capped_key(Generator::Fsr, 3, 1));
+    // NGX's most at the start: RTX 50 says 3 (or 5 with a 6x model; larp's most is 4x), RTX 40
+    // says 1; FSR makes one.
+    assert_eq!(most_now(Generator::Dlss, 3), 3);
+    assert_eq!(most_now(Generator::Dlss, 1), 1);
+    assert_eq!(most_now(Generator::Dlss, 5), MOST_GENERATED);
+    assert_eq!(most_now(Generator::Fsr, FSR_MOST), FSR_MOST)
 }
 
 #[cfg(test)]
@@ -1760,9 +1718,6 @@ pub(crate) fn present(
     // Skodar: Streamline's swap chain makes, shows and paces the frames at
     // the caller's own present.
     if target.0 == Generator::Skodar {
-        if SL_EACH.load(Relaxed) != 0 {
-            streamline_off();
-        }
         return present_skodar(host, swap_chain, (shown, over, hudless), window, format, plain, target);
     }
     if running() == Some(Generator::Skodar) {
@@ -1773,21 +1728,7 @@ pub(crate) fn present(
         RUNNING.store(0, Relaxed);
         tracing::info!("Skodar frame generation: off");
     }
-    // DLSS through Streamline: it generates, presents and paces.
-    if target.0 == Generator::Dlss && crate::streamline::active() {
-        {
-            // The layer's own generation goes off first.
-            let mut presenting = held(&PRESENTING);
-            if presenting.is_some() {
-                switch(&mut presenting, host, swap_chain, (window, format), (Generator::Fsr, 0));
-            }
-        }
-        return streamline_frame(host, swap_chain, shown, over, size, window, format, plain, target.1);
-    }
-    // NGX's DLSS or FSR, shown by the layer; Streamline's goes off first.
-    if SL_EACH.load(Relaxed) != 0 {
-        streamline_off();
-    }
+    // NGX's DLSS or FSR, shown by the layer.
     if target.1 == 0 && generated_each() == 0 {
         // Off, and nothing of ours is left.
         return false;
@@ -2142,277 +2083,6 @@ fn say_running(generator: Generator, each: u32) {
     }
 }
 
-/// DLSS, through Streamline: the frames generated to each of the title's
-/// as last given to it (0: off); the camera of the last frame given to
-/// DLSS-G; our lists (and the HUD-less picture) for the tags, which are not
-/// shown by us and start no pacer.
-static SL_EACH: AtomicU32 = AtomicU32::new(0);
-static SL_EARLIER: Mutex<Option<View>> = Mutex::new(None);
-static SL_SIDE: Mutex<Option<Presenting>> = Mutex::new(None);
-
-/// Streamline's frame generation off, its resources kept.
-fn streamline_off() {
-    crate::streamline::dlssg(false, 1);
-    SL_EACH.store(0, Relaxed);
-    GENERATED_EACH.store(0, Relaxed);
-    RUNNING.store(0, Relaxed);
-    forget_inputs();
-    *held(&SL_EARLIER) = None;
-    tracing::info!("DLSS frame generation: off; the title's frames are presented as they are");
-}
-
-/// The HUD-less picture for Streamline where the title's picture is
-/// stretched to the window: a render target of the window's size and
-/// format, in [`PICTURE_REST`] between uses, made again when either changes.
-fn sl_stretched(side: &mut Presenting, window: [u32; 2], format: DXGI_FORMAT) -> Option<ID3D12Resource> {
-    static MADE: Mutex<Option<(ID3D12Resource, [u32; 2], i32)>> = Mutex::new(None);
-    let mut made = held(&MADE);
-    if let Some((t, w, f)) = made.as_ref()
-        && *w == window
-        && *f == format.0
-    {
-        return Some(t.clone());
-    }
-    let desc = D3D12_RESOURCE_DESC {
-        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-        Width: u64::from(window[0]),
-        Height: window[1],
-        DepthOrArraySize: 1,
-        MipLevels: 1,
-        Format: format,
-        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-        Flags: larp_d3d::D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
-        ..Default::default()
-    };
-    let t = texture(&desc, PICTURE_REST)?;
-    // The one made before may still be read by lists in flight.
-    if let Some((old, _, _)) = made.replace((t.clone(), window, format.0)) {
-        side.retire(Box::new(old));
-    }
-    Some(t)
-}
-
-/// The title presents a frame with DLSS chosen, `count` frames to be
-/// generated to each (0: off): its camera and inputs are given to Streamline
-/// for the present the caller then makes as it always does (false: the
-/// caller presents), which Streamline turns into the generated frames and
-/// this one, each shown at its time. A frame without inputs (a menu, the
-/// loading screen, one read back at once) has DLSS-G off for its present.
-#[allow(clippy::too_many_arguments)]
-fn streamline_frame(
-    host: &Host,
-    swap_chain: &IDXGISwapChain3,
-    shown: &crate::resource::HostTexture,
-    _over: &[Over],
-    size: [u32; 2],
-    window: [u32; 2],
-    format: DXGI_FORMAT,
-    plain: bool,
-    count: u32,
-) -> bool {
-    let _zone = larp_tracy::zone!("frame generation: Streamline's inputs");
-    if count != SL_EACH.load(Relaxed) {
-        if count == 0 {
-            streamline_off();
-            return false;
-        }
-        SL_EACH.store(count, Relaxed);
-        GENERATED_EACH.store(count, Relaxed);
-        RUNNING.store(Generator::Dlss.index() as u32 + 1, Relaxed);
-        tracing::info!(
-            generated_each = count,
-            "DLSS frame generation: on, {count} generated to each frame of the title ({}x); Streamline presents \
-             and paces",
-            count + 1
-        );
-    }
-    if count == 0 {
-        return false;
-    }
-    TITLE_FRAMES.fetch_add(1, Relaxed);
-    let inputs = held(&SUBMITTED).take();
-    let frame = crate::reflex::presenting_frame();
-    let mut earlier = held(&SL_EARLIER);
-    let off = |earlier: &mut Option<View>, counter: &AtomicU64| {
-        counter.fetch_add(1, Relaxed);
-        *earlier = None;
-        crate::streamline::dlssg(false, count);
-        false
-    };
-    if plain {
-        return off(&mut earlier, &STEPPED_ASIDE);
-    }
-    let Some(inputs) = inputs else { return off(&mut earlier, &NO_INPUTS) };
-    let Some(view) = inputs.camera.as_ref().and_then(|camera| View::of(camera, inputs.planes, inputs.fov, inputs.depth_inverted)) else {
-        return off(&mut earlier, &NO_CAMERA);
-    };
-    if frame == 0 {
-        // No Reflex marker carries this present: its constants would
-        // match none.
-        static SAID: AtomicBool = AtomicBool::new(false);
-        if !SAID.swap(true, Relaxed) {
-            tracing::warn!("DLSS frame generation: a present without a Reflex frame; such frames are not generated to (said once)");
-        }
-        return off(&mut earlier, &FAILED[Generator::Dlss.index()]);
-    }
-    let reset = inputs.reset || earlier.is_none();
-    let before = earlier.unwrap_or(view);
-    let [right, up, forward, position] = view.axes();
-    let scale = |v: f32| if v == 0.0 { 1.0 } else { v };
-    let mut constants = crate::streamline::Constants::default();
-    constants.view_to_clip = single(&view.to_clip);
-    constants.clip_to_view = single(&view.from_clip);
-    constants.clip_to_prev_clip = single(&view.clip_to_clip_of(&before));
-    constants.prev_clip_to_clip = single(&before.clip_to_clip_of(&view));
-    constants.jitter = inputs.jitter;
-    // Streamline wants the vectors normalised (a screen's width is 1): the
-    // upscaler's scale (to pixels of the vectors' texture) over that size,
-    // as Darner gives it.
-    constants.mvec_scale = [
-        scale(inputs.vectors_scale[0]) / inputs.vectors_size[0].max(1) as f32,
-        scale(inputs.vectors_scale[1]) / inputs.vectors_size[1].max(1) as f32,
-    ];
-    constants.position = position;
-    constants.up = up;
-    constants.right = right;
-    constants.forward = forward;
-    constants.near = view.near;
-    constants.far = view.far;
-    constants.fov = view.fov;
-    constants.aspect = view.aspect;
-    constants.depth_inverted = u8::from(inputs.depth_inverted);
-    constants.camera_motion_included = slfg_flag(SLFG_CAMERA, 1);
-    constants.motion_vectors_3d = 0;
-    constants.reset = u8::from(reset);
-    constants.motion_vectors_dilated = slfg_flag(SLFG_DILATED, 0);
-    constants.motion_vectors_jittered = slfg_flag(SLFG_JITTERED, u8::from(inputs.vectors_jittered));
-    if !crate::streamline::set_constants(frame, &constants) {
-        return off(&mut earlier, &FAILED[Generator::Dlss.index()]);
-    }
-    let mut side = held(&SL_SIDE);
-    if side.is_none() {
-        *side = Presenting::new(host, swap_chain, (window, format));
-    }
-    let Some(p) = side.as_mut() else { return off(&mut earlier, &FAILED[Generator::Dlss.index()]) };
-    // The HUD-less colour, at the back buffer's size: the title's picture
-    // before its interface planes and our panel go over it (a copy where it
-    // has the window's size, drawn stretched where not). With it DLSS-G
-    // leaves the interface and the panel out of what it moves.
-    let hudless: Option<ID3D12Resource> = if size == window {
-        p.pictures_for(size, format, 0, &[]).map(|pictures| pictures.kept.clone())
-    } else {
-        sl_stretched(p, window, format)
-    };
-    let stretch = size != window;
-    let mut tagged = false;
-    let ran = p.run(host, |list| {
-        // SAFETY: an open list of ours; the title's picture read where its
-        // layout holds a copy's read or bracketed to where one does; our
-        // picture and input copies in their states of rest, left in them.
-        unsafe {
-            if let Some(kept) = &hudless {
-                if stretch {
-                    let (read, unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_SHADER_RESOURCE);
-                    crate::barriers::record_textures(list, &read);
-                    list.ResourceBarrier(&[transition(kept, PICTURE_REST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
-                    crate::planes::record(host, list, kept, window, format, &shown.texture, format, false);
-                    list.ResourceBarrier(&[transition(kept, D3D12_RESOURCE_STATE_RENDER_TARGET, PICTURE_REST)]);
-                    crate::barriers::record_textures(list, &unread);
-                } else {
-                    let (read, unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_COPY_SOURCE);
-                    crate::barriers::record_textures(list, &read);
-                    list.ResourceBarrier(&[transition(kept, PICTURE_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
-                    list.CopyResource(kept, &shown.texture);
-                    list.ResourceBarrier(&[transition(kept, D3D12_RESOURCE_STATE_COPY_DEST, PICTURE_REST)]);
-                    crate::barriers::record_textures(list, &unread);
-                }
-            }
-        }
-        let extent = |w: u32, h: u32| crate::streamline::Extent { top: 0, left: 0, width: w, height: h };
-        tagged = crate::streamline::tag(
-            frame,
-            list,
-            crate::streamline::Tag {
-                texture: &inputs.copies.depth,
-                state: INPUT_REST.0 as u32,
-                extent: extent(inputs.render[0], inputs.render[1]),
-            },
-            crate::streamline::Tag {
-                texture: &inputs.copies.vectors,
-                state: INPUT_REST.0 as u32,
-                extent: extent(inputs.vectors_size[0], inputs.vectors_size[1]),
-            },
-            hudless.as_ref().map(|kept| crate::streamline::Tag {
-                texture: kept,
-                state: PICTURE_REST.0 as u32,
-                extent: extent(window[0], window[1]),
-            }),
-        );
-    });
-    p.retire(Box::new((hudless.clone(), inputs.copies.clone())));
-    if !ran || !tagged {
-        return off(&mut earlier, &FAILED[Generator::Dlss.index()]);
-    }
-    crate::streamline::dlssg(true, count);
-    *earlier = Some(view);
-    RESETS.fetch_add(u64::from(reset), Relaxed);
-    GENERATED[Generator::Dlss.index()].fetch_add(u64::from(count), Relaxed);
-    // How DLSS-G stands (as of the last present), each frame: a change of
-    // status is said at once, the rest every ten seconds or so. As Darner
-    // does: on, asked for 2 or more, yet showing one frame a present for
-    // SL_STUCK_AFTER presents in a row, it is switched off (on again at the
-    // next frame), at most SL_STUCK_TRIES times until it shows more again.
-    if let Some((status, presented, most)) = crate::streamline::dlssg_state() {
-        // The panel's shown rate (F9) counts the frames Streamline added to the last present.
-        crate::overlay::perf::presented_more(u64::from(presented.saturating_sub(1)));
-        // What the menu offers and a count asked for is held to.
-        DLSS_MOST.store(most, Relaxed);
-        static STATUS: AtomicU32 = AtomicU32::new(0);
-        if STATUS.swap(status, Relaxed) != status {
-            tracing::warn!(
-                status = format_args!("{status:#x}"),
-                "DLSS frame generation: DLSS-G status changed (0 fine; bits: 1 resolution too low, \
-                 2 Reflex not seen, 4 HDR format, 8 constants invalid, 16 GetCurrentBackBufferIndex not called)"
-            );
-        }
-        static STUCK: AtomicU32 = AtomicU32::new(0);
-        static TRIES: AtomicU32 = AtomicU32::new(0);
-        const SL_STUCK_AFTER: u32 = 90;
-        const SL_STUCK_TRIES: u32 = 3;
-        if presented >= 2 {
-            STUCK.store(0, Relaxed);
-            TRIES.store(0, Relaxed);
-        } else if TRIES.load(Relaxed) < SL_STUCK_TRIES {
-            let stuck = STUCK.fetch_add(1, Relaxed) + 1;
-            if stuck >= SL_STUCK_AFTER {
-                STUCK.store(0, Relaxed);
-                let tries = TRIES.fetch_add(1, Relaxed) + 1;
-                crate::streamline::dlssg(false, count);
-                tracing::warn!(
-                    presents = SL_STUCK_AFTER,
-                    tries,
-                    status = format_args!("{status:#x}"),
-                    "DLSS frame generation: showed one frame a present that long; switched off to be \
-                     switched on again"
-                );
-            }
-        }
-        static LAST: Mutex<Option<Instant>> = Mutex::new(None);
-        let mut last = held(&LAST);
-        if last.is_none_or(|t| t.elapsed() >= Duration::from_secs(10)) {
-            *last = Some(Instant::now());
-            tracing::info!(
-                status = format_args!("{status:#x}"),
-                presented_each = presented,
-                most_generated = most,
-                hudless = hudless.is_some(),
-                "DLSS frame generation: running"
-            );
-        }
-    }
-    false
-}
-
 /// Skodar: the camera of the last frame given to Streamline (for how the
 /// camera moved to the next); our lists for the colour without the
 /// interface; and the textures it is drawn into, taken in turn (as the input
@@ -2630,15 +2300,6 @@ pub(crate) fn before_resize() {
     *held(&SKODAR_EARLIER) = None;
     if let Some(p) = held(&SKODAR_SIDE).as_ref() {
         p.wait();
-    }
-    if crate::streamline::active() && SL_EACH.load(Relaxed) != 0 {
-        // Off for the resize (DLSS-G presents on a thread of its own while
-        // on); the next frame with inputs turns it on again.
-        crate::streamline::dlssg(false, SL_EACH.load(Relaxed));
-        *held(&SL_EARLIER) = None;
-        if let Some(p) = held(&SL_SIDE).as_ref() {
-            p.wait();
-        }
     }
     let mut presenting = held(&PRESENTING);
     let Some(p) = presenting.as_mut() else { return };
