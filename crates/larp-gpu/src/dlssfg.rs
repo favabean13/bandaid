@@ -485,13 +485,8 @@ pub fn prepare() -> Vec<String> {
 }
 
 /// The most frames DLSS generates to one of the title's, or why it is not
-/// there: Streamline's frame generation where Streamline is the backend and
-/// set up (it loads it only on a card and driver that support it), else
-/// NGX's, as its capability parameters say (`crate::dlss::Ngx::fg`).
+/// there: NGX's, as its capability parameters say (`crate::dlss::Ngx::fg`).
 fn available_dlss() -> Result<u32, String> {
-    if false {
-        return Err("LARP_PRETEND_GPU=pascal: a GeForce GTX card has no DLSS frame generation".to_owned());
-    }
     if CAMERA_SOURCE.get().is_none() {
         return Err(NO_CAMERA_HOOK.to_owned());
     }
