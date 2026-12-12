@@ -10,8 +10,8 @@ use larp_shader::native::{ComputeIo, StageIo};
 use larp_shader::{HwStage, NativeProgram, ResourceType, RootParam, RootType, UsedResource};
 use larp_vk::{
     Barrier, Buffer, DescriptorHeaps, Fence, Footprint, GraphicsDesc, HeapKind, Image, ImageDesc,
-    ImageView, List, Pipeline, QueueKind, RootLayout, RootShape, SamplerDesc, ShaderCode, State,
-    View, ViewUse, vk,
+    ImageView, List, PIXEL_SHIFT, Pipeline, QueueKind, RootLayout, RootShape, SHIFT_CBV, SHIFT_SRV,
+    SHIFT_UAV, SamplerDesc, ShaderCode, State, View, ViewUse, vk,
 };
 
 // GFX10 encodings, as `larp-shader`'s own tests write them.
@@ -644,4 +644,188 @@ fn a_translated_pixel_program_draws_its_constants() {
     let (d, texels) = s.finish();
     assert!(texels.iter().all(|&t| t == GREEN), "{}", picture(&texels));
     common::no_validation_errors(&d);
+}
+
+/// Every VALU, VOPC, SALU and MUBUF opcode the translator takes, alone after an image load, and
+/// every MIMG opcode on a sampled and on a storage image: each translation makes a compute
+/// pipeline on the device with no validation message, so every capability the SPIR-V declares is
+/// one the device enables, and its bindings are the root layout's.
+#[test]
+fn every_translated_op_makes_a_pipeline() {
+    // image_load v5, v[1:2] of the image at s[16:23]; the op; buffer_store_dword v0
+    let load = [0x3C << 26 | 1 << 12 | 1 << 8 | 1 << 3, 4 << 16 | 5 << 8 | 1];
+    let mut programs: Vec<(String, ResourceType, Vec<u32>)> = Vec::new();
+    let mut with_load = |name: String, body: &[u32]| {
+        // v0 = 0, v1, v2 = s0, s1 (in a pixel program they would be the barycentrics otherwise)
+        let mut words = vec![
+            vop1(V_MOV_B32, 0, 128),
+            vop1(V_MOV_B32, 1, 0),
+            vop1(V_MOV_B32, 2, 1),
+        ];
+        words.extend_from_slice(&load);
+        words.extend_from_slice(body);
+        words.extend_from_slice(&buffer_store_dword(0, 8, 0));
+        programs.push((name, ResourceType::Srv, words));
+    };
+    for op in 0..0x80u16 {
+        with_load(format!("vop1 {op:#x}"), &[vop1(op, 0, 256 + 5)]);
+    }
+    for op in 0..0x40u8 {
+        with_load(format!("vop2 {op:#x}"), &[vop2(op, 0, 3, 256 + 5)]);
+    }
+    for op in 0x140..0x400u32 {
+        let vop3 = [0x35 << 26 | op << 16, 3 << 18 | 2 << 9 | (256 + 5)];
+        with_load(format!("vop3 {op:#x}"), &vop3);
+    }
+    for op in 0..0x100u32 {
+        let vopc = 0x7C00_0000 | op << 17 | 3 << 9 | (256 + 5);
+        with_load(format!("vopc {op:#x}"), &[vopc, vop2(0x01, 0, 5, 256 + 3)]);
+    }
+    for op in 0..0x40u32 {
+        let sop2 = 0x8000_0000 | op << 23 | 12 << 16 | 1 << 8;
+        with_load(format!("sop2 {op:#x}"), &[sop2, vop1(V_MOV_B32, 0, 12)]);
+    }
+    for op in 0..0x50u32 {
+        let sop1 = 0xBE80_0000 | 12 << 16 | op << 8;
+        with_load(format!("sop1 {op:#x}"), &[sop1, vop1(V_MOV_B32, 0, 12)]);
+    }
+    for op in 0..0x80u32 {
+        let mubuf = [
+            0x38 << 26 | op << 18 | 1 << 14 | 16,
+            0x80 << 24 | 2 << 16 | 5 << 8 | 1,
+        ];
+        with_load(
+            format!("mubuf {op:#x}"),
+            &[mubuf[0], mubuf[1], vop1(V_MOV_B32, 0, 256 + 5)],
+        );
+    }
+    for op in 0..0x80u32 {
+        for (view, sampler) in [(ResourceType::Srv, 6u32 << 21), (ResourceType::Uav, 0)] {
+            let mimg = [
+                0x3C << 26 | op << 18 | 1 << 13 | 1 << 8 | 1 << 3,
+                sampler | 4 << 16 | 5 << 8 | 1,
+            ];
+            let mut words = vec![
+                vop1(V_MOV_B32, 1, 0),
+                vop1(V_MOV_B32, 2, 1),
+                vop1(V_MOV_B32, 3, 128),
+            ];
+            words.extend_from_slice(&mimg);
+            words.push(vop1(V_MOV_B32, 0, 256 + 5));
+            words.extend_from_slice(&buffer_store_dword(0, 8, 0));
+            programs.push((format!("mimg {op:#x} {view:?}"), view, words));
+        }
+    }
+    let shaders: Vec<_> = programs
+        .iter()
+        .filter_map(|(name, view, body)| {
+            let shader =
+                larp_shader::emit::translate_native_spirv(&image_program(*view, body)).ok()?;
+            Some((name, shader))
+        })
+        .collect();
+    // the same as pixel programs exporting v0 to target 0, behind a vertex program of their own
+    let pixels: Vec<_> = programs
+        .iter()
+        .filter_map(|(name, view, body)| {
+            let native = as_pixel(image_program(*view, body));
+            let shader = larp_shader::emit::translate_native_spirv(&native).ok()?;
+            Some((name, shader))
+        })
+        .collect();
+    eprintln!(
+        "{} and {} of {} programs translate",
+        shaders.len(),
+        pixels.len(),
+        programs.len()
+    );
+    let Some(d) = common::device() else { return };
+    let heaps = DescriptorHeaps::new(&d, 4096, 16).unwrap();
+    let mut failed = Vec::new();
+    for (name, shader) in &shaders {
+        let before = d.validation_errors();
+        let shape = RootShape {
+            user_data_bytes: (shader.user_data_dwords() * 4).max(16),
+            srvs: shader.root_srvs.clone(),
+            uavs: shader.root_uavs.clone(),
+            cbvs: shader.root_cbvs.clone(),
+            ..Default::default()
+        };
+        let made = RootLayout::new(&d, &heaps, shape)
+            .and_then(|root| Pipeline::compute(&d, &Arc::new(root), &shader.spirv, None));
+        if let Err(e) = made {
+            failed.push(format!("{name}: {e}"));
+        } else if d.validation_errors() != before {
+            failed.push(format!("{name}: validation messages (above)"));
+        }
+    }
+    let vertex = common::target::code(include_bytes!("shaders/fullscreen.vs.spv"));
+    for (name, shader) in &pixels {
+        let before = d.validation_errors();
+        // the pixel stage's root views, PIXEL_SHIFT on
+        let pushed = shader
+            .root_srvs
+            .iter()
+            .map(|&r| {
+                (
+                    PIXEL_SHIFT + SHIFT_SRV + u32::from(r),
+                    vk::DescriptorType::STORAGE_BUFFER,
+                )
+            })
+            .chain(shader.root_uavs.iter().map(|&r| {
+                (
+                    PIXEL_SHIFT + SHIFT_UAV + u32::from(r),
+                    vk::DescriptorType::STORAGE_BUFFER,
+                )
+            }))
+            .chain(shader.root_cbvs.iter().map(|&r| {
+                (
+                    PIXEL_SHIFT + SHIFT_CBV + u32::from(r),
+                    vk::DescriptorType::UNIFORM_BUFFER,
+                )
+            }))
+            .collect();
+        let shape = RootShape {
+            user_data_bytes: 16,
+            pixel_user_data_bytes: (shader.user_data_dwords() * 4).next_multiple_of(16).max(16),
+            pushed,
+            ..Default::default()
+        };
+        let made = RootLayout::new(&d, &heaps, shape).and_then(|root| {
+            let desc = GraphicsDesc {
+                vertex: Some(vertex),
+                pixel: Some(ShaderCode {
+                    spirv: &shader.spirv,
+                    wave_size: None,
+                }),
+                targets: &[vk::Format::R8G8B8A8_UNORM],
+                ..Default::default()
+            };
+            Pipeline::graphics(&d, &Arc::new(root), &desc)
+        });
+        if let Err(e) = made {
+            failed.push(format!("pixel {name}: {e}"));
+        } else if d.validation_errors() != before {
+            failed.push(format!("pixel {name}: validation messages (above)"));
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+/// `native` (of [`image_program`]) as a pixel program that exports v0 to target 0 at its end.
+fn as_pixel(mut native: NativeProgram) -> NativeProgram {
+    native.stage = HwStage::Ps;
+    // v0, v1: the perspective barycentrics at the pixel's center
+    native.io = StageIo::Ps {
+        inputs: Vec::new(),
+        input_addr: 2,
+        db_shader_control: 0,
+        patches: Vec::new(),
+    };
+    native.code.truncate(native.code.len() - 4);
+    // exp mrt0 v0, v0, v0, v0 done vm; s_endpgm
+    for w in [0xF800_0000 | 1 << 12 | 1 << 11 | 0xF, 0, S_ENDPGM] {
+        native.code.extend_from_slice(&u32::to_le_bytes(w));
+    }
+    native
 }
