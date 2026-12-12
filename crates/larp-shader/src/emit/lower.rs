@@ -2525,6 +2525,7 @@ impl<'a> Lower<'a> {
                 implicit_derivatives(n)
                     || n.starts_with("ds_swizzle")
                     || n.contains("permute")
+                    || n.starts_with("v_permlane")
                     || n.starts_with("v_mbcnt")
                     || matches!(n, "v_readlane_b32" | "v_writelane_b32")
                     || matches!(&i.fields, Fields::Valu(v) if v.dpp.is_some())
@@ -15007,6 +15008,8 @@ mod int_image_load_tests {
     std::thread_local! {
         /// LDS the test program gets, in 512-byte blocks.
         static LDS_BLOCKS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+        /// The test program is a vertex program writing its result as the position.
+        static VERTEX: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         /// The test program runs in waves of 64.
         static WAVE64: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         /// The test program is a pixel program writing its result to target 0.
@@ -15042,9 +15045,13 @@ mod int_image_load_tests {
         words.extend_from_slice(&load);
         words.extend_from_slice(body);
         let pixel = PIXEL.get();
+        let vertex = VERTEX.get();
         if pixel {
             // exp mrt0 v0, v0, v0, v0 done vm
             words.extend_from_slice(&[0xF800_0000 | 1 << 12 | 1 << 11 | 0xF, 0]);
+        } else if vertex {
+            // exp pos0 v0, v0, v0, v0 done
+            words.extend_from_slice(&[0xF800_0000 | 1 << 11 | 12 << 4 | 0xF, 0]);
         } else {
             words.extend_from_slice(&buffer_store_dword(0, 8, 0));
         }
@@ -15110,6 +15117,25 @@ mod int_image_load_tests {
             postfx: Vec::new(),
         };
         let mut outputs = Vec::new();
+        if vertex {
+            native.stage = HwStage::Vs;
+            native.io = StageIo::Vs {
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+            };
+            outputs.push(crate::emit::container::SigElement {
+                name: "SV_Position".into(),
+                index: 0,
+                kind: 3,
+                comp: 9,
+                interp: 0,
+                row: Some(0),
+                col: 0,
+                cols: 4,
+                usage: 0xF,
+                half: false,
+            });
+        }
         if pixel {
             native.stage = HwStage::Ps;
             // v0, v1: the perspective barycentrics at the pixel's center
@@ -15454,8 +15480,8 @@ mod int_image_load_tests {
         assert!(failed.is_empty(), "{}", failed.join("\n"));
     }
 
-    /// Every VALU, VOPC, SALU, MUBUF, DS and MIMG opcode, alone after an image load in a compute
-    /// and in a pixel program, in waves of 32 and of 64: where DXIL takes it, the SPIR-V path takes
+    /// Every VALU, VOPC, SALU, MUBUF, DS and MIMG opcode, alone after an image load in a compute,
+    /// a pixel and a vertex program, in waves of 32 and of 64: where DXIL takes it, the SPIR-V path takes
     /// it too and writes a module `spirv-val` accepts.
     #[test]
     fn every_op_writes_spirv_where_dxil_does() {
@@ -15534,16 +15560,22 @@ mod int_image_load_tests {
         }
         let mut failed = Vec::new();
         let mut taken = 0;
+        // modules already checked (programs that lower alike)
+        let mut seen = std::collections::HashSet::new();
+        let mut modules = Vec::new();
         let load = image_load_2d(5, 1, 16, 1);
-        'stages: for (pixel, wave64) in [(false, false), (true, false), (false, true), (true, true)] {
+        let stages = [
+            ("cs", false, false, false),
+            ("ps", true, false, false),
+            ("vs", false, true, false),
+            ("cs64", false, false, true),
+            ("ps64", true, false, true),
+            ("vs64", false, true, true),
+        ];
+        for (stage, pixel, vertex, wave64) in stages {
             PIXEL.set(pixel);
+            VERTEX.set(vertex);
             WAVE64.set(wave64);
-            let stage = match (pixel, wave64) {
-                (false, false) => "cs",
-                (true, false) => "ps",
-                (false, true) => "cs64",
-                (true, true) => "ps64",
-            };
             for (n, (name, body)) in bodies.iter().enumerate() {
                 SAMPLED.set(n >= plain);
                 if try_lower_image_load_cs_with(load, body).is_err() {
@@ -15567,20 +15599,41 @@ mod int_image_load_tests {
                     let path = format!("{dir}/{stage}_{}.spv", name.replace(' ', "_"));
                     std::fs::write(path, crate::emit::spirv::bytes(&words)).unwrap();
                 }
-                match crate::emit::spirv::validate(&words) {
-                    None => break 'stages,
-                    Some(Ok(())) => {}
-                    Some(Err(e)) => {
-                        let first = e.lines().next().unwrap_or("");
-                        failed.push(format!("{stage} {name}: {first}"));
-                    }
+                if seen.insert(words.clone()) {
+                    modules.push((format!("{stage} {name}"), words));
                 }
             }
         }
         PIXEL.set(false);
+        VERTEX.set(false);
         WAVE64.set(false);
         LDS_BLOCKS.set(0);
         SAMPLED.set(false);
+        // each distinct module through `spirv-val`, on every core
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let checked: Vec<Option<Vec<String>>> = std::thread::scope(|scope| {
+            let workers: Vec<_> = modules
+                .chunks(modules.len().div_ceil(threads).max(1))
+                .map(|chunk| {
+                    scope.spawn(move || {
+                        let mut failed = Vec::new();
+                        for (name, words) in chunk {
+                            match crate::emit::spirv::validate(words)? {
+                                Ok(()) => {}
+                                Err(e) => {
+                                    let first = e.lines().next().unwrap_or("");
+                                    failed.push(format!("{name}: {first}"));
+                                }
+                            }
+                        }
+                        Some(failed)
+                    })
+                })
+                .collect();
+            workers.into_iter().map(|w| w.join().unwrap()).collect()
+        });
+        // (no spirv-val: the lowering is still checked)
+        failed.extend(checked.into_iter().flatten().flatten());
         assert!(failed.is_empty(), "{taken} taken by DXIL\n{}", failed.join("\n"));
     }
 }
