@@ -15007,6 +15007,8 @@ mod int_image_load_tests {
     std::thread_local! {
         /// LDS the test program gets, in 512-byte blocks.
         static LDS_BLOCKS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+        /// The test program runs in waves of 64.
+        static WAVE64: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         /// The test program is a pixel program writing its result to target 0.
         static PIXEL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         /// The test program has a sampler table (and two root constants, not four).
@@ -15050,7 +15052,7 @@ mod int_image_load_tests {
 
         let mut native = NativeProgram {
             stage: HwStage::Cs,
-            wave64: false,
+            wave64: WAVE64.get(),
             vgprs: 8,
             layout: vec![
                 RootParam {
@@ -15453,8 +15455,8 @@ mod int_image_load_tests {
     }
 
     /// Every VALU, VOPC, SALU, MUBUF, DS and MIMG opcode, alone after an image load in a compute
-    /// and in a pixel program: where DXIL takes it, the SPIR-V path takes it too and writes a
-    /// module `spirv-val` accepts.
+    /// and in a pixel program, in waves of 32 and of 64: where DXIL takes it, the SPIR-V path takes
+    /// it too and writes a module `spirv-val` accepts.
     #[test]
     fn every_op_writes_spirv_where_dxil_does() {
         let mut bodies: Vec<(String, Vec<u32>)> = Vec::new();
@@ -15533,9 +15535,15 @@ mod int_image_load_tests {
         let mut failed = Vec::new();
         let mut taken = 0;
         let load = image_load_2d(5, 1, 16, 1);
-        'stages: for pixel in [false, true] {
+        'stages: for (pixel, wave64) in [(false, false), (true, false), (false, true), (true, true)] {
             PIXEL.set(pixel);
-            let stage = if pixel { "ps" } else { "cs" };
+            WAVE64.set(wave64);
+            let stage = match (pixel, wave64) {
+                (false, false) => "cs",
+                (true, false) => "ps",
+                (false, true) => "cs64",
+                (true, true) => "ps64",
+            };
             for (n, (name, body)) in bodies.iter().enumerate() {
                 SAMPLED.set(n >= plain);
                 if try_lower_image_load_cs_with(load, body).is_err() {
@@ -15570,6 +15578,7 @@ mod int_image_load_tests {
             }
         }
         PIXEL.set(false);
+        WAVE64.set(false);
         LDS_BLOCKS.set(0);
         SAMPLED.set(false);
         assert!(failed.is_empty(), "{taken} taken by DXIL\n{}", failed.join("\n"));

@@ -138,8 +138,10 @@ GPU). From milestone 3 on, each needs Windows, a GPU and the game to check.
   - Entry points: `emit::translate_spirv` and `translate_quad_masked_spirv` (a `HostShader` whose
     `spirv` holds the module), `rect_list_gs_spirv`.
   - Checks: the `int_image_load_tests` programs through the whole translator, among them every
-    VALU, VOPC, SALU, MUBUF, DS and MIMG opcode alone in a compute and in a pixel program (1,368
-    programs DXIL takes); programs of every
+    VALU, VOPC, SALU, MUBUF, DS and MIMG opcode alone in a compute and in a pixel program, in
+    waves of 32 and of 64 (2,776 programs DXIL takes); a translated compute program sampling with
+    run-time offsets and one adding to a texel through image atomics, run on a device
+    (`larp-vk`'s `tests/translated.rs`); programs of every
     stage (vertex, pixel, compute, mesh, geometry) and every operation family built on the emitter
     directly; all pass `spirv-val --target-env vulkan1.3 --scalar-block-layout`.
   - Next: with the game's shader book, `LARP_BOOK=<file> cargo test -p larp-shader --release
