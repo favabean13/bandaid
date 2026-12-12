@@ -521,15 +521,41 @@ pub fn translate_spirv(container: &[u8]) -> Result<HostShader, ShaderError> {
     lower::with_spirv(|| translate(container))
 }
 
-/// A bare console program (no container: no signatures, no rules by hash) translated for a
-/// Vulkan host, through the stages [`translate`] takes. For tests of hosts that run programs
-/// the GFX10 assembler of a test made: `larp-vk`'s.
+/// A bare console program (no container: no rules by hash, and as signature only a pixel
+/// program's float4 `SV_Target<n>` for each target n it exports to) translated for a Vulkan host,
+/// through the stages [`translate`] takes. For tests of hosts that run programs the GFX10
+/// assembler of a test made: `larp-vk`'s.
 #[doc(hidden)]
 pub fn translate_native_spirv(native: &NativeProgram) -> Result<HostShader, ShaderError> {
     let p = ir::build(&native.code, native.wave64, native.vgprs)?;
     let st = structure::structure(&p)?;
     let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
     let stage_io = io::raise(&p, native)?;
+    let mut targets: Vec<u8> = stage_io
+        .exports
+        .iter()
+        .filter_map(|e| match e.target {
+            io::Target::Color(n) if native.stage == HwStage::Ps => Some(n),
+            _ => None,
+        })
+        .collect();
+    targets.sort_unstable();
+    targets.dedup();
+    let outputs = targets
+        .into_iter()
+        .map(|n| SigElement {
+            name: "SV_Target".into(),
+            index: n.into(),
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(n.into()),
+            col: 0,
+            cols: 4,
+            usage: 0xF,
+            half: false,
+        })
+        .collect();
     let parts = lower::Parts {
         native,
         p: &p,
@@ -537,7 +563,7 @@ pub fn translate_native_spirv(native: &NativeProgram) -> Result<HostShader, Shad
         io: &stage_io,
         res: &res,
         inputs: Vec::new(),
-        outputs: Vec::new(),
+        outputs,
         prims: Vec::new(),
         mesh_stride: 0,
     };

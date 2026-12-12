@@ -9,8 +9,9 @@ use std::time::Duration;
 use larp_shader::native::{ComputeIo, StageIo};
 use larp_shader::{HwStage, NativeProgram, ResourceType, RootParam, RootType, UsedResource};
 use larp_vk::{
-    Barrier, Buffer, DescriptorHeaps, Fence, Footprint, HeapKind, Image, ImageDesc, ImageView,
-    List, Pipeline, QueueKind, RootLayout, RootShape, SamplerDesc, State, View, ViewUse, vk,
+    Barrier, Buffer, DescriptorHeaps, Fence, Footprint, GraphicsDesc, HeapKind, Image, ImageDesc,
+    ImageView, List, Pipeline, QueueKind, RootLayout, RootShape, SamplerDesc, ShaderCode, State,
+    View, ViewUse, vk,
 };
 
 // GFX10 encodings, as `larp-shader`'s own tests write them.
@@ -563,5 +564,84 @@ fn translated_image_atomics_add() {
         [200, 205, 212],
         "the values before each add, then the sum"
     );
+    common::no_validation_errors(&d);
+}
+
+/// A translated pixel program: its user data at the pixel stage's binding, its target 0 the
+/// color from its four root constants, drawn over the target behind a vertex program of its own.
+#[test]
+fn a_translated_pixel_program_draws_its_constants() {
+    use common::target::*;
+    // v0..v3 = s0..s3; exp mrt0 v0, v1, v2, v3 done vm
+    let mut words: Vec<u32> = (0..4u8).map(|i| vop1(V_MOV_B32, i, u16::from(i))).collect();
+    words.extend_from_slice(&[
+        0xF800_0000 | 1 << 12 | 1 << 11 | 0xF,
+        3 << 24 | 2 << 16 | 1 << 8,
+    ]);
+    words.push(S_ENDPGM);
+    let native = NativeProgram {
+        stage: HwStage::Ps,
+        wave64: false,
+        vgprs: 8,
+        layout: vec![RootParam {
+            root: RootType::Constants,
+            table_offset_dwords: 0,
+            sgprs: 4,
+            base_register: 0,
+            user_data: 0,
+            slot: 0,
+        }],
+        used: Vec::new(),
+        // v0, v1: the perspective barycentrics at the pixel's center
+        io: StageIo::Ps {
+            inputs: Vec::new(),
+            input_addr: 2,
+            db_shader_control: 0,
+            patches: Vec::new(),
+        },
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        postfx: Vec::new(),
+    };
+    let shader = larp_shader::emit::translate_native_spirv(&native).expect("translates");
+    assert!(
+        shader.root_srvs.is_empty() && shader.root_uavs.is_empty() && shader.root_cbvs.is_empty()
+    );
+    let Some(mut s) = setup() else { return };
+    let d = s.d.clone();
+    let root = Arc::new(
+        RootLayout::new(
+            &d,
+            &s.heaps,
+            RootShape {
+                user_data_bytes: 32,
+                pixel_user_data_bytes: (shader.user_data_dwords() * 4).next_multiple_of(16),
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
+    let pipeline = Pipeline::graphics(
+        &d,
+        &root,
+        &GraphicsDesc {
+            vertex: Some(code(include_bytes!("shaders/fullscreen.vs.spv"))),
+            pixel: Some(ShaderCode {
+                spirv: &shader.spirv,
+                wave_size: None,
+            }),
+            targets: &[s.target.desc.format],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    // the four constants: opaque green
+    let user = ring(&d, &[([0.0, 1.0, 0.0, 1.0], 0.0)]);
+    s.list.set_targets(&[Some(&s.rtv)], None);
+    s.whole_viewport();
+    s.list.bind(&pipeline, &s.heaps);
+    s.list.set_root(&user, 0, &[], &[], &[]).unwrap();
+    s.list.draw(3, 1, 0, 0);
+    let (d, texels) = s.finish();
+    assert!(texels.iter().all(|&t| t == GREEN), "{}", picture(&texels));
     common::no_validation_errors(&d);
 }
