@@ -367,8 +367,8 @@ mod tests {
 
     #[test]
     fn the_shader_matches_and_views_decode_srgb_albedo_only() {
-        let s = source();
-        assert!(s.contains(&format!("#define LARP_RR_ROOT \"{ROOT}\"")));
+        // (the program larp-spirv compiles)
+        let s = include_str!("../shaders/rr_decode.hlsl");
         assert!(
             s.contains("2.0 / 4095.0")
                 && s.contains("(b.y & 15u) << 8")

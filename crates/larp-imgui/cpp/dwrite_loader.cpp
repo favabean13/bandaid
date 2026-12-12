@@ -43,7 +43,8 @@ bool file_of(const LarpFontSpec* spec, ComPtr<IDWriteFontFile>& file, UINT32& in
                                                                    nullptr, &file));
     }
     ComPtr<IDWriteFontCollection> fonts;
-    if (FAILED(g_factory->GetSystemFontCollection(&fonts, FALSE))) return false;
+    // (through the first interface: later ones add overloads that hide it in MinGW's headers)
+    if (FAILED(static_cast<IDWriteFactory*>(g_factory.Get())->GetSystemFontCollection(&fonts, FALSE))) return false;
     UINT32 at = 0;
     BOOL found = FALSE;
     if (FAILED(fonts->FindFamilyName(spec->family, &at, &found)) || !found) return false;
