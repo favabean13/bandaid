@@ -1979,9 +1979,8 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
         match host.log_messages() {
             Some(first) => text.push_str(&format!("; debug layer: {first}")),
             None if host.messages.is_none() => text.push_str(
-                "; no debug layer messages (LARP_D3D12_DEBUG=1, where the D3D12 has the layer; \
-                 vkd3d-proton has none, and reports a fault in its own log with VKD3D_CONFIG=fault and \
-                 VKD3D_DEBUG=err)",
+                "; no validation messages (LARP_D3D12_DEBUG=1 turns the Khronos validation layer on, \
+                 LARP_VK_BREADCRUMBS=1 the lists' breadcrumbs)",
             ),
             None => {}
         }
@@ -1993,30 +1992,12 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
     if removed {
         crate::aftermath::wait_dump();
     }
-    // vkd3d-proton marks the device removed before it writes its fault
-    // report (up to 5 s to see the loss, 1 s for the driver's report: its
-    // `device.c`, `d3d12_device_report_fault`); ending the process at once
-    // would cut the report off.
-    if removed && let Some(config) = vkd3d_reports_faults() {
-        tracing::error!("device removal: the process ends in 6 s, after vkd3d-proton's fault report (VKD3D_CONFIG={config})");
-        std::thread::sleep(std::time::Duration::from_secs(6));
-    }
+    #[cfg(not(feature = "aftermath"))]
+    let _ = removed;
     match ON_FAILURE.get() {
         Some(report) => report(&text),
         None => std::process::abort(),
     }
-}
-
-/// `VKD3D_CONFIG`, if it asks vkd3d-proton for its fault report or its
-/// breadcrumbs (`fault`, `breadcrumbs`, `breadcrumbs_sync`,
-/// `breadcrumbs_trace`: whole names between commas or semicolons, as it
-/// reads them).
-fn vkd3d_reports_faults() -> Option<String> {
-    let config = std::env::var("VKD3D_CONFIG").ok()?;
-    config
-        .split([',', ';'])
-        .any(|o| o == "fault" || o == "breadcrumbs" || o == "breadcrumbs_sync" || o == "breadcrumbs_trace")
-        .then_some(config)
 }
 
 /// The host GPU, created on first use; `None` without one (a run then
@@ -3045,8 +3026,8 @@ pub(crate) fn heap_kind(resource: &ID3D12Resource) -> String {
 /// on (`crate::aftermath`, a build with the `aftermath` feature), whose dump names the resource a faulting
 /// address lay in, alive or destroyed; or with `LARP_NAME_OBJECTS` set
 /// (in every build), for a report taken outside the program: the same dump
-/// through Nsight's crash-dump monitor (under vkd3d-proton the names reach
-/// the driver only with `debug_utils` in `VKD3D_CONFIG`).
+/// through Nsight's crash-dump monitor (the names reach the driver through
+/// `VK_EXT_debug_utils`, where the loader has it).
 /// `crate::aftermath::wanted`, in a build with the `aftermath` feature.
 fn aftermath_wanted() -> bool {
     #[cfg(feature = "aftermath")]
@@ -12547,10 +12528,8 @@ fn unfinished_flights() {
 }
 
 /// Diagnostics: the rest of a wait for the card that already took long, in
-/// 1 s slices; a removed host device ends the run here. With vkd3d-proton's
-/// fault report or breadcrumbs on (`VKD3D_CONFIG=fault`, `breadcrumbs`) a
-/// removed device's fences stay where they were (its `command.c`,
-/// `d3d12_device_removed_unblocks_fences`), so the wait would never end.
+/// 1 s slices; a removed host device ends the run here, as a wait on a
+/// fence the lost device was to signal would never end.
 #[cfg(feature = "diagnostics")]
 fn wait_long(event: HANDLE, what: &str) {
     loop {
