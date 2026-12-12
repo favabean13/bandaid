@@ -49,9 +49,6 @@ mod drivercache;
 pub mod heapfeed;
 // bandaid: the fed heap's copies read from title memory in place (`LARP_INPLACE`, off by default).
 pub mod inplace;
-/// What ends the host's render passes, counted.
-#[cfg(feature = "diagnostics")]
-mod passes;
 pub mod pager;
 pub mod pieces;
 /// Streamed mip levels on the card, under handles (in the title's memory's place).

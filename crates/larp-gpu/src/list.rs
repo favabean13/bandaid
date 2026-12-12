@@ -182,22 +182,6 @@ pub(crate) fn tables_done(lists: &[This]) {
     }
 }
 
-/// The host lists a title list was recorded into, as the addresses the
-/// host knows them by: its earlier parts, then the one it records in.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn host_parts(this: This) -> Vec<usize> {
-    use larp_d3d::Interface;
-    if this.is_null() {
-        return Vec::new();
-    }
-    // SAFETY: the title passes one of our lists, closed: nothing records
-    // into it.
-    let list = unsafe { &*this.cast::<List>() };
-    (list.earlier.iter().map(|p| &p.host).chain(list.host.as_ref()))
-        .map(|h| h.list.as_raw() as usize)
-        .collect()
-}
-
 /// The host list behind a title list, if there is a host GPU.
 /// bandaid (`crate::defer`): the list's notes, if its calls are being
 /// written down (from its reset to its close, or to the first call that is

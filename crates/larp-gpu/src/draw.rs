@@ -7635,8 +7635,6 @@ fn host_signature_made(kind: u32, stride: u32) -> Option<ID3D12CommandSignature>
         return None;
     }
     let signature = signature?;
-    #[cfg(feature = "diagnostics")]
-    crate::passes::signature(&signature, kind);
     made.push(((kind, stride), signature.clone()));
     Some(signature)
 }

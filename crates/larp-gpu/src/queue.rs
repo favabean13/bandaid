@@ -917,12 +917,6 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         // (bandaid `LARP_EXEC_HELP=1`: the waits helped.)
         crate::list::settle_execute_all(lists);
         _par.translated();
-        #[cfg(feature = "diagnostics")]
-        crate::passes::submitted(
-            this as usize,
-            if this.is_null() { u32::MAX } else { queue(this).kind },
-            lists.iter().flat_map(|&l| crate::list::host_parts(l)),
-        );
         if !this.is_null() {
             // bandaid (`LARP_EXEC_BATCH`): from the frame's later executes on, the lists wait in a batch
             // that one host submission sends; anything else first sends the batch.

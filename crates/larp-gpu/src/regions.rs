@@ -418,6 +418,7 @@ impl<const INLINE: usize> RangeSet<INLINE> {
     }
 
     /// Every range, in the order added.
+    #[cfg(test)]
     fn ranges(&self) -> Vec<(usize, usize)> {
         let count = self.count.load(Acquire);
         let mut all: Vec<(usize, usize)> =

@@ -6685,8 +6685,6 @@ impl Host {
         };
         {
             let prelude = OnceLock::new();
-            #[cfg(feature = "diagnostics")]
-            crate::passes::watch(&list);
             let list7 = list.cast::<ID3D12GraphicsCommandList7>()?;
             Ok(HostList {
                 list,
