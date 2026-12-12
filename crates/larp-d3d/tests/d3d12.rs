@@ -454,7 +454,31 @@ fn draw_through_d3d12() {
             .unwrap();
     let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
     let orange = [1.0f32, 0.5, 0.0, 1.0];
+    // The target's contents discarded first (a texture barrier from no layout), in the barrier
+    // that waits for nothing before it.
+    let discard = D3D12_TEXTURE_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC_NONE,
+        SyncAfter: D3D12_BARRIER_SYNC_RENDER_TARGET,
+        AccessBefore: D3D12_BARRIER_ACCESS_NO_ACCESS,
+        AccessAfter: D3D12_BARRIER_ACCESS_RENDER_TARGET,
+        LayoutBefore: D3D12_BARRIER_LAYOUT_UNDEFINED,
+        LayoutAfter: D3D12_BARRIER_LAYOUT_RENDER_TARGET,
+        pResource: ManuallyDrop::new(Some(target.clone())),
+        Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE {
+            IndexOrFirstMipLevel: u32::MAX,
+            ..Default::default()
+        },
+        Flags: D3D12_TEXTURE_BARRIER_FLAGS::default(),
+    };
     unsafe {
+        list.Barrier(&[D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_TEXTURE,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 {
+                pTextureBarriers: &discard,
+            },
+        }]);
+        drop(ManuallyDrop::into_inner(discard.pResource));
         list.ClearRenderTargetView(rtv, &[0.0, 0.0, 1.0, 1.0], None);
         list.OMSetRenderTargets(1, Some(&rtv), false, None);
         list.SetGraphicsRootSignature(&root);

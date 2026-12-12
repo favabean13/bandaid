@@ -149,6 +149,29 @@ impl State {
     }
 }
 
+/// `image`'s mips and layers `(first, count)`, all of each where `None`.
+fn range(
+    image: &dyn Texture,
+    mips: Option<(u32, u32)>,
+    layers: Option<(u32, u32)>,
+) -> vk::ImageSubresourceRange {
+    let d = image.desc();
+    let all_layers = if d.dim == vk::ImageType::TYPE_3D {
+        1
+    } else {
+        d.depth_or_layers.max(1)
+    };
+    let (base_mip_level, level_count) = mips.unwrap_or((0, d.mips.max(1)));
+    let (base_array_layer, layer_count) = layers.unwrap_or((0, all_layers));
+    vk::ImageSubresourceRange {
+        aspect_mask: image.aspects(),
+        base_mip_level,
+        level_count,
+        base_array_layer,
+        layer_count,
+    }
+}
+
 /// The aspects of a format's texels.
 pub fn aspects(format: vk::Format) -> vk::ImageAspectFlags {
     use vk::Format as F;
@@ -464,14 +487,45 @@ impl List {
         before: (vk::PipelineStageFlags2, vk::AccessFlags2),
         after: (vk::PipelineStageFlags2, vk::AccessFlags2),
     ) {
+        self.memory_barrier_discarding(before, after, &[]);
+    }
+
+    /// [`List::memory_barrier`] that also discards the contents of `discarded` (D3D12's texture
+    /// barriers from `LAYOUT_UNDEFINED`): their layouts change in the same dependency, after
+    /// the work `before` names and before that of `after`.
+    pub fn memory_barrier_discarding(
+        &mut self,
+        before: (vk::PipelineStageFlags2, vk::AccessFlags2),
+        after: (vk::PipelineStageFlags2, vk::AccessFlags2),
+        discarded: &[&dyn Texture],
+    ) {
         self.end_pass();
         self.ordered_by(before, after);
+        let (ss, sa) = self.supported(before.0, before.1);
+        let (ds, da) = self.supported(after.0, after.1);
         let b = vk::MemoryBarrier2::default()
-            .src_stage_mask(before.0)
-            .src_access_mask(before.1)
-            .dst_stage_mask(after.0)
-            .dst_access_mask(after.1);
-        let info = vk::DependencyInfo::default().memory_barriers(std::slice::from_ref(&b));
+            .src_stage_mask(ss)
+            .src_access_mask(sa)
+            .dst_stage_mask(ds)
+            .dst_access_mask(da);
+        let images: Vec<_> = discarded
+            .iter()
+            .map(|image| {
+                vk::ImageMemoryBarrier2::default()
+                    .src_stage_mask(ss)
+                    .dst_stage_mask(ds)
+                    .dst_access_mask(da)
+                    .old_layout(vk::ImageLayout::UNDEFINED)
+                    .new_layout(vk::ImageLayout::GENERAL)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(image.image())
+                    .subresource_range(range(*image, None, None))
+            })
+            .collect();
+        let info = vk::DependencyInfo::default()
+            .memory_barriers(std::slice::from_ref(&b))
+            .image_memory_barriers(&images);
         unsafe { self.device.raw.cmd_pipeline_barrier2(self.raw, &info) };
     }
 
@@ -510,13 +564,6 @@ impl List {
                         add((ss, sa, old), (ds, da, new));
                         continue;
                     }
-                    let all_layers = if image.desc().dim == vk::ImageType::TYPE_3D {
-                        1
-                    } else {
-                        image.desc().depth_or_layers.max(1)
-                    };
-                    let (base_mip, mip_count) = mips.unwrap_or((0, image.desc().mips.max(1)));
-                    let (base_layer, layer_count) = layers.unwrap_or((0, all_layers));
                     let (ss, sa) = self.supported(ss, sa);
                     let (ds, da) = self.supported(ds, da);
                     images.push(
@@ -530,13 +577,7 @@ impl List {
                             .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                             .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                             .image(image.image())
-                            .subresource_range(vk::ImageSubresourceRange {
-                                aspect_mask: image.aspects(),
-                                base_mip_level: base_mip,
-                                level_count: mip_count,
-                                base_array_layer: base_layer,
-                                layer_count,
-                            }),
+                            .subresource_range(range(image, mips, layers)),
                     );
                 }
                 Barrier::Uav => {

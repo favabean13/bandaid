@@ -1061,7 +1061,7 @@ impl ID3D12GraphicsCommandList {
                 src.1 |= access(ab);
                 dst.1 |= access(aa);
             };
-            let mut discards: Vec<Arc<Resource>> = Vec::new();
+            let mut discards: Vec<&dyn larp_vk::Texture> = Vec::new();
             for g in groups {
                 let n = g.NumBarriers as usize;
                 // SAFETY: the union's member the type names, of `n` barriers.
@@ -1086,9 +1086,10 @@ impl ID3D12GraphicsCommandList {
                                     b.AccessAfter.0 as u32,
                                 );
                                 if b.LayoutBefore.0 == -1
-                                    && let Some(r) = b.pResource.as_ref()
+                                    && let Some(t) =
+                                        b.pResource.as_ref().and_then(|r| r.0.texture())
                                 {
-                                    discards.push(r.0.clone());
+                                    discards.push(t);
                                 }
                             }
                         }
@@ -1115,21 +1116,7 @@ impl ID3D12GraphicsCommandList {
                     vk::AccessFlags2::NONE,
                 );
             }
-            l.memory_barrier(src, dst);
-            if !discards.is_empty() {
-                let images: Vec<_> = discards
-                    .iter()
-                    .filter_map(|r| r.texture())
-                    .map(|t| larp_vk::Barrier::Image {
-                        image: t,
-                        before: VkState::Undefined,
-                        after: VkState::Common,
-                        mips: None,
-                        layers: None,
-                    })
-                    .collect();
-                l.barrier(&images);
-            }
+            l.memory_barrier_discarding(src, dst, &discards);
             Ok(())
         });
     }
