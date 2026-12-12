@@ -277,9 +277,14 @@ GPU). From milestone 3 on, each needs Windows, a GPU and the game to check.
   - SDK modules on their Vulkan paths: DLSS and DLSS frame generation through NGX's Vulkan
     exports (the extensions NGX names asked for before the device is made), FSR and FSR frame
     generation through FidelityFX's Vulkan backend (`amd_fidelityfx_vk.dll`), each image handed
-    over in the layout the SDK expects and taken back (`List::hand_over`, `take_back`). Streamline
-    (`LARP_FG_BACKEND=streamline`, Skodar) stays off: its Vulkan integration (the interposer as the
-    Vulkan loader) is not written; DLSS frame generation is the layer's own through NGX.
+    over in the layout the SDK expects and taken back (`List::hand_over`, `take_back`). Skodar
+    (DLSS frame generation shown by Streamline) loads Vulkan for the host device from
+    `sl.interposer.dll` (`larp_d3d::use_loader`), as Streamline's manual-hooking guide has it for
+    Vulkan: its `vkCreateDevice` adds what its features need, its swap chain calls make and present
+    the host's swap chain, and depth, motion vectors and the HUD-less colour are tagged as images
+    with views (layout `GENERAL`). A device the interposer cannot make is made again with the
+    system's loader, Skodar off. Not checked on a card yet. 1.2.2's own Streamline backend
+    (`LARP_FG_BACKEND=streamline`) stays off.
   - Pipelines are kept between runs in a `VkPipelineCache` (`vulkan.cache`, with `vulkan.names`
     for warming), checked against the device's cache id and dropped whole when the card or driver
     changed. The D3D12 blob folders of earlier builds are named in the log as deletable.

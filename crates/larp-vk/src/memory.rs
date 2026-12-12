@@ -335,7 +335,9 @@ pub struct ImageDesc {
 }
 
 impl ImageDesc {
-    fn info(&self) -> vk::ImageCreateInfo<'static> {
+    /// The image's creation info (its usage and flags are what vendor SDKs ask of a tagged
+    /// image: Streamline).
+    pub fn info(&self) -> vk::ImageCreateInfo<'static> {
         use vk::ImageUsageFlags as U;
         let mut usage = U::TRANSFER_SRC | U::TRANSFER_DST;
         if self.shader_resource {

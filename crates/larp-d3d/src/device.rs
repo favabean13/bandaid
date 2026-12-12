@@ -243,12 +243,12 @@ pub fn device_options() -> larp_vk::DeviceOptions {
 /// The library the next device made loads Vulkan from ([`use_loader`]).
 static LOADER: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
 
-/// Has every device made from now load Vulkan from `path` in place of the system's loader:
-/// Streamline's `sl.interposer.dll`, which hooks the device and swap chain made through it
-/// (`larp_vk::DeviceOptions::loader`). DXGI's adapter list keeps the system's. Call before
-/// `D3D12CreateDevice`.
-pub fn use_loader(path: std::path::PathBuf) {
-    *LOADER.lock().unwrap_or_else(|e| e.into_inner()) = Some(path);
+/// Has every device made from now load Vulkan from `path` in place of the system's loader
+/// (`None`: the system's again): Streamline's `sl.interposer.dll`, which hooks the device and
+/// swap chain made through it (`larp_vk::DeviceOptions::loader`). DXGI's adapter list keeps the
+/// system's. Call before `D3D12CreateDevice`.
+pub fn use_loader(path: Option<std::path::PathBuf>) {
+    *LOADER.lock().unwrap_or_else(|e| e.into_inner()) = path;
 }
 
 /// `D3D12CreateDevice`: a device on `adapter` (the first, discrete first, with `None`). The

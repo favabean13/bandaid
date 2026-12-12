@@ -2523,7 +2523,7 @@ fn skodar_camera(view: &View, before: &View) -> crate::skodar::Camera {
 /// (with the title's camera and the colour without the interface, where
 /// there are) and Streamline's swap chain makes and paces the generated
 /// frames at the host's own present; ours shows nothing. Always false: the
-/// caller presents, through Streamline's proxy. (The larp-framegen build's.)
+/// caller presents, through Streamline's interposer. (The larp-framegen build's.)
 #[allow(clippy::too_many_arguments)]
 fn present_skodar(
     host: &Host,

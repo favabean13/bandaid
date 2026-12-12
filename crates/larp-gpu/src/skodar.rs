@@ -10,24 +10,27 @@
 //! Reflex markers it needs), instead of the layer's pacer. Everything else
 //! stays the layer's: the upscaler (DLSS through NGX, or FSR) gives the
 //! frame's depth and motion vectors, whose copies [`crate::dlssfg`] already
-//! makes, and the host presents as it always does, through Streamline's
-//! proxy of its swap chain.
+//! makes, and the host presents as it always does, through the swap chain
+//! calls of Streamline's interposer.
 //!
 //! Chosen at the start (`frame_generator = skodar` in the settings, or
 //! `LARP_FRAME_GENERATOR=skodar`): Streamline has to be in before the
-//! host device is made, the host's graphics queue is made through its proxy
-//! of the device, and the swap chain through its proxy of the factory. With
-//! anything missing (the folder, a signature, the feature on this card, a
-//! proxy) the layer runs as it does without it, with a line in the log that
-//! says why. The folder is `LARP_SKODAR_PATH`, else `LARP_STREAMLINE_PATH`,
+//! host device is made, which then loads Vulkan from Streamline's interposer
+//! (`larp_d3d::use_loader`): its `vkCreateDevice` adds the extensions, features
+//! and queues its features need, and its swap chain and present calls are
+//! the ones the host's swap chain makes and presents with. With anything
+//! missing (the folder, a signature, the feature on this card, a device
+//! through the interposer) the layer runs as it does without it, with a line
+//! in the log that says why. The folder is `LARP_SKODAR_PATH`, else `LARP_STREAMLINE_PATH`,
 //! else `LARP_STREAMLINE_DIR`, else `streamline` beside the program:
 //! `sl.interposer.dll`, `sl.common.dll`, `sl.dlss_g.dll`, `sl.reflex.dll`,
 //! `sl.pcl.dll` and `nvngx_dlssg.dll`, NVIDIA's own files. `LARP_DLSS_PATH`
 //! is Streamline's second plugin folder, so that NGX, which Streamline sets
 //! up with its plugin folders as model folders, still finds DLSS's model.
 //!
-//! Streamline is used with manual hooking: nothing of D3D12 or DXGI is hooked
-//! globally; only the objects handed to `slUpgradeInterface` are proxies.
+//! Streamline is used with manual hooking (Streamline's guide for Vulkan): the
+//! system's Vulkan loader stays for everything else (DXGI's adapter list), and
+//! command buffers are not tracked by it.
 
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
@@ -35,12 +38,11 @@ pub(crate) mod abi;
 
 use std::ffi::{CStr, c_char, c_void};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::*};
 use std::sync::{Mutex, OnceLock};
 
-use larp_d3d::{D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC, ID3D12CommandQueue, ID3D12Device, ID3D12Resource};
-use larp_d3d::{CreateDXGIFactory1, IDXGIFactory1, IDXGIFactory2};
-use larp_d3d::Interface;
+use larp_d3d::{CreateDXGIFactory1, ID3D12Resource, IDXGIFactory1};
+use larp_vk::vk::{self, Handle};
 
 const INTERPOSER: &str = "sl.interposer.dll";
 /// NGX's project id: the one [`crate::dlss`] gives NGX, so that both of the
@@ -49,10 +51,6 @@ const PROJECT_ID: &CStr = c"6e0c1f52-5b0a-4c1e-9d63-2f1a7c9b4d10";
 const ENGINE_VERSION: &CStr = c"1.0";
 /// Frame generation's viewport.
 const VIEWPORT: u32 = 0;
-
-/// The state the copies of depth and motion vectors are in at the present
-/// (`crate::dlssfg`'s `INPUT_REST`, non-pixel shader resource).
-pub(crate) const INPUT_STATE: u32 = 0x40;
 
 /// Skodar is the frame generator chosen at the start (`frame_generator =
 /// skodar`), and 1.2.2's own Streamline backend is not asked for.
@@ -80,12 +78,9 @@ struct Sl {
     set_tag_for_frame: abi::SlSetTagForFrame,
     get_feature_requirements: abi::SlGetFeatureRequirements,
     get_feature_version: abi::SlGetFeatureVersion,
-    upgrade_interface: abi::SlUpgradeInterface,
     set_constants: abi::SlSetConstants,
-    get_native_interface: abi::SlGetNativeInterface,
     get_feature_function: abi::SlGetFeatureFunction,
     get_new_frame_token: abi::SlGetNewFrameToken,
-    set_d3d_device: abi::SlSetD3DDevice,
 }
 
 static SL: OnceLock<Sl> = OnceLock::new();
@@ -101,25 +96,9 @@ struct Functions {
 
 static FUNCTIONS: OnceLock<Functions> = OnceLock::new();
 
-/// Streamline's proxies, kept for the run: the device the graphics queue
-/// was made with, and that queue, which the swap chain is made on.
-struct Proxies {
-    _device: ID3D12Device,
-    queue: ID3D12CommandQueue,
-}
-
-// SAFETY: D3D12 objects are free-threaded.
-unsafe impl Send for Proxies {}
-// SAFETY: as above.
-unsafe impl Sync for Proxies {}
-
-static PROXIES: OnceLock<Proxies> = OnceLock::new();
-
 /// Why Streamline's frame generation is not there (empty before the start
 /// looked); set once.
 static MISSING: OnceLock<String> = OnceLock::new();
-/// The host's swap chain is Streamline's proxy.
-static SWAP_CHAIN_PROXIED: AtomicBool = AtomicBool::new(false);
 /// The most frames the card generates to each of the title's, as the driver
 /// last said (1 until it says).
 static MOST: AtomicU32 = AtomicU32::new(1);
@@ -188,19 +167,10 @@ fn choose_automatically() {
     crate::dlssfg::ask_generator(Some(5));
 }
 
+/// Loads Streamline and asks for frame generation and Reflex, where it was chosen; before the
+/// host device is made, which then loads Vulkan from Streamline's interposer. Fails soft: what is
+/// not there is logged and left off.
 pub(crate) fn init() {
-    // Streamline's D3D12 proxies (device, queue, factory) cannot wrap the Vulkan host's objects:
-    // its Vulkan integration (the interposer as the Vulkan loader, `larp_vk::DeviceOptions::loader`)
-    // is not written yet. DLSS frame generation is the layer's own through NGX meanwhile.
-    if crate::dlssfg::skodar_asked() {
-        tracing::warn!("Skodar (Streamline): not on the Vulkan host yet; DLSS frame generation is the layer's own through NGX");
-    }
-    let _ = MISSING.set("Streamline on the Vulkan host is not written yet: DLSS frame generation is the layer's own".into());
-}
-
-/// [`init`] as it was on the D3D12 host, kept for Streamline's Vulkan integration.
-#[allow(dead_code)]
-fn init_d3d12() {
     choose_automatically();
     if !crate::dlssfg::skodar_asked() {
         let _ = MISSING.set("not chosen at the start (frame_generator = skodar in the settings, then a restart)".into());
@@ -216,6 +186,20 @@ fn init_d3d12() {
         tracing::warn!(folder = %folder().display(), "Skodar (Streamline): {why}; its frame generation is off for this run");
         let _ = MISSING.set(why);
     }
+}
+
+/// Whether the host device is to be made through Streamline's interposer ([`init`] loaded it).
+pub(crate) fn loading() -> bool {
+    SL.get().is_some() && MISSING.get().is_none()
+}
+
+/// The host device could not be made through Streamline's interposer: it is made again with the
+/// system's loader, and Streamline's frame generation is off for the run.
+pub(crate) fn device_failed(error: &dyn std::fmt::Display) {
+    larp_d3d::use_loader(None);
+    let why = format!("no device through Streamline's interposer ({error})");
+    tracing::warn!("Skodar (Streamline): {why}; the device is made with the system's Vulkan, frame generation off");
+    let _ = MISSING.set(why);
 }
 
 fn load_and_init() -> Result<(), String> {
@@ -253,7 +237,6 @@ fn load_and_init() -> Result<(), String> {
         flags: abi::DISABLE_CL_STATE_TRACKING
             | abi::DISABLE_DEBUG_TEXT
             | abi::USE_MANUAL_HOOKING
-            | abi::USE_DXGI_FACTORY_PROXY
             | abi::USE_FRAME_BASED_RESOURCE_TAGGING,
         features_to_load: features.as_ptr(),
         num_features_to_load: features.len() as u32,
@@ -261,7 +244,7 @@ fn load_and_init() -> Result<(), String> {
         engine: abi::ENGINE_CUSTOM,
         engine_version: ENGINE_VERSION.as_ptr(),
         project_id: PROJECT_ID.as_ptr(),
-        render_api: abi::RENDER_API_D3D12,
+        render_api: abi::RENDER_API_VULKAN,
     };
     // SAFETY: a filled preferences structure; the library copies what it keeps.
     let code = unsafe { (sl.init)(&preferences, abi::SDK_VERSION) };
@@ -293,7 +276,10 @@ fn load_and_init() -> Result<(), String> {
     };
     supported(abi::FEATURE_DLSS_G, "DLSS frame generation")?;
     supported(abi::FEATURE_REFLEX, "Reflex")?;
-    tracing::info!(library = %path.display(), sdk = "2.14.16", "Streamline loaded (manual hooking, no downloads)");
+    // The host device loads Vulkan from the interposer: its device, swap chain and presents are
+    // Streamline's to hook.
+    larp_d3d::use_loader(Some(path.clone()));
+    tracing::info!(library = %path.display(), sdk = "2.14.16", "Streamline loaded (manual hooking, no downloads); the host device loads Vulkan from it");
     Ok(())
 }
 
@@ -358,12 +344,9 @@ fn load(path: &Path) -> Result<Sl, String> {
         set_tag_for_frame: get!(c"slSetTagForFrame", abi::SlSetTagForFrame),
         get_feature_requirements: get!(c"slGetFeatureRequirements", abi::SlGetFeatureRequirements),
         get_feature_version: get!(c"slGetFeatureVersion", abi::SlGetFeatureVersion),
-        upgrade_interface: get!(c"slUpgradeInterface", abi::SlUpgradeInterface),
         set_constants: get!(c"slSetConstants", abi::SlSetConstants),
-        get_native_interface: get!(c"slGetNativeInterface", abi::SlGetNativeInterface),
         get_feature_function: get!(c"slGetFeatureFunction", abi::SlGetFeatureFunction),
         get_new_frame_token: get!(c"slGetNewFrameToken", abi::SlGetNewFrameToken),
-        set_d3d_device: get!(c"slSetD3DDevice", abi::SlSetD3DDevice),
     })
 }
 
@@ -407,25 +390,17 @@ unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
     }
 }
 
-/// The host device is made: Streamline is given it, its feature functions
-/// are fetched, and the graphics queue is made through its proxy of the
-/// device. The native queue behind that proxy, for all the host's graphics
-/// work; `None` to make the queue as before.
-pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
-    let sl = SL.get()?;
+/// The host device is made, through Streamline's interposer (whose `vkCreateDevice` told
+/// Streamline of it): its feature functions are fetched.
+pub(crate) fn device_made() {
+    let Some(sl) = SL.get() else { return };
     if MISSING.get().is_some() {
-        return None;
+        return;
     }
     let fail = |why: String| {
         tracing::warn!("Streamline: {why}; its frame generation is off for this run");
         let _ = MISSING.set(why);
-        None
     };
-    // SAFETY: the native device.
-    let code = unsafe { (sl.set_d3d_device)(device.as_raw()) };
-    if code != abi::RESULT_OK {
-        return fail(format!("slSetD3DDevice failed: {} ({code})", abi::result_name(code)));
-    }
     let function = |feature: u32, name: &CStr| -> Result<*mut c_void, String> {
         let mut f = std::ptr::null_mut();
         // SAFETY: a terminated name and an out pointer.
@@ -462,72 +437,14 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
             tracing::info!(streamline = %version.version_sl, ngx = %version.version_ngx, "Streamline: {name} loaded");
         }
     }
-    // The graphics queue through the device's proxy.
-    let mut raw = device.as_raw();
-    // SAFETY: an owned reference of ours; on success `raw` is a new proxy
-    // that holds its own reference to the device.
-    let code = unsafe { (sl.upgrade_interface)(&mut raw) };
-    if code != abi::RESULT_OK || raw.is_null() || raw == device.as_raw() {
-        return fail(format!("the device was not upgraded: {} ({code})", abi::result_name(code)));
-    }
-    // SAFETY: the proxy's one reference, now ours.
-    let proxy_device = unsafe { ID3D12Device::from_raw(raw) };
-    let desc = D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() };
-    // SAFETY: plain queue creation through the proxy.
-    let proxy_queue: ID3D12CommandQueue = match unsafe { proxy_device.CreateCommandQueue(&desc) } {
-        Ok(q) => q,
-        Err(e) => return fail(format!("no queue from the device's proxy ({e})")),
-    };
-    let mut native = std::ptr::null_mut();
-    // SAFETY: a proxy queue; the native one comes back with a reference.
-    let code = unsafe { (sl.get_native_interface)(proxy_queue.as_raw(), &mut native) };
-    if code != abi::RESULT_OK || native.is_null() {
-        return fail(format!("no native queue behind the proxy: {} ({code})", abi::result_name(code)));
-    }
-    // SAFETY: the reference slGetNativeInterface added.
-    let native = unsafe { ID3D12CommandQueue::from_raw(native) };
     let _ = FUNCTIONS.set(functions);
-    let _ = PROXIES.set(Proxies { _device: proxy_device, queue: proxy_queue });
-    tracing::info!("Streamline: the host's graphics queue was made through its proxy of the device");
-    Some(native)
+    tracing::info!("Streamline: the host device was made through its interposer; its swap chain presents through Streamline");
 }
 
-/// For the swap chain: Streamline's proxy of `factory` and the queue proxy
-/// to make it on; `None` to make it as before.
-pub(crate) fn swap_chain_factory(factory: &IDXGIFactory2) -> Option<(IDXGIFactory2, ID3D12CommandQueue)> {
-    let sl = SL.get()?;
-    FUNCTIONS.get()?;
-    let queue = PROXIES.get()?.queue.clone();
-    let mut raw = factory.as_raw();
-    // SAFETY: as for the device: a new proxy with its own reference.
-    let code = unsafe { (sl.upgrade_interface)(&mut raw) };
-    if code != abi::RESULT_OK || raw.is_null() || raw == factory.as_raw() {
-        let why = format!("the DXGI factory was not upgraded: {} ({code})", abi::result_name(code));
-        tracing::warn!("Streamline: {why}; its frame generation is off");
-        let _ = MISSING.set(why);
-        return None;
-    }
-    // SAFETY: the proxy's reference, now ours.
-    Some((unsafe { IDXGIFactory2::from_raw(raw) }, queue))
-}
-
-/// The swap chain was made through the proxy, or could not be (`error`):
-/// then it was made as before and Streamline's frame generation stays off.
-pub(crate) fn swap_chain_made(proxied: bool, error: Option<&windows::core::Error>) {
-    SWAP_CHAIN_PROXIED.store(proxied, Release);
-    if proxied {
-        tracing::info!("Streamline: the swap chain is Streamline's proxy; its frame generation can run on the host's presents");
-    } else {
-        let why = format!("the swap chain could not be made through the proxy ({})", error.map(|e| e.to_string()).unwrap_or_default());
-        tracing::warn!("Streamline: {why}; made as before, its frame generation off");
-        let _ = MISSING.set(why);
-    }
-}
-
-/// Streamline's frame generation can run: loaded, the device handed over,
-/// and the swap chain its proxy.
+/// Streamline's frame generation can run: loaded, and the host device made through its
+/// interposer (so the swap chain presents through Streamline).
 pub(crate) fn ready() -> bool {
-    FUNCTIONS.get().is_some() && SWAP_CHAIN_PROXIED.load(Acquire)
+    FUNCTIONS.get().is_some()
 }
 
 /// The most frames Streamline's frame generation makes to each of the
@@ -592,7 +509,7 @@ pub(crate) fn reflex_marker(kind: u32, frame: u64) -> i32 {
 }
 
 /// What a frame gives frame generation: our copies of its depth and motion
-/// vectors (in [`INPUT_STATE`]) and what its upscaler dispatch said.
+/// vectors and what its upscaler dispatch said.
 pub(crate) struct Frame<'a> {
     pub depth: &'a ID3D12Resource,
     pub vectors: &'a ID3D12Resource,
@@ -741,6 +658,46 @@ fn constants(f: &Frame) -> abi::Constants {
     }
 }
 
+/// The images tagged and a view of each (Streamline takes both), kept while Streamline's work at a
+/// present may still read them: the newest [`VIEWS_KEPT`]. Each holds its resource, so that no
+/// image made later takes a freed one's handle while its view is here.
+static VIEWS: Mutex<Vec<(vk::Image, larp_vk::ImageView, ID3D12Resource)>> = Mutex::new(Vec::new());
+const VIEWS_KEPT: usize = 24;
+
+/// A texture as Streamline tags it on Vulkan: the image, a view of it, its description and
+/// layout (`GENERAL`, which every image of the host is in).
+fn image(r: &ID3D12Resource) -> Option<abi::Resource> {
+    let t = r.vk_texture()?;
+    let raw = t.image();
+    let view = {
+        let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+        match views.iter().find(|(image, ..)| *image == raw) {
+            Some((_, view, _)) => view.raw,
+            None => {
+                let view = larp_vk::ImageView::whole(t, 0, larp_vk::ViewUse::Sampled).ok()?;
+                let made = view.raw;
+                if views.len() >= VIEWS_KEPT {
+                    views.remove(0);
+                }
+                views.push((raw, view, r.clone()));
+                made
+            }
+        }
+    };
+    let d = t.desc();
+    let info = d.info();
+    let mut resource = abi::Resource::texture(raw.as_raw() as *mut c_void, vk::ImageLayout::GENERAL.as_raw() as u32);
+    resource.view = view.as_raw() as *mut c_void;
+    resource.width = d.width;
+    resource.height = d.height;
+    resource.native_format = d.format.as_raw() as u32;
+    resource.mip_levels = info.mip_levels;
+    resource.array_layers = info.array_layers;
+    resource.flags = info.flags.as_raw();
+    resource.usage = info.usage.as_raw();
+    Some(resource)
+}
+
 /// Before the host presents a title frame of `size` through Streamline's
 /// swap chain: the frame's constants and tags (with `frame`, the inputs of
 /// its upscaler dispatch; without, tags emptied: a menu or a load), and the
@@ -766,11 +723,13 @@ pub(crate) fn present(number: u64, frame: Option<&Frame>, size: [u32; 2], buffer
             if code != abi::RESULT_OK {
                 once!(warn, "Streamline frame generation: slSetConstants: {} ({code})", abi::result_name(code));
             }
-            let mut depth = abi::Resource::texture(f.depth.as_raw(), INPUT_STATE);
-            let mut vectors = abi::Resource::texture(f.vectors.as_raw(), INPUT_STATE);
+            let (Some(mut depth), Some(mut vectors)) = (image(f.depth), image(f.vectors)) else {
+                once!(warn, "Streamline frame generation: depth or motion vectors are not images; frames are presented as they are");
+                return false;
+            };
             // The colour without the interface where there is one; else the
             // tag emptied, so none of an earlier frame's is taken.
-            let mut hudless = f.hudless.map(|(t, state)| abi::Resource::texture(t.as_raw(), state));
+            let mut hudless = f.hudless.and_then(|(t, _)| image(t));
             let hudless_tag = match hudless.as_mut() {
                 Some(r) => abi::ResourceTag::new(r, abi::BUFFER_HUDLESS_COLOR, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)),
                 None => abi::ResourceTag::new(std::ptr::null_mut(), abi::BUFFER_HUDLESS_COLOR, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)),

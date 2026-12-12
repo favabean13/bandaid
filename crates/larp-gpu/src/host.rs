@@ -2039,8 +2039,8 @@ fn create() -> windows::core::Result<Host> {
     // And NVIDIA's Aftermath takes no device made before it was enabled.
     #[cfg(feature = "aftermath")]
     crate::aftermath::enable();
-    // And Skodar (Streamline), where its frame generation was chosen, takes
-    // the device and makes the graphics queue's proxy from it.
+    // And Skodar (Streamline), where its frame generation was chosen: the
+    // device then loads Vulkan from its interposer.
     crate::skodar::init();
     // SAFETY: plain D3D12 object creation with valid descriptions.
     unsafe {
@@ -2086,7 +2086,14 @@ fn create() -> windows::core::Result<Host> {
         // default (`host_device`, from larp-dilih).
         // NGX's Vulkan extensions, asked before the device is made.
         crate::dlss::ask_extensions();
-        let device = host_device()?;
+        let device = match host_device() {
+            // Not through Streamline's interposer: with the system's Vulkan, Skodar off.
+            Err(e) if crate::skodar::loading() => {
+                crate::skodar::device_failed(&e);
+                host_device()?
+            }
+            made => made?,
+        };
         // The card's maker, before Streamline (`crate::vendor`).
         crate::vendor::at_device(&device);
         // Before any swap chain is made (`LARP_FG_BACKEND=streamline`).
@@ -2149,12 +2156,9 @@ fn create() -> windows::core::Result<Host> {
                 }
             }
         };
-        // Through Skodar's (Streamline's) proxy of the device where its
-        // frame generation runs (the native queue behind it, for all of ours).
-        let queue: ID3D12CommandQueue = match crate::skodar::device_made(&device) {
-            Some(native) => native,
-            None => make_queue(D3D12_COMMAND_LIST_TYPE_DIRECT)?,
-        };
+        // Skodar's (Streamline's) functions, where the device was made through its interposer.
+        crate::skodar::device_made();
+        let queue: ID3D12CommandQueue = make_queue(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
         let compute: ID3D12CommandQueue = make_queue(crate::queues::COMPUTE_TYPE)?;
         let fence: ID3D12Fence = device.par_made(8).CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let compute_fence: ID3D12Fence = device.par_made(8).CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
@@ -13760,27 +13764,11 @@ impl Host {
                 Flags: swap_chain_flags().0 as u32,
                 ..Default::default()
             };
-            // Through Skodar's (Streamline's) proxies where its frame
-            // generation runs: its swap chain then shows the frames it makes.
-            let proxied = crate::skodar::swap_chain_factory(&factory).map(|(proxy, queue)| {
-                proxy
-                    .CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None)
-                    .and_then(|s| s.cast::<IDXGISwapChain3>())
-            });
-            let swap_chain = match proxied {
-                Some(Ok(swap_chain)) => {
-                    crate::skodar::swap_chain_made(true, None);
-                    swap_chain
-                }
-                made => {
-                    if let Some(Err(e)) = &made {
-                        crate::skodar::swap_chain_made(false, Some(e));
-                    }
-                    factory
-                        .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
-                        .cast::<IDXGISwapChain3>()?
-                }
-            };
+            // Where Skodar (Streamline) runs, the device loads Vulkan from its interposer: the
+            // swap chain made here is then Streamline's, which shows the frames it makes.
+            let swap_chain = factory
+                .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
+                .cast::<IDXGISwapChain3>()?;
             crate::hdr::apply_swap_chain(&swap_chain, format);
             // DXGI's own Alt+Enter puts the swap chain into its full-screen
             // state, where a flip-model swap chain presents nothing until

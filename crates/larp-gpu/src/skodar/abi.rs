@@ -116,6 +116,7 @@ pub const LOG_ERROR: u32 = 2;
 
 // `sl::RenderAPI`, `sl::EngineType`.
 pub const RENDER_API_D3D12: u32 = 1;
+pub const RENDER_API_VULKAN: u32 = 2;
 pub const ENGINE_CUSTOM: u32 = 0;
 
 // `sl::DLSSMode`.
@@ -169,8 +170,8 @@ pub struct Preferences {
 
 pub type LogCallback = unsafe extern "C" fn(kind: u32, message: *const c_char);
 
-/// `sl::Resource` (version 1): for D3D12 the resource and its state are what
-/// counts.
+/// `sl::Resource` (version 1): on Vulkan the image, a view of it, its layout
+/// and description (`crate::skodar`'s `image`).
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Resource {
