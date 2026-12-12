@@ -98,15 +98,19 @@ impl State {
                 A::MEMORY_READ | A::MEMORY_WRITE,
                 L::GENERAL,
             ),
-            State::Present => (S::NONE, A::NONE, L::PRESENT_SRC_KHR),
+            // (every stage: the transitions to and from it are ordered against the acquire's and
+            // the present's semaphores, which wait on and signal all commands)
+            State::Present => (S::ALL_COMMANDS, A::NONE, L::PRESENT_SRC_KHR),
             State::RenderTarget => (
                 S::COLOR_ATTACHMENT_OUTPUT,
                 A::COLOR_ATTACHMENT_READ | A::COLOR_ATTACHMENT_WRITE,
                 L::GENERAL,
             ),
+            // (and `ClearUnorderedAccessView*`, which D3D12 records in this state: a fill, which
+            // synchronization validation counts as a copy and the spec's stages as a clear)
             State::UnorderedAccess => (
-                shaders,
-                A::SHADER_STORAGE_READ | A::SHADER_STORAGE_WRITE,
+                shaders | S::CLEAR | S::COPY,
+                A::SHADER_STORAGE_READ | A::SHADER_STORAGE_WRITE | A::TRANSFER_WRITE,
                 L::GENERAL,
             ),
             State::DepthWrite => (
@@ -319,7 +323,33 @@ pub struct List {
     pub(crate) events: u32,
     /// Breadcrumbs, with the device's on.
     pub(crate) crumbs: Option<crate::breadcrumbs::Crumbs>,
+    /// What transfers wrote since transfer writes were last ordered: [`List::transfer_write`].
+    written: Vec<Written>,
 }
+
+/// A transfer's destination: a buffer's bytes, or an image's subresource.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Written {
+    Buffer(vk::Buffer, u64, u64),
+    Image(vk::Image, u32, u32),
+}
+
+impl Written {
+    fn meets(self, other: Written) -> bool {
+        match (self, other) {
+            (Written::Buffer(a, s, e), Written::Buffer(b, t, f)) => a == b && s < f && t < e,
+            (a @ Written::Image(..), b) => a == b,
+            _ => false,
+        }
+    }
+
+    pub(crate) fn buffer(buffer: &Buffer, offset: u64, bytes: u64) -> Self {
+        Written::Buffer(buffer.raw, offset, offset.saturating_add(bytes))
+    }
+}
+
+/// Transfer writes tracked between barriers before one is made regardless.
+const MOST_WRITTEN: usize = 64;
 
 impl List {
     pub fn new(device: &Arc<Device>, queue: QueueKind) -> Result<Self> {
@@ -365,6 +395,7 @@ impl List {
             pools: Vec::new(),
             temporaries: Vec::new(),
             temporary_views: Vec::new(),
+            written: Vec::new(),
             events: 0,
             crumbs,
         })
@@ -392,6 +423,7 @@ impl List {
         self.scratch.reset();
         self.temporaries.clear();
         self.temporary_views.clear();
+        self.written.clear();
         self.events = 0;
         for p in self.pools.drain(..) {
             unsafe { self.device.raw.destroy_query_pool(p, None) };
@@ -433,6 +465,7 @@ impl List {
         after: (vk::PipelineStageFlags2, vk::AccessFlags2),
     ) {
         self.end_pass();
+        self.ordered_by(before, after);
         let b = vk::MemoryBarrier2::default()
             .src_stage_mask(before.0)
             .src_access_mask(before.1)
@@ -442,34 +475,28 @@ impl List {
         unsafe { self.device.raw.cmd_pipeline_barrier2(self.raw, &info) };
     }
 
-    /// `ResourceBarrier`.
+    /// `ResourceBarrier`, as one barrier command: every barrier that keeps an image's layout (all
+    /// but those from `Undefined` or to and from `Present`), buffers', UAV and aliasing barriers
+    /// as one global memory barrier, which drivers take more cheaply than one per resource (with
+    /// one layout, a barrier on an image only orders and makes memory visible); image barriers
+    /// only where the layout changes.
     pub fn barrier(&mut self, barriers: &[Barrier<'_>]) {
+        use vk::AccessFlags2 as A;
+        use vk::PipelineStageFlags2 as S;
+        if barriers.is_empty() {
+            return;
+        }
         self.end_pass();
-        let mut memory = Vec::new();
-        let mut buffers = Vec::new();
+        let (mut src, mut dst) = ((S::NONE, A::NONE), (S::NONE, A::NONE));
+        let mut add = |(ss, sa, _): (S, A, vk::ImageLayout),
+                       (ds, da, _): (S, A, vk::ImageLayout)| {
+            src = (src.0 | ss, src.1 | sa);
+            dst = (dst.0 | ds, dst.1 | da);
+        };
         let mut images = Vec::new();
         for b in barriers {
             match *b {
-                Barrier::Buffer {
-                    buffer,
-                    before,
-                    after,
-                } => {
-                    let (ss, sa, _) = before.usage();
-                    let (ds, da, _) = after.usage();
-                    buffers.push(
-                        vk::BufferMemoryBarrier2::default()
-                            .src_stage_mask(ss)
-                            .src_access_mask(sa)
-                            .dst_stage_mask(ds)
-                            .dst_access_mask(da)
-                            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                            .buffer(buffer.raw)
-                            .offset(0)
-                            .size(vk::WHOLE_SIZE),
-                    );
-                }
+                Barrier::Buffer { before, after, .. } => add(before.usage(), after.usage()),
                 Barrier::Image {
                     image,
                     before,
@@ -479,6 +506,10 @@ impl List {
                 } => {
                     let (ss, sa, old) = before.usage();
                     let (ds, da, new) = after.usage();
+                    if old == new {
+                        add((ss, sa, old), (ds, da, new));
+                        continue;
+                    }
                     let all_layers = if image.desc().dim == vk::ImageType::TYPE_3D {
                         1
                     } else {
@@ -486,6 +517,8 @@ impl List {
                     };
                     let (base_mip, mip_count) = mips.unwrap_or((0, image.desc().mips.max(1)));
                     let (base_layer, layer_count) = layers.unwrap_or((0, all_layers));
+                    let (ss, sa) = self.supported(ss, sa);
+                    let (ds, da) = self.supported(ds, da);
                     images.push(
                         vk::ImageMemoryBarrier2::default()
                             .src_stage_mask(ss)
@@ -508,51 +541,82 @@ impl List {
                 }
                 Barrier::Uav => {
                     // (D3D12's UAV barriers order structure builds as well)
-                    let (s, a, _) = State::UnorderedAccess.usage();
+                    let (s, a, l) = State::UnorderedAccess.usage();
                     let (ss, sa, _) = State::AccelerationStructure.usage();
-                    let (s, a) = (s | ss, a | sa);
-                    memory.push(
-                        vk::MemoryBarrier2::default()
-                            .src_stage_mask(s)
-                            .src_access_mask(a)
-                            .dst_stage_mask(s)
-                            .dst_access_mask(a),
-                    );
+                    let both = (s | ss, a | sa, l);
+                    add(both, both);
                 }
-                Barrier::Aliasing => memory.push(
-                    vk::MemoryBarrier2::default()
-                        .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-                        .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
-                        .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-                        .dst_access_mask(
-                            vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
-                        ),
+                Barrier::Aliasing => add(
+                    (S::ALL_COMMANDS, A::MEMORY_WRITE, vk::ImageLayout::GENERAL),
+                    (
+                        S::ALL_COMMANDS,
+                        A::MEMORY_READ | A::MEMORY_WRITE,
+                        vk::ImageLayout::GENERAL,
+                    ),
                 ),
             }
         }
-        for b in &mut buffers {
-            (b.src_stage_mask, b.src_access_mask) =
-                self.supported(b.src_stage_mask, b.src_access_mask);
-            (b.dst_stage_mask, b.dst_access_mask) =
-                self.supported(b.dst_stage_mask, b.dst_access_mask);
+        self.ordered_by(src, dst);
+        let (ss, sa) = self.supported(src.0, src.1);
+        let (ds, da) = self.supported(dst.0, dst.1);
+        let memory = vk::MemoryBarrier2::default()
+            .src_stage_mask(ss)
+            .src_access_mask(sa)
+            .dst_stage_mask(ds)
+            .dst_access_mask(da);
+        let some = !(ss.is_empty() && ds.is_empty());
+        if !some && images.is_empty() {
+            return;
         }
-        for b in &mut images {
-            (b.src_stage_mask, b.src_access_mask) =
-                self.supported(b.src_stage_mask, b.src_access_mask);
-            (b.dst_stage_mask, b.dst_access_mask) =
-                self.supported(b.dst_stage_mask, b.dst_access_mask);
-        }
-        for b in &mut memory {
-            (b.src_stage_mask, b.src_access_mask) =
-                self.supported(b.src_stage_mask, b.src_access_mask);
-            (b.dst_stage_mask, b.dst_access_mask) =
-                self.supported(b.dst_stage_mask, b.dst_access_mask);
-        }
+        let memory = if some {
+            std::slice::from_ref(&memory)
+        } else {
+            &[]
+        };
         let info = vk::DependencyInfo::default()
-            .memory_barriers(&memory)
-            .buffer_memory_barriers(&buffers)
+            .memory_barriers(memory)
             .image_memory_barriers(&images);
         unsafe { self.device.raw.cmd_pipeline_barrier2(self.raw, &info) };
+    }
+
+    /// Before a transfer (a copy, fill, resolve, immediate write) writes `to`: D3D12 orders a
+    /// list's transfers into the same place, which Vulkan does not, so where an earlier transfer
+    /// since the last barrier that orders them wrote there, a barrier orders them (as
+    /// vkd3d-proton does). Transfers into other places need none.
+    pub(crate) fn transfer_write(&mut self, to: Written) {
+        if self.written.len() == MOST_WRITTEN || self.written.iter().any(|w| w.meets(to)) {
+            use vk::AccessFlags2 as A;
+            use vk::PipelineStageFlags2 as S;
+            let b = vk::MemoryBarrier2::default()
+                .src_stage_mask(S::ALL_TRANSFER)
+                .src_access_mask(A::TRANSFER_WRITE)
+                .dst_stage_mask(S::ALL_TRANSFER)
+                .dst_access_mask(A::TRANSFER_READ | A::TRANSFER_WRITE);
+            let info = vk::DependencyInfo::default().memory_barriers(std::slice::from_ref(&b));
+            unsafe { self.device.raw.cmd_pipeline_barrier2(self.raw, &info) };
+            self.written.clear();
+        }
+        self.written.push(to);
+    }
+
+    /// Forgets the transfers' writes where a barrier from `before` to `after` orders them
+    /// against later transfers.
+    fn ordered_by(
+        &mut self,
+        before: (vk::PipelineStageFlags2, vk::AccessFlags2),
+        after: (vk::PipelineStageFlags2, vk::AccessFlags2),
+    ) {
+        use vk::AccessFlags2 as A;
+        use vk::PipelineStageFlags2 as S;
+        let transfer = S::ALL_TRANSFER | S::ALL_COMMANDS;
+        let writes = A::TRANSFER_WRITE | A::MEMORY_WRITE;
+        if before.0.intersects(transfer)
+            && before.1.intersects(writes)
+            && after.0.intersects(transfer)
+            && after.1.intersects(writes)
+        {
+            self.written.clear();
+        }
     }
 
     /// `stages` and `accesses` less the mesh and structure ones where the device has none (they
@@ -787,6 +851,7 @@ impl List {
     ) {
         self.crumb("CopyBufferRegion");
         self.end_pass();
+        self.transfer_write(Written::buffer(to, to_offset, bytes));
         let region = vk::BufferCopy {
             src_offset: from_offset,
             dst_offset: to_offset,
@@ -804,6 +869,7 @@ impl List {
     pub fn fill(&mut self, buffer: &Buffer, offset: u64, bytes: u64, word: u32) {
         self.crumb("ClearUnorderedAccessViewUint");
         self.end_pass();
+        self.transfer_write(Written::buffer(buffer, offset, bytes));
         unsafe {
             self.device
                 .raw
@@ -1332,6 +1398,10 @@ impl List {
         self.crumb("CopyTextureRegion");
         self.end_pass();
         let region = copy_region(from, footprint, (mip, layer, aspect), at)?;
+        let block = crate::format::texel(from.desc().format, aspect).map_or(1, |t| t.1);
+        let rows = footprint.height.div_ceil(block) * footprint.depth.max(1);
+        let bytes = u64::from(footprint.row_pitch) * u64::from(rows);
+        self.transfer_write(Written::buffer(to, footprint.offset, bytes));
         unsafe {
             self.device.raw.cmd_copy_image_to_buffer(
                 self.raw,
@@ -1357,6 +1427,7 @@ impl List {
         self.crumb("CopyTextureRegion");
         self.end_pass();
         let region = copy_region(to, footprint, (mip, layer, aspect), at)?;
+        self.transfer_write(Written::Image(to.image(), mip, layer));
         unsafe {
             self.device.raw.cmd_copy_buffer_to_image(
                 self.raw,

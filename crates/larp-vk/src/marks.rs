@@ -27,6 +27,7 @@ impl List {
                     buffer.size
                 )));
             }
+            self.transfer_write(crate::list::Written::buffer(buffer, offset, 4));
             unsafe {
                 self.device.raw.cmd_update_buffer(
                     self.raw,

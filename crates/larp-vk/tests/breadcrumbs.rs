@@ -6,7 +6,9 @@ mod common;
 use std::time::Duration;
 
 use common::target::*;
-use larp_vk::{Buffer, DeviceOptions, Fence, GraphicsDesc, HeapKind, List, Pipeline, QueueKind};
+use larp_vk::{
+    Barrier, Buffer, DeviceOptions, Fence, GraphicsDesc, HeapKind, List, Pipeline, QueueKind, State,
+};
 
 fn device() -> Option<std::sync::Arc<larp_vk::Device>> {
     let d = common::device_with(DeviceOptions {
@@ -28,8 +30,18 @@ fn a_list_held_back_has_begun_nothing_and_one_that_ran_has_ended_everything() {
     let b = Buffer::committed(&d, HeapKind::Default, 4096).unwrap();
     let mut list = List::new(&d, QueueKind::Graphics).unwrap();
     list.begin().unwrap();
+    let to = |buffer, before, after| Barrier::Buffer {
+        buffer,
+        before,
+        after,
+    };
     list.fill(&a, 0, 4096, 7);
+    list.barrier(&[to(&a, State::UnorderedAccess, State::CopySource)]);
     list.copy_buffer(&b, 0, &a, 0, 4096);
+    list.barrier(&[
+        to(&a, State::CopySource, State::CopyDest),
+        to(&b, State::CopyDest, State::CopySource),
+    ]);
     list.copy_buffer(&a, 0, &b, 0, 2048);
     list.end().unwrap();
     let gate = Fence::new(&d, 0).unwrap();

@@ -11,7 +11,7 @@
 use ash::vk;
 
 use crate::error::{Error, Result};
-use crate::list::{Footprint, List};
+use crate::list::{Footprint, List, Written};
 use crate::memory::{Buffer, HeapKind, Texture};
 
 /// One subresource of a texture as a copy names it: mip level, array layer (0 for a 3D
@@ -51,6 +51,7 @@ impl List {
     pub fn blit(&mut self, to: &dyn Texture, from: &dyn Texture) {
         self.crumb("Blit");
         self.end_pass();
+        self.transfer_write(Written::Image(to.image(), 0, 0));
         let layers = vk::ImageSubresourceLayers {
             aspect_mask: vk::ImageAspectFlags::COLOR,
             mip_level: 0,
@@ -99,6 +100,7 @@ impl List {
     ) -> Result<()> {
         self.crumb("CopyTextureRegion");
         self.end_pass();
+        self.transfer_write(Written::Image(to.image(), to_sub.0, to_sub.1));
         let (w, h, d) = mip_size(from, from_sub.0);
         let r = region.unwrap_or(Box3 {
             left: 0,

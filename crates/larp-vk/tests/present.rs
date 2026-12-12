@@ -79,6 +79,13 @@ fn frames_are_cleared_read_and_presented_across_a_resize() {
             &[],
         );
         to(&mut list, State::RenderTarget, State::CopySource);
+        // (the readback is written again each frame: after the frame before's copy, which a
+        // barrier orders across submissions on the queue)
+        let copy = (
+            vk::PipelineStageFlags2::ALL_TRANSFER,
+            vk::AccessFlags2::TRANSFER_WRITE,
+        );
+        list.memory_barrier(copy, copy);
         list.copy_image_to_buffer(
             &readback,
             Footprint {

@@ -992,65 +992,59 @@ impl ID3D12GraphicsCommandList {
 
     pub unsafe fn ResourceBarrier(&self, barriers: &[D3D12_RESOURCE_BARRIER]) {
         self.0.record("ResourceBarrier", |rec, _| {
-            let mut held: Vec<Arc<Resource>> = Vec::with_capacity(barriers.len());
-            let mut kinds: Vec<(usize, u32, VkState, VkState)> = Vec::with_capacity(barriers.len());
-            let mut out: Vec<larp_vk::Barrier<'_>> = Vec::with_capacity(barriers.len());
-            for b in barriers {
-                // SAFETY: the union's member the type names.
-                unsafe {
-                    match b.Type.0 {
-                        0 => {
-                            let t = &b.Anonymous.Transition;
-                            let Some(r) = t.pResource.as_ref() else {
-                                continue;
-                            };
-                            kinds.push((
-                                held.len(),
-                                t.Subresource,
-                                VkState::from_d3d12(t.StateBefore.0 as u32),
-                                VkState::from_d3d12(t.StateAfter.0 as u32),
-                            ));
-                            held.push(r.0.clone());
+            let l = rec.vk()?;
+            // (COMMON and PRESENT are one: the back buffers are ordinary images)
+            let state = |s: D3D12_RESOURCE_STATES| match VkState::from_d3d12(s.0 as u32) {
+                VkState::Present => VkState::Common,
+                s => s,
+            };
+            for chunk in barriers.chunks(BARRIERS) {
+                let mut out = [larp_vk::Barrier::Uav; BARRIERS];
+                let mut n = 0;
+                for b in chunk {
+                    // SAFETY: the union's member the type names; the resources are the caller's,
+                    // held for the call.
+                    out[n] = unsafe {
+                        match b.Type.0 {
+                            0 => {
+                                let t = &b.Anonymous.Transition;
+                                let Some(r) = t.pResource.as_ref() else {
+                                    continue;
+                                };
+                                let r = &r.0;
+                                let (before, after) = (state(t.StateBefore), state(t.StateAfter));
+                                if let Some(buffer) = r.buffer() {
+                                    larp_vk::Barrier::Buffer {
+                                        buffer,
+                                        before,
+                                        after,
+                                    }
+                                } else if let Some(image) = r.texture() {
+                                    let (mips, layers) = if t.Subresource == u32::MAX {
+                                        (None, None)
+                                    } else {
+                                        let (mip, layer, _) = subresource(r, t.Subresource);
+                                        (Some((mip, 1)), Some((layer, 1)))
+                                    };
+                                    larp_vk::Barrier::Image {
+                                        image,
+                                        before,
+                                        after,
+                                        mips,
+                                        layers,
+                                    }
+                                } else {
+                                    continue;
+                                }
+                            }
+                            1 => larp_vk::Barrier::Aliasing,
+                            _ => larp_vk::Barrier::Uav,
                         }
-                        1 => out.push(larp_vk::Barrier::Aliasing),
-                        _ => out.push(larp_vk::Barrier::Uav),
-                    }
-                }
-            }
-            for &(i, sub, before, after) in &kinds {
-                let r = &held[i];
-                // (COMMON and PRESENT are one: the back buffers are ordinary images)
-                let fix = |s: VkState| {
-                    if s == VkState::Present {
-                        VkState::Common
-                    } else {
-                        s
-                    }
-                };
-                let (before, after) = (fix(before), fix(after));
-                if let Some(b) = r.buffer() {
-                    out.push(larp_vk::Barrier::Buffer {
-                        buffer: b,
-                        before,
-                        after,
-                    });
-                } else if let Some(t) = r.texture() {
-                    let (mips, layers) = if sub == u32::MAX {
-                        (None, None)
-                    } else {
-                        let (mip, layer, _) = subresource(r, sub);
-                        (Some((mip, 1)), Some((layer, 1)))
                     };
-                    out.push(larp_vk::Barrier::Image {
-                        image: t,
-                        before,
-                        after,
-                        mips,
-                        layers,
-                    });
+                    n += 1;
                 }
+                l.barrier(&out[..n]);
             }
-            rec.vk()?.barrier(&out);
             Ok(())
         });
     }
@@ -1937,6 +1931,8 @@ fn resolve(
 /// D3D12's most vertex buffer slots, render targets, and viewports or scissors: the state
 /// setters convert into arrays of these on the stack.
 const SLOTS: usize = 32;
+/// Barriers converted at once on the stack by `ResourceBarrier` (more are sent in parts).
+const BARRIERS: usize = 64;
 const TARGETS: usize = 8;
 const VIEWPORTS: usize = 16;
 

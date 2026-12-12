@@ -116,6 +116,8 @@ impl List {
     ) {
         self.crumb("ResolveQueryData");
         self.end_pass();
+        let bytes = 8 * u64::from(count);
+        self.transfer_write(crate::list::Written::buffer(to, offset, bytes));
         let d = &self.device.raw;
         unsafe {
             d.cmd_copy_query_pool_results(

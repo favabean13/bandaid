@@ -3,7 +3,9 @@
 //! A queue's `Wait` holds back what is submitted after it, which a Vulkan semaphore wait in a
 //! batch of its own would not (later batches start without it), so waits are kept and carried
 //! by the queue's next batch. Every batch also signals the queue's own timeline, which the swap
-//! chain waits for before it presents.
+//! chain waits for before it presents, and waits for the batch before it: D3D12 runs a queue's
+//! `ExecuteCommandLists` one after another, their writes visible to the next (resources decay to
+//! `COMMON` between them), where Vulkan's batches on a queue may overlap.
 //!
 //! Textures start in no layout: the first batch after one is made changes them to `GENERAL`
 //! first ([`crate::resource::Inits`]), and signals the device's init fence, which batches on other
@@ -105,8 +107,11 @@ impl Queue {
         }
         buffers.extend_from_slice(lists);
         let init_now = *device.init_value.lock().unwrap_or_else(|e| e.into_inner());
-        let mut waits: Vec<(&larp_vk::Fence, u64)> =
-            s.waits.iter().map(|(f, v)| (&f.0.vk, *v)).collect();
+        let mut waits: Vec<(&larp_vk::Fence, u64)> = Vec::with_capacity(s.waits.len() + 2);
+        waits.extend(s.waits.iter().map(|(f, v)| (&f.0.vk, *v)));
+        if s.value > 0 {
+            waits.push((&self.timeline, s.value));
+        }
         if init_signal.is_none() && init_now > s.init_seen {
             waits.push((&device.init_fence, init_now));
         }
@@ -349,8 +354,11 @@ impl ID3D12CommandQueue {
                 .collect();
             let q = &self.0;
             let mut s = q.state.lock().unwrap_or_else(|e| e.into_inner());
-            let waits: Vec<(&larp_vk::Fence, u64)> =
+            let mut waits: Vec<(&larp_vk::Fence, u64)> =
                 s.waits.iter().map(|(f, v)| (&f.0.vk, *v)).collect();
+            if s.value > 0 {
+                waits.push((&q.timeline, s.value));
+            }
             let value = s.value + 1;
             let r = q.vk.map_tiles(
                 &q.device.vk,

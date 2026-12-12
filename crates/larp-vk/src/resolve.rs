@@ -35,6 +35,7 @@ impl List {
             return Err(Error::Other("a resolve of depth or stencil".into()));
         }
         let (mip, layer) = to_sub;
+        self.transfer_write(crate::list::Written::Image(to.image(), mip, layer));
         let (a, b) = (to.desc(), from.desc());
         let full = vk::Rect2D {
             offset: vk::Offset2D::default(),
