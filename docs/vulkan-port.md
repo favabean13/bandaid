@@ -274,4 +274,18 @@ GPU). From milestone 3 on, each needs Windows, a GPU and the game to check.
   - Replacement shaders are SPIR-V: `apps/larp/build.rs` compiles them with the binding rule
     (pixel stages shifted as the translator's) into `target/shader-replace/<hash>.<stage>.spv`,
     and the layer checks their bindings from the module's own (`larp_d3d::reflect`).
-  - Next: the SDK modules on their Vulkan paths (`larp_vk::sdk`); then the game on Windows.
+  - SDK modules on their Vulkan paths: DLSS and DLSS frame generation through NGX's Vulkan
+    exports (the extensions NGX names asked for before the device is made), FSR and FSR frame
+    generation through FidelityFX's Vulkan backend (`amd_fidelityfx_vk.dll`), each image handed
+    over in the layout the SDK expects and taken back (`List::hand_over`, `take_back`). Streamline
+    (`LARP_FG_BACKEND=streamline`, Skodar) stays off: its Vulkan integration (the interposer as the
+    Vulkan loader) is not written; DLSS frame generation is the layer's own through NGX.
+  - Pipelines are kept between runs in a `VkPipelineCache` (`vulkan.cache`, with `vulkan.names`
+    for warming), checked against the device's cache id and dropped whole when the card or driver
+    changed. The D3D12 blob folders of earlier builds are named in the log as deletable.
+  - No D3D12 or DXGI of the system in the build: no Agility SDK, no PIX, the ImGui bridge draws
+    through `larp_vk::Ui` only (the menu preview on a headless device), the launcher's window
+    through `larp-d3d`, and `larp translate --pipelines` makes its pipelines from SPIR-V through
+    `larp-d3d` (`LARP_SOFTWARE=1` on a software device; a test makes one on lavapipe).
+  - Next: the game on Windows 11 (an NVIDIA, AMD or Intel card with a Vulkan 1.3 driver), with
+    `larp translate --pipelines` over the game's shaders first.
