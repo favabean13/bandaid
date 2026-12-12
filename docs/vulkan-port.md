@@ -151,6 +151,16 @@ GPU). From milestone 3 on, each needs Windows, a GPU and the game to check.
 - [ ] 3-5. **`larp-vk`**, the host crate, written D3D12-shaped so that `larp-gpu`'s calls move over one
   for one, and tested on Mesa's lavapipe under the Khronos validation layer (`cargo test -p larp-vk`,
   every test fails on a validation error):
+  - synchronization as D3D12 has it, checked by the layer's synchronization validation as well
+    (`VK_KHRONOS_VALIDATION_VALIDATE_SYNC=true cargo test -p larp-vk -- --test-threads 1`, and
+    `-p larp-d3d`; all pass): a `ResourceBarrier` call is one global memory barrier plus image
+    barriers only where a layout changes (images stay in `GENERAL`); transfers into the same
+    place are ordered as D3D12 orders them (a barrier only where one meets an earlier one's
+    writes, as vkd3d-proton does); a queue's batches run one after another, each waiting for the
+    one before on the queue's timeline, as `ExecuteCommandLists` calls do;
+  - draw state set again only where it changed: viewports, scissors and the fixed state outlive
+    pipeline changes (every graphics pipeline has them as dynamic state), the vertex input is
+    set after each, and none of it allocates;
   - device and three queues, timeline-semaphore fences, heaps with placed buffers and images, the
     view and sampler heaps (mutable descriptors), root layouts (user data in a dynamic uniform
     block, root views pushed), barriers from D3D12 resource states;
