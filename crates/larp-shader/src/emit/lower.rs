@@ -15004,11 +15004,20 @@ mod int_image_load_tests {
         ]
     }
 
+    std::thread_local! {
+        /// LDS the test program gets, in 512-byte blocks.
+        static LDS_BLOCKS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+
     fn emit_image_load_cs_with(load: [u32; 2], body: &[u32]) -> Vec<u8> {
         lower_image_load_cs_with(load, body).dxil
     }
 
     fn lower_image_load_cs_with(load: [u32; 2], body: &[u32]) -> super::Lowered {
+        try_lower_image_load_cs_with(load, body).unwrap()
+    }
+
+    fn try_lower_image_load_cs_with(load: [u32; 2], body: &[u32]) -> Result<super::Lowered, String> {
         // s0..s3: root constants -> v1..v4 (v1,v2 = 2D coords, v3 = mip/aux, v4 = aux2)
         // s4: UAV output table -> s[8:11]
         // s6: SRV image table  -> s[16:23]
@@ -15076,18 +15085,19 @@ mod int_image_load_tests {
                 },
             ],
             io: StageIo::Cs(ComputeIo {
-                rsrc2: 7 << 1,
+                rsrc2: 7 << 1 | LDS_BLOCKS.get() << 15,
                 threads: [1, 1, 1],
             }),
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
             postfx: Vec::new(),
         };
-        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
-        let st = structure::structure(&p).expect("structure");
+        let p = ir::build(&native.code, native.wave64, native.vgprs)
+            .map_err(|e| format!("ir::build: {e:?}"))?;
+        let st = structure::structure(&p).map_err(|e| format!("structure: {e:?}"))?;
         let res = resource::track(&p, &native.layout, native.stage, Some(&st))
-            .expect("resource::track");
-        let stage_io = io::raise(&p, &native).expect("io::raise");
-        let lowered = super::lower(&super::Parts {
+            .map_err(|e| format!("resource::track: {e:?}"))?;
+        let stage_io = io::raise(&p, &native).map_err(|e| format!("io::raise: {e:?}"))?;
+        super::lower(&super::Parts {
             native: &native,
             p: &p,
             st: &st,
@@ -15098,8 +15108,7 @@ mod int_image_load_tests {
             prims: Vec::new(),
             mesh_stride: 0,
         })
-        .expect("lower");
-        lowered
+        .map_err(|e| format!("lower: {e:?}"))
     }
 
     fn emit_image_load_cs(body: &[u32]) -> Vec<u8> {
@@ -15382,5 +15391,99 @@ mod int_image_load_tests {
             }
         }
         assert!(failed.is_empty(), "{}", failed.join("\n"));
+    }
+
+    /// Every VALU, VOPC, SALU, MUBUF, DS and MIMG opcode, alone after an image load: where
+    /// DXIL takes it, the SPIR-V path takes it too and writes a module `spirv-val` accepts.
+    #[test]
+    fn every_op_writes_spirv_where_dxil_does() {
+        let mut bodies: Vec<(String, Vec<u32>)> = Vec::new();
+        for op in 0..0x80u16 {
+            bodies.push((format!("vop1 {op:#x}"), vec![vop1(op, 0, 256 + 5)]));
+        }
+        for op in 0..0x40u8 {
+            bodies.push((format!("vop2 {op:#x}"), vec![vop2(op, 0, 3, 256 + 5)]));
+        }
+        for op in 0x140..0x400u16 {
+            bodies.push((format!("vop3 {op:#x}"), vop3(op, 0, 256 + 5, 256 + 3, 256 + 4).to_vec()));
+            // abs on src0, neg on src1, clamp
+            let mut m = vop3(op, 0, 256 + 5, 256 + 3, 256 + 4);
+            m[0] |= 1 << 8 | 1 << 15;
+            m[1] |= 2 << 29;
+            bodies.push((format!("vop3 {op:#x} abs neg clamp"), m.to_vec()));
+        }
+        // VOPC into VCC, then v_cndmask_b32 v0, v3, v5, vcc
+        for op in 0..0x100u32 {
+            let vopc = 0x7C00_0000 | op << 17 | 3 << 9 | (256 + 5);
+            bodies.push((format!("vopc {op:#x}"), vec![vopc, vop2(0x01, 0, 5, 256 + 3)]));
+        }
+        // SOP2 s4 = s0 op s1, SOP1 s4 = op s0; then v_mov_b32 v0, s4
+        for op in 0..0x40u32 {
+            let sop2 = 0x8000_0000 | op << 23 | 4 << 16 | 1 << 8;
+            bodies.push((format!("sop2 {op:#x}"), vec![sop2, vop1(0x001, 0, 4)]));
+        }
+        for op in 0..0x50u32 {
+            let sop1 = 0xBE80_0000 | 4 << 16 | op << 8;
+            bodies.push((format!("sop1 {op:#x}"), vec![sop1, vop1(0x001, 0, 4)]));
+        }
+        // MUBUF on the UAV at s[8:11]: data v5 (v[5:8]), returns to v5, then v_mov_b32 v0, v5
+        for op in 0..0x80u32 {
+            for glc in [0, 1u32] {
+                let m = [
+                    0x38 << 26 | op << 18 | glc << 14 | 16,
+                    0x80 << 24 | 2 << 16 | 5 << 8 | 1,
+                ];
+                bodies.push((format!("mubuf {op:#x} glc {glc}"), vec![m[0], m[1], vop1(0x001, 0, 256 + 5)]));
+            }
+        }
+        // DS at address v3 (+16): data v5, v4; returns to v5, then v_mov_b32 v0, v5
+        for op in 0..0x100u32 {
+            let d = [0x36 << 26 | op << 18 | 16, 5 << 24 | 4 << 16 | 5 << 8 | 3];
+            bodies.push((format!("ds {op:#x}"), vec![d[0], d[1], vop1(0x001, 0, 256 + 5)]));
+        }
+        // MIMG on the SRV at s[16:23], address v[1:4], data to v5, then v_mov_b32 v0, v5
+        for op in 0..0x80u32 {
+            for dim in [0u32, 1, 2, 3, 5] {
+                for dmask in [1u32, 0xF] {
+                    let m = [0x3C << 26 | op << 18 | dmask << 8 | dim << 3, 4 << 16 | 5 << 8 | 1];
+                    let name = format!("mimg {op:#x} dim {dim} dmask {dmask:#x}");
+                    bodies.push((name, vec![m[0], m[1], vop1(0x001, 0, 256 + 5)]));
+                }
+            }
+        }
+        LDS_BLOCKS.set(1);
+        let mut failed = Vec::new();
+        let mut taken = 0;
+        let load = image_load_2d(5, 1, 16, 1);
+        for (name, body) in &bodies {
+            if try_lower_image_load_cs_with(load, body).is_err() {
+                continue;
+            }
+            taken += 1;
+            let words = match super::with_spirv(|| try_lower_image_load_cs_with(load, body))
+                .map(|l| l.spirv)
+            {
+                Err(e) => {
+                    failed.push(format!("{name}: {e}"));
+                    continue;
+                }
+                Ok(None) => {
+                    failed.push(format!("{name}: no SPIR-V"));
+                    continue;
+                }
+                Ok(Some(Err(e))) => {
+                    failed.push(format!("{name}: {e}"));
+                    continue;
+                }
+                Ok(Some(Ok(w))) => w,
+            };
+            match crate::emit::spirv::validate(&words) {
+                None => break,
+                Some(Ok(())) => {}
+                Some(Err(e)) => failed.push(format!("{name}: {}", e.lines().next().unwrap_or(""))),
+            }
+        }
+        LDS_BLOCKS.set(0);
+        assert!(failed.is_empty(), "{taken} taken by DXIL\n{}", failed.join("\n"));
     }
 }

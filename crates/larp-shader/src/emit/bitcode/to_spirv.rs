@@ -1613,8 +1613,10 @@ impl Cx<'_> {
         })
     }
 
-    /// A handle's image type.
-    fn image_type(&mut self, h: &Handle) -> Result<(u32, Img, Num), String> {
+    /// A handle's image type; `atomic` declares the format Vulkan wants of an image that atomics
+    /// address (`R32ui`, `R32i`, `R32f`, `R64ui` or `R64i`, by the texel type), where it is
+    /// unknown otherwise.
+    fn image_type(&mut self, h: &Handle, atomic: bool) -> Result<(u32, Img, Num), String> {
         let img = Self::img(h)?;
         let num = Self::texel_num(h);
         let st = self.num_ty(num);
@@ -1647,14 +1649,24 @@ impl Cx<'_> {
             u32::from(img.arrayed),
             u32::from(img.ms),
             if h.uav { 2 } else { 1 },
-            0,
+            if atomic {
+                match num {
+                    Num::F32 => 3,
+                    Num::I32 => 24,
+                    Num::U32 => 33,
+                    Num::U64 => 40,
+                    Num::I64 => 41,
+                }
+            } else {
+                0
+            },
         );
         Ok((t, img, num))
     }
 
-    /// A pointer to a handle's image.
-    fn image_ptr(&mut self, h: &Handle) -> Result<(u32, u32, Img, Num), String> {
-        let (t, img, num) = self.image_type(h)?;
+    /// A pointer to a handle's image (see [`Self::image_type`] for `atomic`).
+    fn image_ptr(&mut self, h: &Handle, atomic: bool) -> Result<(u32, u32, Img, Num), String> {
+        let (t, img, num) = self.image_type(h, atomic)?;
         let key = format!("image {t}");
         let var = self.descriptor_var(h, &key, t, storage::UNIFORM_CONSTANT, false);
         let cap_nu = match (img.dim, h.uav) {
@@ -1669,7 +1681,7 @@ impl Cx<'_> {
 
     /// A handle's image, loaded here.
     fn image(&mut self, h: &Handle) -> Result<(u32, u32, Img, Num), String> {
-        let (p, t, img, num) = self.image_ptr(h)?;
+        let (p, t, img, num) = self.image_ptr(h, false)?;
         let i = self.e(op::LOAD, t, &[p]);
         self.nonuniform(h, i);
         Ok((i, t, img, num))
@@ -2236,7 +2248,7 @@ impl Cx<'_> {
             let dw = self.dword_of(&h, c0, c1)?;
             (self.word_ptr(&h, dw), scope::DEVICE)
         } else {
-            let (p, _, img, num) = self.image_ptr(&h)?;
+            let (p, _, img, num) = self.image_ptr(&h, true)?;
             let u = self.u32t();
             let first = if code == 78 { 2 } else { 1 };
             let coord = self.vector(u, &a[first..first + 3], img.coords)?;
