@@ -414,8 +414,8 @@ pub fn stub_vs(ps: &HostShader) -> Result<HostShader, String> {
         .signature
         .inputs
         .iter()
-        .cloned()
         .filter(|e| matches!(e.kind, 0 | 3 | 6 | 7))
+        .cloned()
         .collect();
     if !outputs.iter().any(|e| e.kind == 3) {
         let row = outputs

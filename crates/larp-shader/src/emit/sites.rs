@@ -1137,7 +1137,7 @@ fn commit_check(body: &Body, p: &Program, range: &Range) -> Result<(), String> {
     for (k, inst) in insts.iter().enumerate().skip(ji) {
         if inst.name() == "v_cndmask_b32"
             && let Fields::Valu(v) = &inst.fields
-            && v.src[..2].iter().any(|s| *s == Operand::Vector { reg: cand, dwords: 1 })
+            && v.src[..2].contains(&Operand::Vector { reg: cand, dwords: 1 })
         {
             select = Some((k, inst, v));
             break;
