@@ -77,10 +77,19 @@ impl HasCommon for Factory {
 }
 
 fn factory<T: Interface>() -> Result<T> {
-    let options = crate::device::device_options();
-    let listed = larp_vk::adapters(&options).map_err(vk)?;
+    // Listed once a run: each list makes and ends a Vulkan instance, which takes the system's
+    // layers' time (tens of milliseconds and more), and the cards do not change.
+    static LISTED: std::sync::OnceLock<Vec<larp_vk::Adapter>> = std::sync::OnceLock::new();
+    let listed = match LISTED.get() {
+        Some(listed) => listed,
+        None => {
+            let listed = larp_vk::adapters(&crate::device::device_options()).map_err(vk)?;
+            LISTED.get_or_init(|| listed)
+        }
+    };
     let adapters = listed
-        .into_iter()
+        .iter()
+        .cloned()
         .map(|info| {
             IDXGIAdapter(Arc::new(Adapter {
                 common: Common::default(),

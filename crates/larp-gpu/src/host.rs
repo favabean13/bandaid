@@ -2207,35 +2207,13 @@ fn adapter_named(asked: &str, index: u32, name: &str) -> bool {
     }
 }
 
-/// Of a card: whether it has shader model 6.6 (the translations' floor),
-/// and whether it shares the PC's memory (an integrated GPU). `None` if the
-/// device cannot be asked.
-fn device_traits(device: &ID3D12Device) -> Option<(bool, bool)> {
-    let mut model = D3D12_FEATURE_DATA_SHADER_MODEL {
-        HighestShaderModel: D3D_SHADER_MODEL_6_6,
-    };
-    let mut arch = D3D12_FEATURE_DATA_ARCHITECTURE::default();
-    // SAFETY: feature structures of the asked kinds and sizes.
-    unsafe {
-        device
-            .CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, (&raw mut model).cast(), size_of_val(&model) as u32)
-            .ok()?;
-        device
-            .CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE, (&raw mut arch).cast(), size_of_val(&arch) as u32)
-            .ok()?;
-    }
-    Some((model.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_6.0, arch.UMA.as_bool()))
-}
-
-/// The card the host runs on (ported from DILIH).
+/// The card the host runs on.
 ///
 /// `LARP_D3D12_ADAPTER` names one: its index in DXGI's list or a part of its
 /// name ("1", "Radeon", "RTX"); one that names no card is said and the
-/// default used. Unset: the system's default card unless it lacks shader
-/// model 6.6 or is integrated (a laptop whose default is the processor's own
-/// Intel or AMD GPU beside a discrete card); then the first discrete card
-/// with shader model 6.6 in the system's high-performance order, if any. A
-/// PC whose default is a capable discrete card is unchanged.
+/// default used. Unset: the default device of `larp-d3d`, the first card that
+/// has every Vulkan feature the layer needs, discrete cards first (a laptop's
+/// integrated GPU only where there is no such discrete card).
 fn host_device() -> windows::core::Result<ID3D12Device> {
     let mut device: Option<ID3D12Device> = None;
     // SAFETY: plain device creation, on the chosen card or the default one.
@@ -2272,80 +2250,28 @@ fn chosen_adapter() -> Option<IDXGIAdapter1> {
     unsafe { CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?.EnumAdapterByLuid::<IDXGIAdapter1>(luid).ok() }
 }
 
-/// Which card, as larp-dilih's `host_device` chooses: `LARP_D3D12_ADAPTER`'s
-/// if it names one; else the default unless it lacks shader model 6.6 or is
-/// integrated, then the first discrete card with shader model 6.6 in the
-/// system's high-performance order. `None`: the default one. Trial devices
-/// made here are let go before the host device is made.
+/// Which card `LARP_D3D12_ADAPTER` names, by its LUID (`None`: the default one, [`host_device`]).
+/// No trial devices: the default device is already the first capable card, discrete first.
 fn choose_adapter() -> Option<larp_d3d::LUID> {
-    let make = |adapter: Option<&IDXGIAdapter1>| -> Option<ID3D12Device> {
-        let mut device: Option<ID3D12Device> = None;
-        // SAFETY: plain device creation.
-        unsafe {
-            match adapter {
-                Some(adapter) => D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, &mut device).ok()?,
-                None => D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).ok()?,
-            }
-        }
-        device
-    };
-    let software = |d: &DXGI_ADAPTER_DESC1| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0;
-    let name_of = |d: &DXGI_ADAPTER_DESC1| String::from_utf16_lossy(&d.Description).trim_end_matches('\0').to_owned();
-    // SAFETY: plain factory creation.
-    let factory = unsafe { CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) }.ok()?;
     let asked = std::env::var("LARP_D3D12_ADAPTER").unwrap_or_default();
     let asked = asked.trim();
-    if !asked.is_empty() {
-        for index in 0.. {
-            // SAFETY: plain adapter queries.
-            let Ok(adapter) = (unsafe { factory.EnumAdapters1(index) }) else { break };
-            // SAFETY: as above.
-            let Ok(desc) = (unsafe { adapter.GetDesc1() }) else { continue };
-            if !software(&desc) && adapter_named(asked, index, &name_of(&desc)) {
-                tracing::info!(index, adapter = %name_of(&desc), "host card: chosen by LARP_D3D12_ADAPTER");
-                return Some(desc.AdapterLuid);
-            }
-        }
-        tracing::warn!(asked, "host card: LARP_D3D12_ADAPTER names no card; the default one is used");
-    }
-    let default = make(None)?;
-    // SAFETY: a plain query of a live device.
-    let taken = unsafe { default.GetAdapterLuid() };
-    let named = |luid: larp_d3d::LUID| -> String {
-        // SAFETY: plain adapter queries.
-        unsafe { factory.EnumAdapterByLuid::<IDXGIAdapter1>(luid).and_then(|a| a.GetDesc1()) }
-            .map(|d| name_of(&d))
-            .unwrap_or_default()
-    };
-    let Some((capable, integrated)) = device_traits(&default) else { return None };
-    drop(default);
-    if capable && !integrated {
-        tracing::info!(adapter = %named(taken), "host card: the default one");
+    if asked.is_empty() {
         return None;
     }
+    let name_of = |d: &DXGI_ADAPTER_DESC1| String::from_utf16_lossy(&d.Description).trim_end_matches('\0').to_owned();
+    // SAFETY: plain factory creation.
+    let factory = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }.ok()?;
     for index in 0.. {
         // SAFETY: plain adapter queries.
-        let listed = unsafe { factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(index, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE) };
-        let Ok(adapter) = listed else { break };
+        let Ok(adapter) = (unsafe { factory.EnumAdapters1(index) }) else { break };
         // SAFETY: as above.
         let Ok(desc) = (unsafe { adapter.GetDesc1() }) else { continue };
-        let same = desc.AdapterLuid.LowPart == taken.LowPart && desc.AdapterLuid.HighPart == taken.HighPart;
-        if software(&desc) || same {
-            continue;
-        }
-        let Some(trial) = make(Some(&adapter)) else { continue };
-        if device_traits(&trial).is_some_and(|(capable, integrated)| capable && !integrated) {
-            tracing::info!(
-                adapter = %name_of(&desc),
-                default = %named(taken),
-                default_capable = capable,
-                default_integrated = integrated,
-                "host card: a discrete card with shader model 6.6 in place of the default one (LARP_D3D12_ADAPTER names another)"
-            );
+        if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0 && adapter_named(asked, index, &name_of(&desc)) {
+            tracing::info!(index, adapter = %name_of(&desc), "host card: chosen by LARP_D3D12_ADAPTER");
             return Some(desc.AdapterLuid);
         }
     }
-    tracing::info!(adapter = %named(taken), capable, integrated, "host card: the default one; no discrete card with shader model 6.6 found");
+    tracing::warn!(asked, "host card: LARP_D3D12_ADAPTER names no card; the default one is used");
     None
 }
 
