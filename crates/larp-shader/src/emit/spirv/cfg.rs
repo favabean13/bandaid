@@ -1135,7 +1135,7 @@ impl Func {
             };
             self.blocks[d].body.insert(at, store);
             // the positions after it moved
-            for (_, e) in def.iter_mut() {
+            for e in def.values_mut() {
                 if e.0 == d && e.1 != NONE && e.1 >= at {
                     e.1 += 1;
                 }
