@@ -622,55 +622,24 @@ impl List {
         srvs: &[(u8, &Buffer, u64, u64)],
         uavs: &[(u8, &Buffer, u64, u64)],
     ) -> Result<()> {
-        let Some((point, root)) = self.bound.clone() else {
-            return Err(crate::Error::Other(
-                "root arguments before a pipeline".into(),
-            ));
-        };
-        let set0 = root.user_set(ring.raw)?;
-        unsafe {
-            self.device.raw.cmd_bind_descriptor_sets(
-                self.raw,
-                point,
-                root.layout,
-                0,
-                &[set0],
-                &[user_offset, user_offset],
-            );
+        self.bind_user(ring.raw, [user_offset; 2])?;
+        if cbvs.is_empty() && srvs.is_empty() && uavs.is_empty() {
+            return Ok(());
         }
-        let mut infos = Vec::new();
-        let mut kinds = Vec::new();
-        for (shift, ty, views) in [
+        let pushed: Vec<_> = [
             (SHIFT_CBV, vk::DescriptorType::UNIFORM_BUFFER, cbvs),
             (SHIFT_SRV, vk::DescriptorType::STORAGE_BUFFER, srvs),
             (SHIFT_UAV, vk::DescriptorType::STORAGE_BUFFER, uavs),
-        ] {
-            for &(slot, buffer, offset, range) in views {
-                infos.push([vk::DescriptorBufferInfo::default()
-                    .buffer(buffer.raw)
-                    .offset(offset)
-                    .range(range)]);
-                kinds.push((shift + u32::from(slot), ty));
-            }
-        }
-        let writes: Vec<_> = infos
-            .iter()
-            .zip(&kinds)
-            .map(|(info, &(binding, ty))| {
-                vk::WriteDescriptorSet::default()
-                    .dst_binding(binding)
-                    .descriptor_type(ty)
-                    .buffer_info(info)
+        ]
+        .into_iter()
+        .flat_map(|(shift, ty, views)| {
+            views.iter().map(move |&(slot, buffer, offset, range)| {
+                let p = crate::root::Pushed::Buffer(buffer.raw, offset, range);
+                (shift + u32::from(slot), ty, p)
             })
-            .collect();
-        if !writes.is_empty() {
-            unsafe {
-                self.device
-                    .push
-                    .cmd_push_descriptor_set(self.raw, point, root.layout, 1, &writes)
-            };
-        }
-        Ok(())
+        })
+        .collect();
+        self.push_root(&pushed)
     }
 
     /// The root arguments of the next draw or dispatch, in their general form: the user data at
