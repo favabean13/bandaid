@@ -326,3 +326,75 @@ fn a_pixel_program_reads_a_mesh_programs_per_primitive_outputs() {
     );
     common::no_validation_errors(&d);
 }
+
+#[test]
+fn draw_state_outlives_pipeline_and_pass_changes() {
+    let Some(mut s) = setup() else { return };
+    let rgba8 = s.target.desc.format;
+    let targets = [rgba8];
+    let vertex = Pipeline::graphics(
+        &s.d,
+        &s.root,
+        &GraphicsDesc {
+            vertex: Some(triangle_vs()),
+            pixel: Some(color_ps()),
+            targets: &targets,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mesh = s.d.caps.mesh_shader.then(|| {
+        Pipeline::graphics(
+            &s.d,
+            &s.root,
+            &GraphicsDesc {
+                mesh: Some(code(include_bytes!("shaders/triangle.ms.spv"))),
+                pixel: Some(color_ps()),
+                targets: &targets,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    });
+    let user = ring(
+        &s.d,
+        &[
+            ([1.0, 0.0, 0.0, 1.0], 0.5),
+            ([0.0, 1.0, 0.0, 1.0], 0.5),
+            ([1.0, 1.0, 0.0, 1.0], 0.5),
+        ],
+    );
+    let left = Viewport {
+        width: (SIZE / 2) as f32,
+        height: SIZE as f32,
+        max_depth: 1.0,
+        ..Default::default()
+    };
+    s.whole_viewport();
+    let l = &mut s.list;
+    l.set_targets(&[Some(&s.rtv)], None);
+    // red, in the left half
+    l.set_viewports(&[left]);
+    l.bind(&vertex, &s.heaps);
+    l.set_root(&user, 0, &[], &[], &[]).unwrap();
+    l.draw(3, 1, 0, 0);
+    // a new pass, green from the mesh pipeline with the views set before either
+    l.set_targets(&[Some(&s.rtv)], None);
+    if let Some(mesh) = &mesh {
+        l.bind(mesh, &s.heaps);
+        l.set_root(&user, 256, &[], &[], &[]).unwrap();
+        l.draw_mesh(1, 1, 1);
+    }
+    // yellow from the vertex pipeline again, the same viewport set again (no change)
+    l.set_viewports(&[left]);
+    l.bind(&vertex, &s.heaps);
+    l.set_root(&user, 512, &[], &[], &[]).unwrap();
+    l.draw(3, 1, 0, 0);
+    let (d, texels) = s.finish();
+    let pic = picture(&texels);
+    assert_eq!(at(&texels, 0, 0), YELLOW, "\n{pic}");
+    assert_eq!(at(&texels, 6, 0), BLUE, "\n{pic}");
+    assert_eq!(at(&texels, 7, 7), BLUE, "\n{pic}");
+    assert!(!texels.iter().any(|&t| t == RED || t == GREEN), "\n{pic}");
+    common::no_validation_errors(&d);
+}

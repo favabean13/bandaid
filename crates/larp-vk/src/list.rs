@@ -226,12 +226,28 @@ impl From<&ImageView> for Attachment {
     }
 }
 
+/// D3D12's most viewports and scissors (`D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE`).
+const MOST_VIEWPORTS: usize = 16;
+/// D3D12's most render targets (`D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT`).
+const MOST_TARGETS: usize = 8;
+
+/// The parts of [`DrawState`] that [`List::before_draw`] sets again when they change. Every
+/// graphics pipeline has the views and the fixed part as dynamic state, so they outlive pipeline
+/// changes; the input is set again after each (a mesh pipeline has none of it).
+const DIRTY_VIEWS: u8 = 1;
+const DIRTY_FIXED: u8 = 2;
+const DIRTY_INPUT: u8 = 4;
+const DIRTY_ALL: u8 = DIRTY_VIEWS | DIRTY_FIXED | DIRTY_INPUT;
+
 /// What D3D12 keeps on a list for draws, shadowed so that it is set again on Vulkan after a
 /// pipeline change (Vulkan's dynamic state does not outlive a pipeline that does not have it).
 #[derive(Clone)]
 struct DrawState {
-    viewports: Vec<vk::Viewport>,
-    scissors: Vec<vk::Rect2D>,
+    /// D3D12's, the first `viewport_count` and `scissor_count`.
+    viewports: [Viewport; MOST_VIEWPORTS],
+    scissors: [vk::Rect2D; MOST_VIEWPORTS],
+    viewport_count: u8,
+    scissor_count: u8,
     /// Per slot: buffer, offset, bytes, stride.
     vertex: [Option<(vk::Buffer, u64, u64, u64)>; 32],
     index: Option<(vk::Buffer, u64, vk::IndexType)>,
@@ -239,8 +255,8 @@ struct DrawState {
     stencil_ref: u32,
     blend_factor: [f32; 4],
     depth_bounds: (f32, f32),
-    /// Something above changed, or the pipeline did, since the last draw.
-    dirty: bool,
+    /// What changed since the last draw (`DIRTY_*`).
+    dirty: u8,
     /// The bound graphics pipeline is a mesh one; it cuts strips.
     mesh: bool,
     strip_cut: bool,
@@ -251,15 +267,17 @@ struct DrawState {
 impl Default for DrawState {
     fn default() -> Self {
         Self {
-            viewports: Vec::new(),
-            scissors: Vec::new(),
+            viewports: [Viewport::default(); MOST_VIEWPORTS],
+            scissors: [vk::Rect2D::default(); MOST_VIEWPORTS],
+            viewport_count: 0,
+            scissor_count: 0,
             vertex: [None; 32],
             index: None,
             topology: vk::PrimitiveTopology::TRIANGLE_LIST,
             stencil_ref: 0,
             blend_factor: [0.0; 4],
             depth_bounds: (0.0, 1.0),
-            dirty: true,
+            dirty: DIRTY_ALL,
             mesh: false,
             strip_cut: false,
             slots: 0,
@@ -589,7 +607,7 @@ impl List {
             self.draw.mesh = pipeline.mesh;
             self.draw.strip_cut = pipeline.strip_cut;
             self.draw.slots = pipeline.slots;
-            self.draw.dirty = true;
+            self.draw.dirty |= DIRTY_INPUT;
         }
     }
 
@@ -835,7 +853,13 @@ impl List {
         depth: Option<(&ImageView, bool)>,
     ) {
         self.end_pass();
-        self.colors = colors.iter().map(|c| c.map(Attachment::from)).collect();
+        self.colors.clear();
+        self.colors.extend(
+            colors
+                .iter()
+                .take(MOST_TARGETS)
+                .map(|c| c.map(Attachment::from)),
+        );
         self.depth = depth.map(|(v, read_only)| (Attachment::from(v), read_only));
     }
 
@@ -860,7 +884,8 @@ impl List {
         }
         // Without targets (programs that only write views), the scissors bound the pass.
         let (width, height, layers) = area.unwrap_or_else(|| {
-            let (w, h) = self.draw.scissors.iter().fold((1, 1), |(w, h), r| {
+            let scissors = &self.draw.scissors[..usize::from(self.draw.scissor_count)];
+            let (w, h) = scissors.iter().fold((1, 1), |(w, h), r| {
                 (
                     w.max(r.offset.x.max(0) as u32 + r.extent.width),
                     h.max(r.offset.y.max(0) as u32 + r.extent.height),
@@ -875,14 +900,13 @@ impl List {
                 .load_op(vk::AttachmentLoadOp::LOAD)
                 .store_op(vk::AttachmentStoreOp::STORE)
         };
-        let colors: Vec<_> = self
-            .colors
-            .iter()
-            .map(|c| match c {
-                Some(a) => load(a, vk::ImageLayout::GENERAL),
-                None => vk::RenderingAttachmentInfo::default(),
-            })
-            .collect();
+        let mut colors = [vk::RenderingAttachmentInfo::default(); MOST_TARGETS];
+        for (info, c) in colors.iter_mut().zip(&self.colors) {
+            if let Some(a) = c {
+                *info = load(a, vk::ImageLayout::GENERAL);
+            }
+        }
+        let colors = &colors[..self.colors.len()];
         let depth = self.depth.map(|(a, read_only)| {
             let info = load(&a, vk::ImageLayout::GENERAL);
             let store = if read_only {
@@ -900,7 +924,7 @@ impl List {
                 extent: vk::Extent2D { width, height },
             })
             .layer_count(layers.max(1))
-            .color_attachments(&colors)
+            .color_attachments(colors)
             .depth_attachment(if has(vk::ImageAspectFlags::DEPTH) {
                 &depth.as_ref().unwrap().0
             } else {
@@ -1055,105 +1079,138 @@ impl List {
 
     /// `RSSetViewports`.
     pub fn set_viewports(&mut self, viewports: &[Viewport]) {
-        self.draw.viewports = viewports
-            .iter()
-            .map(|v| vk::Viewport {
-                x: v.x,
-                y: v.y + v.height,
-                width: v.width,
-                height: -v.height,
-                min_depth: v.min_depth,
-                max_depth: v.max_depth,
-            })
-            .collect();
-        self.draw.dirty = true;
+        let v = &viewports[..viewports.len().min(MOST_VIEWPORTS)];
+        let s = &mut self.draw;
+        if s.viewports[..usize::from(s.viewport_count)] != *v {
+            s.viewports[..v.len()].copy_from_slice(v);
+            s.viewport_count = v.len() as u8;
+            s.dirty |= DIRTY_VIEWS;
+        }
     }
 
     /// `RSSetScissorRects`.
     pub fn set_scissors(&mut self, rects: &[vk::Rect2D]) {
-        self.draw.scissors = rects.to_vec();
-        self.draw.dirty = true;
+        let r = &rects[..rects.len().min(MOST_VIEWPORTS)];
+        let s = &mut self.draw;
+        if s.scissors[..usize::from(s.scissor_count)] != *r {
+            s.scissors[..r.len()].copy_from_slice(r);
+            s.scissor_count = r.len() as u8;
+            s.dirty |= DIRTY_VIEWS;
+        }
     }
 
     /// `IASetVertexBuffers`: from slot `first`, each `(buffer, offset, bytes, stride)`, `None`
     /// to unbind.
     pub fn set_vertex_buffers(&mut self, first: u32, views: &[Option<(&Buffer, u64, u64, u64)>]) {
-        for (i, v) in views.iter().enumerate() {
-            if let Some(slot) = self.draw.vertex.get_mut(first as usize + i) {
-                *slot = v.map(|(b, offset, bytes, stride)| (b.raw, offset, bytes, stride));
+        let s = &mut self.draw;
+        let slots = s.vertex.iter_mut().skip(first as usize);
+        for (slot, v) in slots.zip(views) {
+            let v = v.map(|(b, offset, bytes, stride)| (b.raw, offset, bytes, stride));
+            if *slot != v {
+                *slot = v;
+                s.dirty |= DIRTY_INPUT;
             }
         }
-        self.draw.dirty = true;
     }
 
     /// `IASetIndexBuffer`.
     pub fn set_index_buffer(&mut self, view: Option<(&Buffer, u64, vk::IndexType)>) {
-        self.draw.index = view.map(|(b, offset, ty)| (b.raw, offset, ty));
-        self.draw.dirty = true;
+        let index = view.map(|(b, offset, ty)| (b.raw, offset, ty));
+        if self.draw.index != index {
+            self.draw.index = index;
+            self.draw.dirty |= DIRTY_INPUT;
+        }
     }
 
     /// `IASetPrimitiveTopology` (`crate::d3d12::topology`).
     pub fn set_topology(&mut self, topology: vk::PrimitiveTopology) {
-        self.draw.topology = topology;
-        self.draw.dirty = true;
+        if self.draw.topology != topology {
+            self.draw.topology = topology;
+            self.draw.dirty |= DIRTY_INPUT;
+        }
     }
 
     /// `OMSetStencilRef`.
     pub fn set_stencil_ref(&mut self, reference: u32) {
-        self.draw.stencil_ref = reference;
-        self.draw.dirty = true;
+        if self.draw.stencil_ref != reference {
+            self.draw.stencil_ref = reference;
+            self.draw.dirty |= DIRTY_FIXED;
+        }
     }
 
     /// `OMSetBlendFactor`.
     pub fn set_blend_factor(&mut self, factor: [f32; 4]) {
-        self.draw.blend_factor = factor;
-        self.draw.dirty = true;
+        if self.draw.blend_factor != factor {
+            self.draw.blend_factor = factor;
+            self.draw.dirty |= DIRTY_FIXED;
+        }
     }
 
     /// `OMSetDepthBounds`.
     pub fn set_depth_bounds(&mut self, min: f32, max: f32) {
-        self.draw.depth_bounds = (min, max);
-        self.draw.dirty = true;
+        if self.draw.depth_bounds != (min, max) {
+            self.draw.depth_bounds = (min, max);
+            self.draw.dirty |= DIRTY_FIXED;
+        }
     }
 
     /// Opens the pass and sets what changed of the draw state; `false`: nothing would be
     /// drawn (no viewport).
     pub(crate) fn before_draw(&mut self) -> bool {
-        if self.draw.viewports.is_empty() {
+        if self.draw.viewport_count == 0 {
             return false;
         }
         self.begin_pass();
-        if !self.draw.dirty {
+        let dirty = self.draw.dirty;
+        if dirty == 0 {
             return true;
         }
         let (d, cb, s) = (&self.device.raw, self.raw, &self.draw);
-        let n = s.viewports.len();
-        // Vulkan draws with as many scissors as viewports; D3D12 one that is not set as empty.
-        let mut scissors = s.scissors.clone();
-        scissors.resize(n, vk::Rect2D::default());
-        let scissors: Vec<_> = scissors
-            .into_iter()
-            .map(|r| {
-                // (Vulkan's scissors start at or after 0)
+        unsafe {
+            if dirty & DIRTY_VIEWS != 0 {
+                let n = usize::from(s.viewport_count);
+                let viewports: [vk::Viewport; MOST_VIEWPORTS] = std::array::from_fn(|i| {
+                    let v = s.viewports[i];
+                    vk::Viewport {
+                        x: v.x,
+                        y: v.y + v.height,
+                        width: v.width,
+                        height: -v.height,
+                        min_depth: v.min_depth,
+                        max_depth: v.max_depth,
+                    }
+                });
+                // Vulkan draws with as many scissors as viewports; D3D12 one that is not set as
+                // empty. (Vulkan's scissors start at or after 0.)
                 let cut =
                     |at: i32, size: u32| (at.max(0), size.saturating_sub((-at).max(0) as u32));
-                let (x, width) = cut(r.offset.x, r.extent.width);
-                let (y, height) = cut(r.offset.y, r.extent.height);
-                vk::Rect2D {
-                    offset: vk::Offset2D { x, y },
-                    extent: vk::Extent2D { width, height },
-                }
-            })
-            .collect();
-        unsafe {
-            d.cmd_set_viewport_with_count(cb, &s.viewports);
-            d.cmd_set_scissor_with_count(cb, &scissors);
-            d.cmd_set_stencil_reference(cb, vk::StencilFaceFlags::FRONT_AND_BACK, s.stencil_ref);
-            d.cmd_set_blend_constants(cb, &s.blend_factor);
-            if self.device.caps.depth_bounds {
-                d.cmd_set_depth_bounds(cb, s.depth_bounds.0, s.depth_bounds.1);
+                let scissors: [vk::Rect2D; MOST_VIEWPORTS] = std::array::from_fn(|i| {
+                    if i >= usize::from(s.scissor_count) {
+                        return vk::Rect2D::default();
+                    }
+                    let r = s.scissors[i];
+                    let (x, width) = cut(r.offset.x, r.extent.width);
+                    let (y, height) = cut(r.offset.y, r.extent.height);
+                    vk::Rect2D {
+                        offset: vk::Offset2D { x, y },
+                        extent: vk::Extent2D { width, height },
+                    }
+                });
+                d.cmd_set_viewport_with_count(cb, &viewports[..n]);
+                d.cmd_set_scissor_with_count(cb, &scissors[..n]);
             }
-            if !s.mesh {
+            if dirty & DIRTY_FIXED != 0 {
+                d.cmd_set_stencil_reference(
+                    cb,
+                    vk::StencilFaceFlags::FRONT_AND_BACK,
+                    s.stencil_ref,
+                );
+                d.cmd_set_blend_constants(cb, &s.blend_factor);
+                if self.device.caps.depth_bounds {
+                    d.cmd_set_depth_bounds(cb, s.depth_bounds.0, s.depth_bounds.1);
+                }
+            }
+            if dirty & DIRTY_INPUT != 0 && !s.mesh {
                 use vk::PrimitiveTopology as T;
                 let strip = matches!(
                     s.topology,
@@ -1166,6 +1223,8 @@ impl List {
                 d.cmd_set_primitive_restart_enable(cb, s.strip_cut && strip);
                 // Every slot the pipeline reads, a null buffer (zeros, as D3D12 reads) where none
                 // is set; one call for each run of slots.
+                let mut buffers = [vk::Buffer::null(); 32];
+                let (mut offsets, mut sizes, mut strides) = ([0; 32], [0; 32], [0; 32]);
                 let mut slot = 0;
                 while slot < 32 {
                     if s.slots >> slot & 1 == 0 {
@@ -1173,28 +1232,28 @@ impl List {
                         continue;
                     }
                     let first = slot;
-                    let (mut buffers, mut offsets, mut sizes, mut strides) =
-                        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+                    let mut k = 0;
                     while slot < 32 && s.slots >> slot & 1 != 0 {
                         let (b, o, n, st) =
                             s.vertex[slot as usize].unwrap_or((vk::Buffer::null(), 0, 0, 0));
-                        buffers.push(b);
-                        offsets.push(o);
-                        sizes.push(if b == vk::Buffer::null() {
+                        buffers[k] = b;
+                        offsets[k] = o;
+                        sizes[k] = if b == vk::Buffer::null() {
                             vk::WHOLE_SIZE
                         } else {
                             n
-                        });
-                        strides.push(st);
+                        };
+                        strides[k] = st;
+                        k += 1;
                         slot += 1;
                     }
                     d.cmd_bind_vertex_buffers2(
                         cb,
                         first,
-                        &buffers,
-                        &offsets,
-                        Some(&sizes),
-                        Some(&strides),
+                        &buffers[..k],
+                        &offsets[..k],
+                        Some(&sizes[..k]),
+                        Some(&strides[..k]),
                     );
                 }
                 if let Some((buffer, offset, ty)) = s.index {
@@ -1202,7 +1261,7 @@ impl List {
                 }
             }
         }
-        self.draw.dirty = false;
+        self.draw.dirty = 0;
         true
     }
 
@@ -1227,7 +1286,7 @@ impl List {
         let r = record(self.raw);
         self.bound = None;
         self.compute_pipeline = None;
-        self.draw.dirty = true;
+        self.draw.dirty = DIRTY_ALL;
         r
     }
 

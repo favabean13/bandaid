@@ -1274,29 +1274,23 @@ impl ID3D12GraphicsCommandList {
     ) {
         self.0.record("IASetVertexBuffers", |rec, device| {
             let views = views.unwrap_or(&[]);
-            let found: Vec<Option<(Arc<Resource>, u64, u64, u64)>> = views
-                .iter()
-                .map(|v| {
-                    if v.BufferLocation == 0 {
-                        return None;
-                    }
-                    let (r, offset) = rec.buffer_at(device, v.BufferLocation)?;
-                    Some((
-                        r,
-                        offset,
-                        u64::from(v.SizeInBytes),
-                        u64::from(v.StrideInBytes),
-                    ))
-                })
-                .collect();
-            let refs: Vec<Option<(&larp_vk::Buffer, u64, u64, u64)>> = found
-                .iter()
-                .map(|f| {
-                    f.as_ref()
-                        .and_then(|(r, o, s, st)| Some((r.buffer()?, *o, *s, *st)))
-                })
-                .collect();
-            rec.vk()?.set_vertex_buffers(start, &refs);
+            let views = &views[..views.len().min(SLOTS)];
+            let mut found: [Option<(Arc<Resource>, u64, u64, u64)>; SLOTS] =
+                [const { None }; SLOTS];
+            for (f, v) in found.iter_mut().zip(views) {
+                if v.BufferLocation != 0
+                    && let Some((r, offset)) = rec.buffer_at(device, v.BufferLocation)
+                {
+                    let (bytes, stride) = (v.SizeInBytes, v.StrideInBytes);
+                    *f = Some((r, offset, u64::from(bytes), u64::from(stride)));
+                }
+            }
+            let refs: [Option<(&larp_vk::Buffer, u64, u64, u64)>; SLOTS] =
+                std::array::from_fn(|i| {
+                    let (r, o, s, st) = found[i].as_ref()?;
+                    Some((r.buffer()?, *o, *s, *st))
+                });
+            rec.vk()?.set_vertex_buffers(start, &refs[..views.len()]);
             Ok(())
         });
     }
@@ -1325,9 +1319,11 @@ impl ID3D12GraphicsCommandList {
                     _ => None,
                 }
             };
-            let mut colors = Vec::with_capacity(count as usize);
+            let mut colors: [Option<Arc<larp_vk::ImageView>>; TARGETS] = [const { None }; TARGETS];
+            let mut n = 0;
             if let Some(t) = targets.filter(|t| !t.is_null()) {
-                for i in 0..count as usize {
+                n = (count as usize).min(TARGETS);
+                for (i, color) in colors[..n].iter_mut().enumerate() {
                     // SAFETY: the caller's handles: one (a range) or `count`.
                     let ptr = unsafe {
                         if single {
@@ -1336,17 +1332,17 @@ impl ID3D12GraphicsCommandList {
                             (*t.add(i)).ptr
                         }
                     };
-                    colors.push(view(ptr).map(|v| v.0));
+                    *color = view(ptr).map(|v| v.0);
                 }
             }
             // SAFETY: the caller's handle.
             let depth = depth
                 .filter(|d| !d.is_null())
                 .and_then(|d| view(unsafe { (*d).ptr }));
-            let refs: Vec<Option<&larp_vk::ImageView>> =
-                colors.iter().map(|c| c.as_deref()).collect();
+            let refs: [Option<&larp_vk::ImageView>; TARGETS] =
+                std::array::from_fn(|i| colors[i].as_deref());
             rec.vk()?
-                .set_targets(&refs, depth.as_ref().map(|(v, ro)| (&**v, *ro)));
+                .set_targets(&refs[..n], depth.as_ref().map(|(v, ro)| (&**v, *ro)));
             Ok(())
         });
     }
@@ -1375,26 +1371,31 @@ impl ID3D12GraphicsCommandList {
 
     pub unsafe fn RSSetViewports(&self, viewports: &[D3D12_VIEWPORT]) {
         self.0.record("RSSetViewports", |rec, _| {
-            let v: Vec<larp_vk::Viewport> = viewports
-                .iter()
-                .map(|v| larp_vk::Viewport {
-                    x: v.TopLeftX,
-                    y: v.TopLeftY,
-                    width: v.Width,
-                    height: v.Height,
-                    min_depth: v.MinDepth,
-                    max_depth: v.MaxDepth,
-                })
-                .collect();
-            rec.vk()?.set_viewports(&v);
+            let n = viewports.len().min(VIEWPORTS);
+            let mut v = [larp_vk::Viewport::default(); VIEWPORTS];
+            for (to, from) in v.iter_mut().zip(viewports) {
+                *to = larp_vk::Viewport {
+                    x: from.TopLeftX,
+                    y: from.TopLeftY,
+                    width: from.Width,
+                    height: from.Height,
+                    min_depth: from.MinDepth,
+                    max_depth: from.MaxDepth,
+                };
+            }
+            rec.vk()?.set_viewports(&v[..n]);
             Ok(())
         });
     }
 
     pub unsafe fn RSSetScissorRects(&self, rects: &[RECT]) {
         self.0.record("RSSetScissorRects", |rec, _| {
-            let r: Vec<vk::Rect2D> = rects.iter().map(rect).collect();
-            rec.vk()?.set_scissors(&r);
+            let n = rects.len().min(VIEWPORTS);
+            let mut r = [vk::Rect2D::default(); VIEWPORTS];
+            for (to, from) in r.iter_mut().zip(rects) {
+                *to = rect(from);
+            }
+            rec.vk()?.set_scissors(&r[..n]);
             Ok(())
         });
     }
@@ -1932,6 +1933,12 @@ fn resolve(
             .resolve(tt, (mip, layer), ft, from_layer, format, region),
     )
 }
+
+/// D3D12's most vertex buffer slots, render targets, and viewports or scissors: the state
+/// setters convert into arrays of these on the stack.
+const SLOTS: usize = 32;
+const TARGETS: usize = 8;
+const VIEWPORTS: usize = 16;
 
 fn rect(r: &RECT) -> vk::Rect2D {
     let (x, y) = (r.left.max(0), r.top.max(0));

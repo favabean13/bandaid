@@ -3423,32 +3423,32 @@ pub(crate) fn card_fetch_root_signature(device: &ID3D12Device) -> windows::core:
     )
 }
 
-/// The compare of a declared range of a copy in the card's memory with
-/// its bytes from before, a group of 64 threads per 64 KiB piece (cut at
-/// multiples of 64 KiB of title memory, as `Shadow::card_piece` cuts
-/// them): `differs` gets a dword per piece, 1 where a byte differs. The
-/// constants: the first piece, where the copy starts in its piece 0, the
-/// copy's buffer in bytes (a multiple of 64 KiB), the pieces, the first
-/// piece's dword in `differs` in bytes, and 0 (the hashes are stored) or
-/// else compared with those stored (2: and then stored). `hashes` holds
-/// 16 bytes per piece: the hash of its bytes when they were last sent up
-/// (or hashed whole, the first time). The offsets are widened to 16 bytes;
-/// buffers are multiples of 64 KiB, and a piece flagged for a byte just
-/// outside the range costs a fetch that finds nothing.
-///
-/// The threads take the piece's 16-byte steps in turn, 64 each, and their
-/// hashes are summed. One thread per piece made 4,096 loads one after the
-/// other, so a pass took milliseconds however few its pieces, and a wide
-/// one left the card's load units waiting. A change in the steps of one
-/// thread always changes that thread's hash; the last mixing keeps changes
-/// in several threads from cancelling out in the sum.
-/// Written with structured buffers of dwords, the root signature
-/// [`card_compare_root_signature`]'s, a group's hashes summed by its first
-/// thread from shared memory, no atomics there; the SPIR-V module
-/// `card_compare` (`larp_spirv`). A pipeline that fails to make turns copies
-/// in the card's memory off (`make_card_work`). A shortcut: the final mixing
-/// is not one-to-one, so a change in one thread's steps changes its hash
-/// before that mixing, not certainly after it.
+// The compare of a declared range of a copy in the card's memory with
+// its bytes from before, a group of 64 threads per 64 KiB piece (cut at
+// multiples of 64 KiB of title memory, as `Shadow::card_piece` cuts
+// them): `differs` gets a dword per piece, 1 where a byte differs. The
+// constants: the first piece, where the copy starts in its piece 0, the
+// copy's buffer in bytes (a multiple of 64 KiB), the pieces, the first
+// piece's dword in `differs` in bytes, and 0 (the hashes are stored) or
+// else compared with those stored (2: and then stored). `hashes` holds
+// 16 bytes per piece: the hash of its bytes when they were last sent up
+// (or hashed whole, the first time). The offsets are widened to 16 bytes;
+// buffers are multiples of 64 KiB, and a piece flagged for a byte just
+// outside the range costs a fetch that finds nothing.
+//
+// The threads take the piece's 16-byte steps in turn, 64 each, and their
+// hashes are summed. One thread per piece made 4,096 loads one after the
+// other, so a pass took milliseconds however few its pieces, and a wide
+// one left the card's load units waiting. A change in the steps of one
+// thread always changes that thread's hash; the last mixing keeps changes
+// in several threads from cancelling out in the sum.
+// Written with structured buffers of dwords, the root signature
+// [`card_compare_root_signature`]'s, a group's hashes summed by its first
+// thread from shared memory, no atomics there; the SPIR-V module
+// `card_compare` (`larp_spirv`). A pipeline that fails to make turns copies
+// in the card's memory off (`make_card_work`). A shortcut: the final mixing
+// is not one-to-one, so a change in one thread's steps changes its hash
+// before that mixing, not certainly after it.
 
 /// Whether the pieces a flight's compare flags come down to the PC inside
 /// the flight itself: with [`late`].
