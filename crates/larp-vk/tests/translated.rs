@@ -9,8 +9,8 @@ use std::time::Duration;
 use larp_shader::native::{ComputeIo, StageIo};
 use larp_shader::{HwStage, NativeProgram, ResourceType, RootParam, RootType, UsedResource};
 use larp_vk::{
-    Barrier, Buffer, DescriptorHeaps, Fence, HeapKind, List, Pipeline, QueueKind, RootLayout,
-    RootShape, State, View,
+    Barrier, Buffer, DescriptorHeaps, Fence, Footprint, HeapKind, Image, ImageDesc, ImageView,
+    List, Pipeline, QueueKind, RootLayout, RootShape, SamplerDesc, State, View, ViewUse, vk,
 };
 
 // GFX10 encodings, as `larp-shader`'s own tests write them.
@@ -42,6 +42,24 @@ const fn buffer_store_dword(vdata: u8, srsrc: u8, byte_off: u16) -> [u32; 2] {
     ]
 }
 
+const fn s_load_dwordx8(dst: u8, base: u8) -> [u32; 2] {
+    [
+        0x3D << 26 | 0x03 << 18 | (dst as u32) << 6 | (base as u32 >> 1),
+        125 << 25,
+    ]
+}
+
+/// A 2D `image_sample*` of channel R into `vdata`, the address from `vaddr` on, the texture at
+/// s[16:23] and the sampler at s[24:27].
+const fn image_sample_2d(op: u32, vdata: u8, vaddr: u8) -> [u32; 2] {
+    [
+        0x3C << 26 | op << 18 | 1 << 8 | 1 << 3,
+        6 << 21 | 4 << 16 | (vdata as u32) << 8 | vaddr as u32,
+    ]
+}
+
+const IMAGE_SAMPLE_L_O: u32 = 0x34;
+const IMAGE_SAMPLE_LZ_O: u32 = 0x37;
 const V_MOV_B32: u16 = 0x001;
 const V_ADD_NC_U32: u8 = 0x25;
 const V_SUB_NC_U32: u8 = 0x26;
@@ -208,5 +226,230 @@ fn a_translated_compute_program_adds_and_stores() {
     assert_eq!(got[0], 42, "s0 + s1");
     assert_eq!(got[1], 38, "s0 - s1");
     assert_eq!(got[2], 0xEEEE_EEEE, "nothing else written");
+    common::no_validation_errors(&d);
+}
+
+/// One thread sampling: root constants in s0 and s1, the sampler table in s2, the UAV table in
+/// s4, the SRV table in s6.
+fn sampling_program(body: &[u32]) -> NativeProgram {
+    let mut words = vec![s_mov_b32(3, 0x80), s_mov_b32(5, 0x80), s_mov_b32(7, 0x80)];
+    words.extend_from_slice(&s_load_dwordx4(8, 4));
+    words.extend_from_slice(&s_load_dwordx8(16, 6));
+    words.extend_from_slice(&s_load_dwordx4(24, 2));
+    words.extend_from_slice(body);
+    words.push(S_ENDPGM);
+    let table = |user_data, slot| RootParam {
+        root: RootType::Table,
+        table_offset_dwords: 0,
+        sgprs: 1,
+        base_register: 0,
+        user_data,
+        slot,
+    };
+    let used = |kind, dwords, user_data, slot| UsedResource {
+        kind,
+        root: RootType::Table,
+        table_offset_dwords: 0,
+        lower_bound: 0,
+        stride: 0,
+        dwords,
+        user_data,
+        slot,
+    };
+    NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 16,
+        layout: vec![
+            RootParam {
+                root: RootType::Constants,
+                table_offset_dwords: 0,
+                sgprs: 2,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            },
+            table(4, 1),
+            table(6, 2),
+            table(2, 3),
+        ],
+        used: vec![
+            used(ResourceType::Uav, 4, 4, 1),
+            used(ResourceType::Srv, 8, 6, 2),
+            used(ResourceType::Sampler, 4, 2, 3),
+        ],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 7 << 1,
+            threads: [1, 1, 1],
+        }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        postfx: Vec::new(),
+    }
+}
+
+/// Sample offsets the program computes are an operand Vulkan takes on gathers alone, so the
+/// translation moves the coordinates by them in texels of the level sampled: the same texels as
+/// constant offsets, on each level.
+#[test]
+fn translated_samples_take_offsets_known_at_run_time() {
+    // v1: the offset (s1), v2, v3: u (s0) and v = 0.5, v4: level 1
+    let mut body = vec![
+        vop1(V_MOV_B32, 1, 1),
+        vop1(V_MOV_B32, 2, 0),
+        vop1(V_MOV_B32, 3, 240),
+        vop1(V_MOV_B32, 4, 242),
+    ];
+    // level 0 with the offset from s1 into v5, level 1 into v6
+    body.extend_from_slice(&image_sample_2d(IMAGE_SAMPLE_LZ_O, 5, 1));
+    body.extend_from_slice(&image_sample_2d(IMAGE_SAMPLE_L_O, 6, 1));
+    // level 0 with the constant offset 2 into v7
+    body.push(vop1(V_MOV_B32, 1, 128 + 2));
+    body.extend_from_slice(&image_sample_2d(IMAGE_SAMPLE_LZ_O, 7, 1));
+    for (k, v) in [5u8, 6, 7].into_iter().enumerate() {
+        body.extend_from_slice(&buffer_store_dword(v, 8, 4 * k as u16));
+    }
+    let shader =
+        larp_shader::emit::translate_native_spirv(&sampling_program(&body)).expect("translates");
+    let Some(d) = common::device() else { return };
+
+    // an 8x1 R32_FLOAT texture of two levels: 10, 20 .. 80, then 100 .. 400
+    let texture = Image::committed(
+        &d,
+        ImageDesc {
+            dim: vk::ImageType::TYPE_2D,
+            format: vk::Format::R32_SFLOAT,
+            width: 8,
+            height: 1,
+            depth_or_layers: 1,
+            mips: 2,
+            samples: vk::SampleCountFlags::TYPE_1,
+            render_target: false,
+            depth_stencil: false,
+            unordered_access: false,
+            shader_resource: true,
+        },
+    )
+    .unwrap();
+    let level0: Vec<u32> = (1..=8).map(|n| (10.0 * n as f32).to_bits()).collect();
+    let level1: Vec<u32> = (1..=4).map(|n| (100.0 * n as f32).to_bits()).collect();
+    let texels = upload(&d, &[level0, vec![0; 120], level1].concat(), 1024);
+    let srv = ImageView::whole(&texture, 0, ViewUse::Sampled).unwrap();
+    let sampler = d
+        .sampler(&SamplerDesc {
+            filter: 0,
+            ..Default::default()
+        })
+        .unwrap();
+
+    let heaps = DescriptorHeaps::new(&d, 4096, 16).unwrap();
+    let out = Buffer::committed(&d, HeapKind::Readback, 256).unwrap();
+    // SAFETY: the buffer is new; no queue has it yet.
+    unsafe { out.mapped() }.unwrap().fill(0xEE);
+    const OUT_SLOT: u32 = 7;
+    const TEXTURE_SLOT: u32 = 9;
+    const SAMPLER_SLOT: u32 = 3;
+    heaps.write_view(
+        OUT_SLOT,
+        View::Bytes {
+            buffer: out.raw,
+            offset: 0,
+            range: 256,
+        },
+    );
+    heaps.write_view(TEXTURE_SLOT, View::Sampled(srv.raw));
+    heaps.write_sampler(SAMPLER_SLOT, sampler);
+    // the UAV table's list at byte 0, the SRV table's at byte 16
+    let tables = upload(&d, &[OUT_SLOT, 0, 0, 0, TEXTURE_SLOT], 256);
+    let shifts = upload(&d, &[], 4096 * 4);
+    let mut user = vec![0u32; shader.user_data_dwords() as usize];
+    for u in &shader.user_data {
+        user[u.index as usize] = match (u.slot, u.dword) {
+            // u at the first texel's center, the offset 2
+            (0, 0) => 0.0625f32.to_bits(),
+            (0, 1) => 2,
+            (0, _) | (1, _) => 0,
+            (2, _) => 16 * 8,
+            // a sampler table: its first descriptor's index times 16
+            (3, _) => SAMPLER_SLOT * 16,
+            other => panic!("user data of an unknown parameter {other:?}"),
+        };
+    }
+    let ring = upload(&d, &user, 4096);
+    let srvs: Vec<_> = shader
+        .root_srvs
+        .iter()
+        .map(|&s| match s {
+            larp_shader::emit::SLOT_TABLES => (s, &tables, 0, tables.size),
+            larp_shader::emit::SLOT_SHIFTS => (s, &shifts, 0, shifts.size),
+            other => panic!("a root SRV {other} the test does not bind"),
+        })
+        .collect();
+    let shape = RootShape {
+        user_data_bytes: (shader.user_data_dwords() * 4).max(16),
+        srvs: shader.root_srvs.clone(),
+        uavs: shader.root_uavs.clone(),
+        cbvs: shader.root_cbvs.clone(),
+        ..Default::default()
+    };
+    let root = Arc::new(RootLayout::new(&d, &heaps, shape).unwrap());
+    let pipeline = Pipeline::compute(&d, &root, &shader.spirv, None).unwrap();
+
+    let mut list = List::new(&d, QueueKind::Graphics).unwrap();
+    list.begin().unwrap();
+    list.barrier(&[Barrier::Image {
+        image: &texture,
+        before: State::Undefined,
+        after: State::CopyDest,
+        mips: None,
+        layers: None,
+    }]);
+    for (mip, offset, width) in [(0, 0, 8), (1, 512, 4)] {
+        let footprint = Footprint {
+            offset,
+            row_pitch: 256,
+            width,
+            height: 1,
+            depth: 1,
+        };
+        let at = vk::Offset3D::default();
+        list.copy_buffer_to_image(
+            &texture,
+            (mip, 0, vk::ImageAspectFlags::COLOR),
+            at,
+            &texels,
+            footprint,
+        )
+        .unwrap();
+    }
+    list.barrier(&[Barrier::Image {
+        image: &texture,
+        before: State::CopyDest,
+        after: State::ShaderResource,
+        mips: None,
+        layers: None,
+    }]);
+    list.bind(&pipeline, &heaps);
+    list.set_root(&ring, 0, &[], &srvs, &[]).unwrap();
+    list.dispatch(1, 1, 1);
+    list.barrier(&[Barrier::Buffer {
+        buffer: &out,
+        before: State::UnorderedAccess,
+        after: State::Common,
+    }]);
+    list.end().unwrap();
+    let done = Fence::new(&d, 0).unwrap();
+    d.queue(QueueKind::Graphics)
+        .submit(&d, &[list.raw], &[], &[(&done, 1)])
+        .unwrap();
+    assert!(done.wait(1, Some(Duration::from_secs(30))).unwrap());
+    let got: Vec<f32> = words(&out)[..3]
+        .iter()
+        .map(|&w| f32::from_bits(w))
+        .collect();
+    assert_eq!(
+        got,
+        [30.0, 300.0, 30.0],
+        "level 0 and 1 two texels on, and the constant offset"
+    );
     common::no_validation_errors(&d);
 }
