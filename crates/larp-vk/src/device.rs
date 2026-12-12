@@ -545,6 +545,11 @@ fn required(f: &Features) -> Vec<(&'static str, bool)> {
         ("shaderFloat64", on(c.shader_float64)),
         ("shaderInt64", on(c.shader_int64)),
         ("shaderInt16", on(c.shader_int16)),
+        ("shaderResourceMinLod", on(c.shader_resource_min_lod)),
+        (
+            "shaderBufferInt64Atomics",
+            on(v12.shader_buffer_int64_atomics),
+        ),
         ("shaderDrawParameters", on(v11.shader_draw_parameters)),
         ("runtimeDescriptorArray", on(v12.runtime_descriptor_array)),
         (
@@ -633,13 +638,7 @@ fn required(f: &Features) -> Vec<(&'static str, bool)> {
         ("robustImageAccess2", on(f.robustness2.robust_image_access2)),
         ("nullDescriptor", on(f.robustness2.null_descriptor)),
         ("maintenance5", on(f.maintenance5.maintenance5)),
-        (
-            "samplerMirrorClampToEdge",
-            on(f.v12.sampler_mirror_clamp_to_edge),
-        ),
-        ("samplerFilterMinmax", on(f.v12.sampler_filter_minmax)),
-        ("hostQueryReset", on(f.v12.host_query_reset)),
-        ("drawIndirectCount", on(f.v12.draw_indirect_count)),
+        ("samplerFilterMinmax", on(v12.sampler_filter_minmax)),
     ]
 }
 
