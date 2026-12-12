@@ -241,6 +241,28 @@ impl Drop for Modules<'_> {
     }
 }
 
+/// The width of a compute program's group: its `LocalSize` execution mode's x.
+fn group_width(spirv: &[u32]) -> Option<u32> {
+    const OP_EXECUTION_MODE: u32 = 16;
+    const OP_FUNCTION: u32 = 54;
+    const LOCAL_SIZE: u32 = 17;
+    let mut at = 5;
+    while at < spirv.len() {
+        let count = (spirv[at] >> 16) as usize;
+        match spirv[at] & 0xffff {
+            _ if count == 0 || at + count > spirv.len() => return None,
+            OP_EXECUTION_MODE if count >= 6 && spirv[at + 2] == LOCAL_SIZE => {
+                return Some(spirv[at + 3]);
+            }
+            // (execution modes come before every function)
+            OP_FUNCTION => return None,
+            _ => {}
+        }
+        at += count;
+    }
+    None
+}
+
 /// Whether the device runs programs of `stage` in subgroups of `w` lanes on request; `Err` where
 /// it cannot and the program needs them (compute: its groups' shapes rely on it).
 fn wave_size_fits(device: &Device, stage: vk::ShaderStageFlags, w: u32) -> Result<bool> {
@@ -288,9 +310,12 @@ impl Pipeline {
             && wave_size_fits(device, vk::ShaderStageFlags::COMPUTE, w)?
         {
             size = size.required_subgroup_size(w);
-            stage = stage
-                .flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS)
-                .push_next(&mut size);
+            stage = stage.push_next(&mut size);
+            // Full subgroups only where the group's width is whole waves, as Vulkan allows them
+            // (a group narrower than a wave is one partial wave, as on D3D12).
+            if group_width(spirv).is_some_and(|x| x % w == 0) {
+                stage = stage.flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS);
+            }
         }
         let info = vk::ComputePipelineCreateInfo::default()
             .stage(stage)
@@ -624,5 +649,37 @@ impl Pipeline {
 impl Drop for Pipeline {
     fn drop(&mut self) {
         unsafe { self.device.raw.destroy_pipeline(self.raw, None) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn group_width_reads_local_size() {
+        // header; OpEntryPoint GLCompute %1 "main"; OpExecutionMode %1 LocalSize 16 2 1; OpFunction
+        let words = [
+            0x0723_0203,
+            0x0001_0600,
+            0,
+            8,
+            0,
+            4 << 16 | 15,
+            5,
+            1,
+            u32::from_le_bytes(*b"main"),
+            6 << 16 | 16,
+            1,
+            17,
+            16,
+            2,
+            1,
+            5 << 16 | 54,
+            2,
+            1,
+            0,
+            3,
+        ];
+        assert_eq!(super::group_width(&words), Some(16));
+        assert_eq!(super::group_width(&words[..9]), None);
     }
 }
